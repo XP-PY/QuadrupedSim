@@ -1,0 +1,24 @@
+# Poses and dimensions are in the world frame, with the floor at z = 0.
+table:
+  center_xy_m: [0.80, 0.0]
+  size_m: [0.60, 0.70, 0.04]
+  height_m: 0.70
+
+target:
+  center_xy_m: [0.57, 0.0]
+  size_m: 0.04
+  mass_kg: 0.035
+
+obstacle:
+  center_xy_m: [0.66, 0.18]
+  size_m: [0.06, 0.06, 0.09]
+
+placement_xy_m: [0.58, -0.17]
+
+# These positions are in radians, ordered from nova5_joint1 through nova5_joint6.
+arm_poses:
+  observe: [0.23910821, -0.40685375, -1.74692025, 0.58298171, 1.57079622, -1.33167787]
+  at_target: [0.23910821, -0.55890398, -1.84611460, 0.83422629, 1.57079621, -1.33167787]
+  lifted: [0.23910823, -0.33875061, -1.65546004, 0.42341834, 1.57079622, -1.33167785]
+  above_placement: [-0.05983803, -0.42003696, -1.53454238, 0.38378811, 1.57079616, -1.63062433]
+  at_placement: [-0.05986166, -0.61456588, -1.71945632, 0.76322679, 1.57079624, -1.63064774]

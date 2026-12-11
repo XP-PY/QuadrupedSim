@@ -1,0 +1,47 @@
+# Lengths are in meters. The arm mount and the tabletop surface share z = 0.
+table:
+  center_xy_m: [0.30, 0.0]
+  size_m: [0.90, 0.70, 0.04]
+  height_m: 0.75
+
+target:
+  center_xy_m: [0.42, 0.0]
+  size_m: 0.04
+  mass_kg: 0.035
+
+# The body height sets the rest pose. The cap sits above that body.
+bottle:
+  shape: bottle
+  center_xy_m: [0.42, 0.0]
+  size_m: 0.058
+  radius_m: 0.019
+  cap_radius_m: 0.012
+  cap_height_m: 0.014
+  mass_kg: 0.044
+
+obstacle:
+  center_xy_m: [0.50, 0.19]
+  size_m: [0.06, 0.06, 0.09]
+
+placement_xy_m: [0.41, -0.19]
+
+# This joint1-through-joint6 pose looks down on the nominal target.
+observation_joints_rad: [0.3272318, -0.3305807, -2.3463674, 1.1061556, 1.5707962, -1.2435543]
+
+# Link6 +Z points out of the flange. Both fingers slide toward the center along X.
+gripper:
+  mount_xyz_m: [0.0, 0.0, 0.0]
+  palm_size_m: [0.10, 0.056, 0.046]
+  finger_size_m: [0.012, 0.025, 0.083]
+  finger_center_z_m: 0.092
+  open_width_m: 0.074
+  finger_travel_m: 0.031
+  tcp_z_m: 0.111
+
+# Shift the camera to the side so the wrist can see the approach area between the fingers.
+camera:
+  mount_xyz_m: [0.0, 0.065, 0.052]
+  aim_xyz_m: [0.0, 0.0, 0.24]
+  housing_size_m: [0.050, 0.028, 0.034]
+  fovy_deg: 64
+  resolution: [640, 480]

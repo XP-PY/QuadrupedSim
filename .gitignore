@@ -1,0 +1,31 @@
+# Python environments and caches
+.venv/
+.cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+/.vscode/settings.json
+
+# Vendor files and generated simulation assets
+/assert/
+/sim/robots/d1_max/robot.xml
+/sim/robots/d1_max/scene.xml
+/sim/robots/d1_max/manifest.json
+/sim/robots/d1_max/meshes/
+/sim/robots/dobot_nova5/robot.xml
+/sim/robots/dobot_nova5/scene.xml
+/sim/robots/dobot_nova5/manifest.json
+/sim/robots/dobot_nova5/meshes/
+/sim/robots/dobot_nova5/.nova5-build-*/
+/sim/scenes/d1_max_nova5/scene.xml
+/sim/scenes/d1_max_nova5/manifest.json
+/sim/scenes/d1_max_nova5/.build-*/
+/sim/scenes/nova5_tabletop/scene.xml
+/sim/scenes/nova5_tabletop/bottle.xml
+/sim/scenes/nova5_tabletop/.tabletop-build-*.xml
+/sim/scenes/d1_max_nova5_tabletop/scene.xml
+/sim/scenes/d1_max_nova5_tabletop/.tabletop-build-*.xml
+
+# Simulation validation results
+/results/

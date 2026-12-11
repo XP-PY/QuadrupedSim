@@ -1,0 +1,23 @@
+controller_manager:
+  ros__parameters:
+    # Run one control update for each 2 ms physics step in the stock scene.
+    update_rate: 500
+    joint_state_broadcaster:
+      type: joint_state_broadcaster/JointStateBroadcaster
+    nova5_group_controller:
+      type: joint_trajectory_controller/JointTrajectoryController
+
+nova5_group_controller:
+  ros__parameters:
+    joints: [joint1, joint2, joint3, joint4, joint5, joint6]
+    command_interfaces: [position]
+    state_interfaces: [position, velocity]
+    constraints:
+      # Allow the position actuators to settle before evaluating the goal.
+      goal_time: 1.0
+      joint1: {goal: 0.02}
+      joint2: {goal: 0.02}
+      joint3: {goal: 0.02}
+      joint4: {goal: 0.02}
+      joint5: {goal: 0.02}
+      joint6: {goal: 0.02}

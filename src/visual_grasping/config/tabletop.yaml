@@ -1,0 +1,38 @@
+target_selector: depth_cluster
+grasp_generator: graspgenx
+planner: moveit
+executor: ros_actions
+
+scene:
+  planning_frame: dummy_link
+  support_z_m: 0.0
+
+depth_cluster:
+  # Keep the stock obstacle and placement marker outside the target workspace.
+  workspace_m: [[0.31, -0.10, 0.005], [0.53, 0.10, 0.105]]
+  voxel_m: 0.004
+  minimum_target_points: 100
+
+sam3:
+  port: 5557
+  confidence_threshold: 0.5
+
+graspgenx:
+  port: 5556
+  samples: 100
+  max_candidates: 36
+
+candidate_checks:
+  # Favor overhead approaches on the workbench while retaining feasible side grasps.
+  overhead_preference_weight: 0.20
+  approach_m: 0.07
+  finger_support_clearance_m: 0.006
+  maximum_insertion_adjustment_m: 0.020
+  maximum_centering_adjustment_m: 0.025
+
+moveit:
+  velocity_scale: 0.22
+
+pick_place:
+  lift_m: 0.11
+  placement_clearance_m: 0.010

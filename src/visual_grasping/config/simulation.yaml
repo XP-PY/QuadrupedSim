@@ -1,0 +1,42 @@
+controller_manager:
+  ros__parameters:
+    gripper_controller:
+      type: position_controllers/GripperActionController
+
+gripper_controller:
+  ros__parameters:
+    joint: left_finger_joint
+    goal_tolerance: 0.001
+    allow_stalling: true
+    stall_velocity_threshold: 0.010
+    stall_timeout: 0.6
+
+nova5_group_controller:
+  ros__parameters:
+    set_last_command_interface_value_as_state_on_activation: false
+    constraints:
+      goal_time: 1.5
+      joint1: {goal: 0.006}
+      joint2: {goal: 0.006}
+      joint3: {goal: 0.006}
+      joint4: {goal: 0.006}
+      joint5: {goal: 0.006}
+      joint6: {goal: 0.006}
+
+/**:
+  ros__parameters:
+    mujoco_plugins:
+      wrist_rgbd:
+        type: mujoco_ros2_control_plugins/CameraPlugin
+        camera_publish_rate: 10.0
+        wrist_camera:
+          policy: streaming
+          frame_name: wrist_camera_optical_frame
+          info_topic: /wrist_camera/camera_info
+          image_topic: /wrist_camera/color
+          depth_topic: /wrist_camera/depth
+      evaluation:
+        type: mujoco_ros2_control_plugins/FreeJointStatePublisherPlugin
+        publish_rate: 25.0
+        body_names: [target]
+        topic: /visual_grasping/evaluation/free_joint_states

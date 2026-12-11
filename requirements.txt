@@ -1,0 +1,6 @@
+mujoco==3.3.7
+numpy==1.26.4
+PyYAML==6.0.3
+trimesh==4.12.2
+imageio==2.38.0
+Pillow==12.3.0

@@ -1,0 +1,9 @@
+# Mount coordinates are expressed in the D1 Max BASE_LINK frame.
+mount:
+  xy_m: [0.0, 0.0]
+  # Clearance above the body surface sampled beneath the arm footprint.
+  above_roof_m: 0.0
+  yaw_deg: 0.0
+
+# Use an existing Nova 5 keyframe for the initial arm joint targets.
+arm_pose: inspection

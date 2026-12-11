@@ -1,0 +1,22 @@
+# The URDF supplies factory properties. These simulation settings are initial estimates.
+timestep: 0.002
+gravity: [0, 0, -9.81]
+default_base_height: 0.68
+home_ground_clearance: 0.03
+drop_height: 0.20
+# Nominal angles in radians in each leg's joint coordinates.
+nominal_angles:
+  FAR: {ABAD: 0.0, HIP: -0.65, KNEE: 1.30, FOOT: 0.0}
+  FBL: {ABAD: 0.0, HIP: -0.65, KNEE: 1.30, FOOT: 0.0}
+  RAR: {ABAD: 0.0, HIP: 0.65, KNEE: -1.30, FOOT: 0.0}
+  RBL: {ABAD: 0.0, HIP: 0.65, KNEE: -1.30, FOOT: 0.0}
+leg_joint: {damping: 1.0, armature: 0.01}
+wheel_joint: {damping: 0.05, armature: 0.002}
+collision:
+  hip_capsule_radius: 0.035
+  knee_capsule_radius: 0.030
+  friction: [0.8, 0.005, 0.0001]
+  solref: [0.006, 1.0]
+  solimp: [0.9, 0.95, 0.001]
+  # The base box overlaps the hip proxies near the leg mounts.
+  exclude_base_hip: true
