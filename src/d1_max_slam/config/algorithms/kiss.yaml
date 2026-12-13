@@ -1,0 +1,49 @@
+kiss_icp_node:
+  ros__parameters:
+    data:
+      # The standalone KISS-ICP node uses the default instantaneous XYZ scans.
+      deskew: false
+      max_range: 60.0
+    registration:
+      # Leave CPU capacity for the concurrent MuJoCo sensor simulation.
+      max_num_threads: 4
+
+kiss_slam:
+  ros__parameters:
+    # Applied only with the simulated-scan frontend, never to ordinary bag or live input.
+    refine_simulated_planes: true
+    # Use noisy for the 1 cm simulated range-noise experiment.
+    simulated_plane_profile: ideal
+    # Only the simulated plane frontend has sub-centimeter relative motion
+    # errors in the ideal office. Keep unit loop weights on ordinary inputs.
+    refined_loop_weight: 0.001
+    # Output density is independent of the registration and loop closure grids.
+    map_output:
+      voxel_size: 0.05
+      preview_voxel_size: 0.10
+      scan_stride: 5
+    odometry:
+      preprocessing:
+        # Enable only for sweeps with signed time_offset_s from the simulator.
+        deskew: false
+        max_range: 60.0
+      registration:
+        max_num_threads: 4
+        # Bound the cost of difficult turns at the 100 ms scan interval.
+        max_num_iterations: 50
+      adaptive_threshold:
+        # A 0.30 m robust scale limits the correspondence gate to 0.90 m indoors.
+        fixed_threshold: 0.30
+      mapping:
+        # Preserve more nearby wall and corner geometry for indoor registration.
+        voxel_size: 0.20
+    local_mapper:
+      # Small submaps let the loop detector compare separate visits in the office.
+      splitting_distance: 8.0
+      voxel_size: 0.20
+    loop_closer:
+      # Require a majority of shared occupied cells before adding a loop edge.
+      overlap_threshold: 0.60
+      detector:
+        # KISS-SLAM v0.0.2 counts target centroids as occupied cells in overlap validation.
+        density_map_resolution: 0.20

@@ -1,0 +1,4 @@
+environment: scene.xml
+repeat: false
+boxes: {}
+trajectory_tum: spins.gt_200hz.tum

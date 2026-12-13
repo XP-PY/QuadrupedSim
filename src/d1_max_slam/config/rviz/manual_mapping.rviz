@@ -1,0 +1,64 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Axes
+      Enabled: true
+      Name: D1 Max
+      Reference Frame: base_link
+      Length: 0.5
+      Radius: 0.025
+    - Class: rviz_default_plugins/PointCloud2
+      Enabled: true
+      Name: Front Airy
+      Topic: {Depth: 2, Durability Policy: Volatile, Reliability Policy: Reliable, Value: /front_lidar}
+      Style: Points
+      Size (Pixels): 1
+      Alpha: 0.5
+      Color Transformer: FlatColor
+      Color: 68; 164; 250
+    - Class: rviz_default_plugins/PointCloud2
+      Enabled: true
+      Name: Rear Airy
+      Topic: {Depth: 2, Durability Policy: Volatile, Reliability Policy: Reliable, Value: /rear_lidar}
+      Style: Points
+      Size (Pixels): 1
+      Alpha: 0.5
+      Color Transformer: FlatColor
+      Color: 249; 171; 66
+    - Class: rviz_default_plugins/PointCloud2
+      Enabled: true
+      Name: KISS-SLAM Map
+      Topic: {Depth: 1, Durability Policy: Transient Local, Reliability Policy: Reliable, Value: /kiss_slam/map}
+      Style: Points
+      Size (Pixels): 3
+      Color Transformer: FlatColor
+      Color: 210; 210; 210
+    - Class: rviz_default_plugins/Odometry
+      Enabled: true
+      Name: Odometry
+      Topic: {Depth: 5, Durability Policy: Volatile, Reliability Policy: Reliable, Value: /kiss_slam/odometry}
+      Keep: 120
+      Position Tolerance: 0.3
+      Angle Tolerance: 0.15
+      Covariance: {Value: false}
+  Global Options:
+    Fixed Frame: base_link
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Select
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Target Frame: base_link
+      Distance: 21
+      Pitch: 1.1
+      Yaw: 3.14159
+      Focal Point: {X: 0, Y: 0, Z: 0}
+Window Geometry:
+  X: 965
+  Y: 60
+  Width: 930
+  Height: 800

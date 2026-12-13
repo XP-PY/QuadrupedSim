@@ -10,14 +10,14 @@ D1 Max 仿真包含 16 个运动关节和 16 个力矩执行器。检查脚本�
 | --- | --- |
 | `scripts/d1_max/download_urdf.py` | 下载固定版本的官方 ZIP，校验 SHA-256 并写入工作区缓存 |
 | `scripts/d1_max/build_d1_model.py` | 整理显示网格，通过 MuJoCo 的 URDF 导入器转换，再补充碰撞、执行器与场景 |
-| `sim/robots/d1_max/config.yaml` | 仿真参数，修改后重新构建 |
+| `sim/robots/d1_max/d1_max_model.yaml` | 本体仿真参数，修改后重新构建 |
 | `sim/robots/d1_max/robot.xml` | 生成的机器人 MJCF，包含惯量、关节、执行器、传感器和参考姿态 |
 | `sim/robots/d1_max/scene.xml` | 生成的平地场景，包含灯光、材质与默认视角 |
 | `sim/robots/d1_max/manifest.json` | 原始资料 SHA256、网格统计、关节索引与构建参数 |
 | `sim/robots/d1_max/meshes/` | 从压缩包生成的显示网格 |
 | `scripts/d1_max/check_d1_model.py` | 检查模型，生成 JSON 报告、图片与视频 |
 
-修改 `config.yaml` 后重新运行构建脚本。MJCF、场景、网格和构建记录在构建时生成。 [环境配置](../../setup.md)
+修改 `d1_max_model.yaml` 后重新运行构建脚本。MJCF、场景、网格和构建记录在构建时生成。 [环境配置](../../setup.md)
 
 官网包的机身 STL 有 1,317,672 个面，超过 MuJoCo 3.3.7 STL 读取器的 200,000 面限制，因此使用 trimesh 转为 OBJ 并保留几何形状。 [MuJoCo URDF 扩展说明](https://mujoco.readthedocs.io/en/3.3.7/modeling.html#urdf-extensions) [trimesh 文档](https://trimesh.org/)
 
@@ -38,7 +38,7 @@ D1 Max 仿真包含 16 个运动关节和 16 个力矩执行器。检查脚本�
 
 非相邻连杆启用自碰撞。机身包围盒与四个髋部代理在连接处重叠，因此额外排除这 4 组碰撞；MuJoCo 默认也过滤父子连杆接触。
 
-阻尼、转子等效惯量、碰撞代理、摩擦与接触软硬度是初始仿真假设，统一记录在 `config.yaml`。当前使用 2 ms 步长和 `implicitfast` 积分器。显示网格不用于重新计算连杆惯量；后续无界面训练可通过 MuJoCo 的 `discardvisual` 编译选项省略显示网格。
+阻尼、转子等效惯量、碰撞代理、摩擦与接触软硬度是初始仿真假设，统一记录在 `d1_max_model.yaml`。当前使用 2 ms 步长和 `implicitfast` 积分器。显示网格不用于重新计算连杆惯量；后续无界面训练可通过 MuJoCo 的 `discardvisual` 编译选项省略显示网格。
 
 ## 验证与结果
 

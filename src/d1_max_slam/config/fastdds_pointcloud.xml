@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <transport_descriptors>
+    <transport_descriptor>
+      <transport_id>d1_max_pointcloud_shm</transport_id>
+      <type>SHM</type>
+      <!-- Leave headroom for the 10 cm global map and both synchronized Airy scans. -->
+      <segment_size>16777216</segment_size>
+    </transport_descriptor>
+  </transport_descriptors>
+  <participant profile_name="d1_max_pointcloud" is_default_profile="true">
+    <rtps>
+      <userTransports>
+        <transport_id>d1_max_pointcloud_shm</transport_id>
+      </userTransports>
+    </rtps>
+  </participant>
+</profiles>

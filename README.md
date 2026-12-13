@@ -13,9 +13,19 @@ python scripts/d1_max/build_d1_model.py
 python scripts/d1_max/check_d1_model.py --no-video
 ```
 
-URDF ZIP 缓存在工作区的 `.cache/robot_assets/d1_max/`。仿真参数由 [D1 Max 配置](sim/robots/d1_max/config.yaml) 管理。 [D1 Max 仿真说明](docs/robots/d1_max/simulation.md)
+URDF ZIP 缓存在工作区的 `.cache/robot_assets/d1_max/`。本体仿真参数由 [D1 Max 本体配置](sim/robots/d1_max/d1_max_model.yaml) 管理。 [D1 Max 仿真说明](docs/robots/d1_max/simulation.md)
 
 D1 Max 标准版的 ROS 2 实机接口按板卡记录。 [RK3588 ROS 2 接口](docs/robots/d1_max/ros2_rk3588.md) · [Orin NX ROS 2 接口](docs/robots/d1_max/ros2_orin_nx.md)
+
+面向 3D SLAM 的仿真入口沿参考轨迹重放机身位姿，发布前后 Airy-96 点云和对应的 IMU 测量。 [D1 Max 双雷达仿真](docs/tasks/d1_max_slam/simulation.md)
+
+SLAM 实验通过 YAML 选择算法、数据来源和雷达。默认运行 MuJoCo 前雷达与 KISS-ICP 里程计。 [D1 Max SLAM 实验](docs/tasks/d1_max_slam/experiments.md)
+
+可在 MuJoCo 中复用 MVSim-SLAM-Bench 的办公室和官方 `office/spins` 路线，同时评估 D1 Max 的轨迹和地图。 [MVSim 办公室场景](docs/scenes/d1_max_slam_mvsim_office.md)
+
+完整 SLAM 实验可选择 KISS-SLAM，输出定位、回环图和全局点云。 [KISS-SLAM 实验](docs/tasks/d1_max_slam/kiss_slam.md)
+
+手动建图时，在 [manual_mapping.yaml](src/d1_max_slam/config/experiments/manual_mapping.yaml) 选择场景和算法。运行 `bash scripts/d1_max_slam/manual_mapping.sh` 同时打开 MuJoCo 和 RViz，在 MuJoCo 窗口按 `M` 开始建图，按 `P` 保存。 [手动遥控建图](docs/tasks/d1_max_slam/manual_mapping.md)
 
 ## Dobot Nova 5
 

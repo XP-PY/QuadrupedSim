@@ -1,0 +1,9 @@
+environment: scene.xml
+boxes: {}
+manual:
+  # Start at the office/walk entrance, facing down the hallway.
+  spawn_xy_yaw: [26.0, 0.0, 3.141592653589793]
+  floor_geom: environment_office_0000
+  command_timeout_s: 0.6
+  max_linear_mps: 0.6
+  max_yaw_radps: 0.8

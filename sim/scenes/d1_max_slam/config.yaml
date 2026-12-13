@@ -1,0 +1,23 @@
+# Centers and full box dimensions are expressed in the world frame, in meters.
+boxes:
+  west_wall: {center_xyz_m: [-1.9, 1.0, 1.25], size_xyz_m: [0.16, 6.0, 2.5]}
+  east_wall: {center_xyz_m: [5.5, 1.0, 1.25], size_xyz_m: [0.16, 6.0, 2.5]}
+  south_wall: {center_xyz_m: [1.8, -2.0, 1.25], size_xyz_m: [7.4, 0.16, 2.5]}
+  north_wall: {center_xyz_m: [1.8, 4.0, 1.25], size_xyz_m: [7.4, 0.16, 2.5]}
+  pillar: {center_xyz_m: [1.3, 1.05, 0.85], size_xyz_m: [0.32, 0.44, 1.7]}
+  low_box: {center_xyz_m: [4.4, 2.8, 0.28], size_xyz_m: [0.62, 0.46, 0.56]}
+  partition: {center_xyz_m: [4.5, -0.8, 0.9], size_xyz_m: [0.18, 1.05, 1.8]}
+
+# Waypoints are [time_s, x_m, y_m, yaw_rad] at the nominal standing height.
+# The robot comes to rest at each waypoint to keep velocity and acceleration continuous.
+# End at the start pose so replay can repeat with monotonic simulation time.
+trajectory:
+  - [0.0, 0.0, 0.0, 0.0]
+  - [6.0, 3.0, 0.0, 0.0]
+  - [8.0, 3.0, 0.0, 1.5707963267948966]
+  - [12.4, 3.0, 2.2, 1.5707963267948966]
+  - [14.4, 3.0, 2.2, 3.141592653589793]
+  - [20.4, 0.0, 2.2, 3.141592653589793]
+  - [22.4, 0.0, 2.2, 4.71238898038469]
+  - [26.8, 0.0, 0.0, 4.71238898038469]
+  - [28.8, 0.0, 0.0, 6.283185307179586]

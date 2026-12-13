@@ -319,7 +319,7 @@ def main():
         parser.error(str(error))
     output_dir = args.output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
-    config = yaml.safe_load((ROBOT_DIR / "config.yaml").read_text())
+    config = yaml.safe_load((ROBOT_DIR / "d1_max_model.yaml").read_text())
     with ZipFile(archive_path) as archive:
         urdf_member = source_urdf_member(archive)
         source_bytes = archive.read(urdf_member)

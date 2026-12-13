@@ -1,0 +1,3 @@
+algorithm: kiss_slam
+source: simulation
+lidar: dual

@@ -1,0 +1,3 @@
+algorithm: kiss_icp
+source: simulation
+lidar: front

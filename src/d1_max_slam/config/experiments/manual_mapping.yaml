@@ -1,0 +1,6 @@
+# Paths are relative to the repository root. Use sim/scenes/d1_max_slam/config.yaml for the small room.
+scene: sim/scenes/d1_max_slam/MVSim-SLAM-Bench/office/manual.yaml
+# kiss_slam supports map export. kiss_icp provides odometry only.
+algorithm: kiss_slam
+source: running_simulation
+lidar: dual

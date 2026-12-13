@@ -1,0 +1,36 @@
+base_frame: base_link
+scan_hz: 10.0
+# Trace the full pattern in parallel batches, each with private MuJoCo state.
+ray_chunks_per_lidar: 4
+imu_hz: 200.0
+range_m: [0.1, 60.0]
+
+# Ideal defaults preserve the instantaneous XYZ reference. Timed sweeps append
+# time_offset_s relative to the common end stamp. Values are simulation inputs.
+acquisition:
+  seed: 42
+  range_std_m: 0.0
+  drop_probability: 0.0
+  rear_advance_s: 0.0
+  sweep_duration_s: 0.0
+  sweep_steps: 30
+
+# Positions and fixed-axis RPY angles are relative to each URDF mount link.
+# The CAD domes face out along the D1 Max front and rear. Confirm the complete
+# sensor-frame transform against the physical robot before comparing maps.
+# The default IMU pose coincides with its lidar frame until calibrated.
+lidars:
+  rslidar_head:
+    link: F_AIRY_LINK
+    topic: /front_lidar
+    xyz_m: [0.0, 0.0, 0.0]
+    rpy_rad: [0.0, 1.5707963267948966, 0.0]
+    imu:
+      topic: /front_lidar/imu
+  rslidar_tail:
+    link: R_AIRY_LINK
+    topic: /rear_lidar
+    xyz_m: [0.0, 0.0, 0.0]
+    rpy_rad: [0.0, 1.5707963267948966, 3.141592653589793]
+    imu:
+      topic: /rear_lidar/imu

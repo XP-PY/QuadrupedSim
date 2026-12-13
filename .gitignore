@@ -23,6 +23,11 @@ __pycache__/
 /sim/scenes/d1_max_nova5/.build-*/
 /sim/scenes/nova5_tabletop/scene.xml
 /sim/scenes/nova5_tabletop/bottle.xml
+/sim/scenes/d1_max_slam/MVSim-SLAM-Bench/office/scene.xml
+/sim/scenes/d1_max_slam/MVSim-SLAM-Bench/office/SOURCE_LICENSE.txt
+/sim/scenes/d1_max_slam/MVSim-SLAM-Bench/office/DATA_LICENSE.md
+/sim/scenes/d1_max_slam/MVSim-SLAM-Bench/office/spins.gt_200hz.tum
+/sim/scenes/d1_max_slam/MVSim-SLAM-Bench/office/walk.gt_200hz.tum
 /sim/scenes/nova5_tabletop/.tabletop-build-*.xml
 /sim/scenes/d1_max_nova5_tabletop/scene.xml
 /sim/scenes/d1_max_nova5_tabletop/.tabletop-build-*.xml
