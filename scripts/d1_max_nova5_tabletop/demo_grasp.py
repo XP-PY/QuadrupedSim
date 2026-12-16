@@ -12,7 +12,7 @@ import mujoco.viewer
 import numpy as np
 
 
-SCENE = Path(__file__).resolve().parents[2] / "sim/scenes/d1_max_nova5_tabletop/scene.xml"
+SCENE = Path(__file__).resolve().parents[2] / "sim/scenes/visual_grasping/d1_max_nova5_tabletop/scene.xml"
 
 
 def run_grasp(model, data, viewer):

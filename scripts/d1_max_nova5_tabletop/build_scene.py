@@ -10,14 +10,15 @@ import mujoco
 import numpy as np
 import yaml
 
-from scripts.nova5_tabletop.build_scene import add_gripper, add_table, add_wrist_camera
+from scripts.nova5_tabletop.build_scene import SCENE_DIR as TABLETOP_DIR
+from scripts.nova5_tabletop.build_scene import add_table, attach_tool
 from scripts.nova5_tabletop.build_scene import vector, write_scene
 
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "sim/scenes/d1_max_nova5/scene.xml"
-TOOL_CONFIG = ROOT / "sim/scenes/nova5_tabletop/config.yaml"
-SCENE_DIR = ROOT / "sim/scenes/d1_max_nova5_tabletop"
+TOOL_CONFIG = TABLETOP_DIR / "config.yaml"
+SCENE_DIR = ROOT / "sim/scenes/visual_grasping/d1_max_nova5_tabletop"
 ARM_JOINTS = tuple(f"nova5_joint{index}" for index in range(1, 7))
 FEET = tuple(f"{leg}_FOOT_LINK_collision" for leg in ("FAR", "FBL", "RAR", "RBL"))
 
@@ -89,8 +90,7 @@ def build_scene(config, tool, destination):
     world.remove(world.find("light"))
     add_table(world, config, floor_z=0.0)
     flange = world.find(".//body[@name='nova5_Link6']")
-    add_gripper(root, flange, tool["gripper"])
-    add_wrist_camera(flange, tool["camera"])
+    profile = attach_tool(root, flange, tool, destination)
     # Match the tabletop arm's ideal gravity compensation for position control.
     for body in world.find(".//body[@name='nova5_Link1']").iter("body"):
         body.set("gravcomp", "1")
@@ -102,7 +102,7 @@ def build_scene(config, tool, destination):
     visual.find("global").set("azimuth", "-125")
     visual.find("global").set("elevation", "-24")
     ET.SubElement(visual, "map", znear="0.005")
-    write_scene(root, destination, config["arm_poses"], ARM_JOINTS)
+    write_scene(root, destination, config["arm_poses"][profile], ARM_JOINTS)
 
 
 def main():

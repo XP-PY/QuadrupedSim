@@ -1,0 +1,30 @@
+# ROS 2 Humble MoveIt Servo. The arm group ends at Link6, not at the grasp TCP.
+move_group_name: nova5_group
+planning_frame: dummy_link
+robot_link_command_frame: dummy_link
+ee_frame_name: Link6
+joint_topic: /joint_states
+command_in_type: speed_units
+cartesian_command_in_topic: ~/delta_twist_cmds
+joint_command_in_topic: ~/delta_joint_cmds
+status_topic: ~/status
+command_out_type: trajectory_msgs/JointTrajectory
+command_out_topic: /nova5_group_controller/joint_trajectory
+publish_joint_positions: true
+publish_joint_velocities: true
+publish_joint_accelerations: false
+# The simulated position actuators need a finite look-ahead to track joint increments.
+publish_period: 0.05
+incoming_command_timeout: 0.14
+num_outgoing_halt_msgs_to_publish: 4
+smoothing_filter_plugin_name: "online_signal_smoothing::ButterworthFilterPlugin"
+# Subscribe to move_group's monitored scene, including the grasping collision objects.
+is_primary_planning_scene_monitor: false
+monitored_planning_scene_topic: /monitored_planning_scene
+check_collisions: true
+collision_check_rate: 40.0
+self_collision_proximity_threshold: 0.010
+scene_collision_proximity_threshold: 0.010
+lower_singularity_threshold: 17.0
+hard_stop_singularity_threshold: 30.0
+joint_limit_margin: 0.1

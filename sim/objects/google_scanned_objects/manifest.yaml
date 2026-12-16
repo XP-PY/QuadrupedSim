@@ -1,0 +1,63 @@
+repository: kevinzakka/mujoco_scanned_objects
+revision: 6ff8d275cebfd5b47e49685e3cfbe64b20e49a3c
+objects:
+  mouse:
+    model: Razer_Abyssus_Ambidextrous_Gaming_Mouse
+    sha256: 895cbd8a71efb3ddf484041bf73bf6a8b35d4b85235aefd4524bdf138acada97
+  tape:
+    model: 3M_Vinyl_Tape_Green_1_x_36_yd
+    sha256: 0f0c9001ef494e48b1f0c442d55a38a7662d3d24b91121275b670e761ee5dadd
+  crayons:
+    model: Crayola_Crayons_24_count
+    sha256: 395df33ff72f391918d3a70288a5f33ae19f30c3e42e4e78cf955613da4f5ed6
+  supplement:
+    model: AllergenFree_JarroDophilus
+    sha256: 959220a4b4a68953071ae43ee81006f72c87dc3b21fca9c166b4c26cbebac541
+  clock:
+    model: Crosley_Alarm_Clock_Vintage_Metal
+    sha256: 534b50e98c2b4894e672c6690fdae2ad5257b70fc0f0834ad39e0e5f4d42a1c5
+  snail:
+    model: SNAIL_MEASURING_TAPE
+    sha256: 1eec6aa99e07b78965afc2fe5af7fd94dcabd4761850643d616ed8b1060692ab
+  sugar:
+    model: Wilton_Pearlized_Sugar_Sprinkles_525_oz_Gold
+    sha256: f8f9ccbc3f0de9a8677992924fa0d5ee048cd445b62e0018132b081e6cdac879
+  dog:
+    model: Toysmith_Windem_Up_Flippin_Animals_Dog
+    sha256: 801af87d7f0066f777160d9302dcc3c334777a3905e27cccad96d7920e9a8508
+  ramekin:
+    model: BIA_Porcelain_Ramekin_With_Glazed_Rim_35_45_oz_cup
+    sha256: d21b528d3f8a75dfcf5903e6fad74c2aca5f40adfe0aa3a798fb11c20acb1960
+  train:
+    model: Thomas_Friends_Wooden_Railway_Porter_5JzRhMm3a9o
+    sha256: 89c7e06ee5bca8981cb0d9847485a4c740f7d4a2a1ac7bf05fb9317d60b4b847
+  oil:
+    model: Marc_Anthony_True_Professional_Oil_of_Morocco_Argan_Oil_Treatment
+    sha256: a02171f6a796905e526db4192fb0c73fb15658c905b50f531dc89af4ef61e660
+  ink:
+    model: Office_Depot_Canon_PGI35_Remanufactured_Ink_Cartridge_Black
+    sha256: dd28ba65d8d6ec15db13554cc73f32be701faef66c9a5a43a0c77b25b4b98d04
+  pot:
+    model: Ecoforms_Plant_Pot_GP9AAvocado
+    sha256: bc5da50294736e5b552cca60126015268c57685fd7079530ac69a1d0a34ee9ee
+  candy:
+    model: Nestle_Candy_19_oz_Butterfinger_Singles_116567
+    sha256: 3bc93f94b90a1285d8f75156edd62250415ba19c7229dafcebd37e5aa027ac2f
+  cup:
+    model: Ecoforms_Cup_B4_SAN
+    sha256: c1381df90f36875c9b9b47a2e34041a08fea3a80e7dd22dba8cba15baa6c6da1
+  labels:
+    model: Epson_LabelWorks_LC4WBN9_Tape_reel_labels_047_x_295_Roll_Black_on_White
+    sha256: 183aa435b38d4d24dd8dec95bf3215dc80184ab0dec91553b1c905ffe813fdfb
+  figure:
+    model: Android_Figure_Orange
+    sha256: bb6b8e2ffbbde2245c01c25bab5fce8809c4b0bca9421018a6b6eb9a99629adc
+  racer:
+    model: BUNNY_RACER
+    sha256: 396e485985d8bab465e7d0d65a51ad1249ba3c0658c9c92b682cd654bd76eaf9
+  car:
+    model: BABY_CAR
+    sha256: 3f97eb3fd3228758de22e1b6e46f84fbafc1bc2a66f6d1af475cf67d08ddff02
+  vitamins:
+    model: CoQ10
+    sha256: 328a69c00a8f7229e09e04cb9f986df90f787a71f2c1e65b5718e9c17ff7b8d9

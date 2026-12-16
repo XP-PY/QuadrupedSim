@@ -1,0 +1,21 @@
+# Nova 5 adaptation of the robosuite PickPlace task.
+scene: robosuite_pick_place
+collection: robosuite
+# Carry the payload above the 150 mm cereal box.
+lift_m: 0.18
+evaluation:
+  repetitions: 1
+  seed: 42
+  # Conservative horizontal radii include the recentered collision meshes.
+  radius_m: {milk: 0.0354, bread: 0.0425, cereal: 0.0523, can: 0.0354}
+  jitter_xy_m: 0.002
+  jitter_yaw_deg: 3
+layouts:
+  sorting:
+    # Poses are in the arm base frame. Zone IDs follow robosuite PickPlace.
+    # Describe visible shapes from above. No point, box or reset pose goes to SAM 3.
+    bread:  {pose: [0.288, -0.19, 0],  zone: 1, query: {text: brown double block}}
+    # The cylindrical gripping surface is invariant to rotations about local Z.
+    can:    {pose: [0.43, -0.19, 0],   zone: 3, query: {text: red can}, symmetry: axial}
+    milk:   {pose: [0.288, -0.335, 0], zone: 0, query: {text: white and gray box}}
+    cereal: {pose: [0.43, -0.335, 0],  zone: 2, query: {text: long red box}}

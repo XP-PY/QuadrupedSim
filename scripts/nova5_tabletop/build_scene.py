@@ -14,7 +14,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 ARM_DIR = ROOT / "sim/robots/dobot_nova5"
-SCENE_DIR = ROOT / "sim/scenes/nova5_tabletop"
+SCENE_DIR = ROOT / "sim/scenes/visual_grasping/nova5_tabletop"
 
 
 def vector(values):
@@ -30,13 +30,15 @@ def add_box(parent, name, center, size, color, **attributes):
     )
 
 
-def add_table(world, config, *, floor_z=None):
+def add_table(world, config, *, floor_z=None, multi_object=False, bare=False):
     """Add the workbench and props with the tabletop at zero by default.
 
     Args:
         world: MJCF worldbody receiving the fixed and movable objects.
         config: Table dimensions and prop positions.
         floor_z: Optional floor height in meters that determines the tabletop height.
+        multi_object: Instantiate the named layout instead of the single target.
+        bare: Leave all props and markers to a separate scene builder.
     """
     table = config["table"]
     x, y = table["center_xy_m"]
@@ -56,6 +58,8 @@ def add_table(world, config, *, floor_z=None):
     ET.SubElement(world, "light", name="work_light", pos="0.4 -0.4 1.9",
                   dir="0 0 -1", directional="true")
 
+    if bare:
+        return
     obstacle = config["obstacle"]
     obstacle_size = obstacle["size_m"]
     add_box(world, "obstacle", (*obstacle["center_xy_m"], surface + obstacle_size[2] / 2),
@@ -63,24 +67,35 @@ def add_table(world, config, *, floor_z=None):
     add_box(world, "placement_marker", (*config["placement_xy_m"], surface + 0.001),
             (0.12, 0.12, 0.002), (0.19, 0.52, 0.37, 1), contype="0", conaffinity="0")
 
-    target = config["target"]
+    if multi_object:
+        for name, instance in config["multi_object"].items():
+            target = {**config[instance["prototype"]], **instance}
+            add_object(world, name, target, surface)
+    else:
+        add_object(world, "target", config["target"], surface)
+
+
+def add_object(world, name, target, surface):
+    """Add one independently movable object with unique body and geometry names."""
     size = target["size_m"]
     # Put the free-body reference at the center of its main graspable section.
-    cube = ET.SubElement(world, "body", name="target",
+    body = ET.SubElement(world, "body", name=name,
                          pos=vector((*target["center_xy_m"], surface + size / 2 + 0.001)))
-    ET.SubElement(cube, "freejoint", name="target_free")
+    ET.SubElement(body, "freejoint", name=f"{name}_free")
     if target.get("shape") == "bottle":
         mass = target["mass_kg"]
-        for name, radius, height, center_z, ratio, color in (
-            ("bottle_body", target["radius_m"], size, 0.0, 0.90, "0.18 0.45 0.80 1"),
-            ("bottle_cap", target["cap_radius_m"], target["cap_height_m"],
+        # Keep the original single-bottle geometry names for existing consumers.
+        prefix = "bottle" if name == "target" else name
+        for part, radius, height, center_z, ratio, color in (
+            ("body", target["radius_m"], size, 0.0, 0.90, "0.18 0.45 0.80 1"),
+            ("cap", target["cap_radius_m"], target["cap_height_m"],
              (size + target["cap_height_m"]) / 2, 0.10, "0.92 0.85 0.16 1"),
         ):
-            ET.SubElement(cube, "geom", name=name, type="cylinder", rgba=color,
+            ET.SubElement(body, "geom", name=f"{prefix}_{part}", type="cylinder", rgba=color,
                           pos=vector((0, 0, center_z)), size=vector((radius, height / 2)),
                           mass=str(mass * ratio), friction="0.9 0.01 0.001")
     else:
-        add_box(cube, "target_cube", (0, 0, 0), (size,) * 3, (0.89, 0.14, 0.12, 1),
+        add_box(body, f"{name}_cube", (0, 0, 0), (size,) * 3, (0.89, 0.14, 0.12, 1),
                 mass=vector((target["mass_kg"],)), friction="0.9 0.01 0.001")
 
 
@@ -143,6 +158,64 @@ def add_wrist_camera(flange, config):
                   resolution=vector(config["resolution"]))
 
 
+def import_component(root, path, destination):
+    """Load a standalone MJCF and rebase its mesh paths for the assembled scene."""
+    if not path.is_file():
+        raise ValueError(f"Missing {path}. Run python scripts/ctag2f120d/build_tool.py first.")
+    model = ET.parse(path).getroot()
+    for mesh in model.findall("asset/mesh"):
+        source = path.parent / mesh.get("file")
+        mesh.set("file", Path(os.path.relpath(source, destination.parent)).as_posix())
+        root.find("asset").append(mesh)
+    return model
+
+
+def mount_sensor(root, flange, mount, destination):
+    """Place the optical-frame model on Link6 and assign the wrist stream names."""
+    sensor = mount["sensor"]
+    model = import_component(root, ROOT / "sim/sensors" / sensor / "camera.xml", destination)
+    body = model.find("worldbody/body")
+    if body is None or body.find("camera") is None:
+        raise ValueError(f"Expected a sensor body with a camera in {sensor}/camera.xml.")
+    body.set("name", "wrist_camera_mount")
+    body.set("pos", vector(mount["position_m"]))
+    body.set("euler", vector((np.deg2rad(mount["tilt_deg"]), 0, 0)))
+    body.find("camera").set("name", "wrist_camera")
+    flange.append(body)
+
+
+def attach_tool(root, flange, config, destination):
+    """Install one shared end effector in either tabletop layout.
+
+    Returns:
+        The tool profile used for selecting matching joint keyframes.
+    """
+    path = ROOT / "sim/robots/ctag2f120d/tool.xml"
+    profile = config["tool"]
+    if profile == "auto":
+        profile = "ctag2f120d" if path.is_file() else "simple"
+        if profile == "simple" and (ROOT / "assert/ctek/CTAG2F120D_gemini305.STEP").exists():
+            raise ValueError("Build the vendor tool with python scripts/ctag2f120d/build_tool.py first.")
+    if profile == "simple":
+        add_gripper(root, flange, config["gripper"])
+        add_wrist_camera(flange, config["camera"])
+    elif profile == "ctag2f120d":
+        tool = import_component(root, path, destination)
+        if tool.find(".//camera") is not None:
+            raise ValueError("Rebuild the legacy combined tool with python scripts/ctag2f120d/build_tool.py.")
+        flange.extend(tool.find("worldbody"))
+        mount_sensor(root, flange, config["wrist_mount"], destination)
+        equality = root.find("equality")
+        if equality is None:
+            equality = ET.SubElement(root, "equality")
+        equality.extend(tool.find("equality"))
+        root.find("actuator").extend(tool.find("actuator"))
+    else:
+        raise ValueError(f"Unknown end effector: {profile}")
+    print(f"Using end effector: {profile}")
+    return profile
+
+
 def write_scene(root, destination, arm_poses, arm_joints):
     """Add reference poses and publish the scene after MuJoCo validates it.
 
@@ -152,6 +225,13 @@ def write_scene(root, destination, arm_poses, arm_joints):
         arm_poses: Named six-axis position targets in radians.
         arm_joints: Arm joint names in the same order as the position targets.
     """
+    # The offscreen framebuffer must also fit full-resolution wrist streams.
+    camera = root.find(".//camera[@name='wrist_camera']")
+    width, height = map(int, camera.get("resolution").split())
+    display = root.find("visual/global")
+    for key, pixels in (("offwidth", width), ("offheight", height)):
+        if pixels > int(display.get(key, "0")):
+            display.set(key, str(pixels))
     with NamedTemporaryFile(prefix=".tabletop-build-", suffix=".xml", dir=destination.parent,
                             delete=False) as stream:
         staged = Path(stream.name)
@@ -178,8 +258,8 @@ def write_scene(root, destination, arm_poses, arm_joints):
         staged.unlink(missing_ok=True)
 
 
-def build_scene(config, destination):
-    """Assemble the workbench and tool geometry on the fixed-base arm."""
+def build_scene(config, destination, *, multi_object=False, populate=None, include_table=True):
+    """Assemble the arm, leaving the entire workspace to populate for imported arenas."""
     root = ET.parse(ARM_DIR / "robot.xml").getroot()
     root.set("model", "nova5_tabletop")
     compiler = root.find("compiler")
@@ -192,9 +272,11 @@ def build_scene(config, destination):
 
     world = root.find("worldbody")
     flange = world.find(".//body[@name='Link6']")
-    add_table(world, config)
-    add_gripper(root, flange, config["gripper"])
-    add_wrist_camera(flange, config["camera"])
+    if include_table:
+        add_table(world, config, multi_object=multi_object, bare=populate is not None)
+    if populate is not None:
+        populate(root, destination)
+    profile = attach_tool(root, flange, config, destination)
     ET.SubElement(root, "statistic", center="0.25 0 0.24", extent="1.25")
     visual = ET.SubElement(root, "visual")
     ET.SubElement(visual, "global", azimuth="135", elevation="-25", offwidth="960", offheight="640")
@@ -203,7 +285,7 @@ def build_scene(config, destination):
     old_keyframes = root.find("keyframe")
     root.remove(old_keyframes)
     arm_poses = {key.get("name"): np.fromstring(key.get("qpos"), sep=" ") for key in old_keyframes}
-    arm_poses["observe"] = config["observation_joints_rad"]
+    arm_poses["observe"] = config["observation_joints_rad"][profile]
 
     write_scene(root, destination, arm_poses, [f"joint{index}" for index in range(1, 7)])
 
@@ -211,17 +293,17 @@ def build_scene(config, destination):
 def main():
     """Generate the tabletop scene on top of the existing fixed-base arm."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--target", choices=("box", "bottle"), default="box",
-                        help="Build the stock cube or the bottle variant.")
+    parser.add_argument("--target", choices=("box", "bottle", "multi_object"), default="box",
+                        help="Build the cube, bottle, or multi-object layout.")
     options = parser.parse_args()
-    scene = SCENE_DIR / ("bottle.xml" if options.target == "bottle" else "scene.xml")
+    scene = SCENE_DIR / ("scene.xml" if options.target == "box" else f"{options.target}.xml")
     if not (ARM_DIR / "robot.xml").is_file():
         parser.error("Build the Nova 5 first with python scripts/dobot_nova5/build_nova5_model.py.")
     try:
         config = yaml.safe_load((SCENE_DIR / "config.yaml").read_text(encoding="utf-8"))
         if options.target == "bottle":
             config["target"] = config["bottle"]
-        build_scene(config, scene)
+        build_scene(config, scene, multi_object=options.target == "multi_object")
     except (OSError, ValueError, KeyError) as error:
         parser.exit(1, f"Tabletop scene build failed. {error}\n")
     print(f"Built {scene.relative_to(ROOT)}.")

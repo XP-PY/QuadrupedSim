@@ -1,0 +1,51 @@
+# Each row gives the MJCF joint/motor stem, ROS JointState name and gain group.
+# This defines vector order only. Hardware zeros and signs remain uncalibrated.
+axes:
+  - [FAR_ABAD, fr1_hip_roll, hip_roll]
+  - [FAR_HIP,  fr2_hip_pitch, hip_pitch]
+  - [FAR_KNEE, fr3_knee_pitch, knee_pitch]
+  - [FAR_FOOT, fr4_foot, wheel]
+  - [FBL_ABAD, fl1_hip_roll, hip_roll]
+  - [FBL_HIP,  fl2_hip_pitch, hip_pitch]
+  - [FBL_KNEE, fl3_knee_pitch, knee_pitch]
+  - [FBL_FOOT, fl4_foot, wheel]
+  - [RAR_ABAD, br1_hip_roll, hip_roll]
+  - [RAR_HIP,  br2_hip_pitch, hip_pitch]
+  - [RAR_KNEE, br3_knee_pitch, knee_pitch]
+  - [RAR_FOOT, br4_foot, wheel]
+  - [RBL_ABAD, bl1_hip_roll, hip_roll]
+  - [RBL_HIP,  bl2_hip_pitch, hip_pitch]
+  - [RBL_KNEE, bl3_knee_pitch, knee_pitch]
+  - [RBL_FOOT, bl4_foot, wheel]
+
+# Output-side torques in N m. Physical gear ratios (39 leg, 6 wheel) are
+# already accounted for at this interface. MJCF owns damping and armature.
+# Use the product wheel limit of 33 N m inside the wider URDF limit of 50.
+# Delay (physics steps), response time (s) and torque-speed curves are
+# unmeasured. Zero disables each feature in Sim2Motor.
+leg:
+  effort_limit: 150.0
+  delay_steps: 0
+  response_time: 0.0
+  stall_torque: 0.0
+  no_load_speed: 0.0
+wheel:
+  effort_limit: 33.0
+  delay_steps: 0
+  response_time: 0.0
+  stall_torque: 0.0
+  no_load_speed: 0.0
+
+# Effective gains estimated from the short 2026-12-16 capture (22 s).
+# kp in N m/rad, kd and feedforward per target speed in N m s/rad.
+# Reported effort offsets are excluded from the commanded torque.
+leg_gains:
+  hip_roll:   {kp: 90.0, kd: 0.884}
+  hip_pitch:  {kp: 120.0, kd: 0.927}
+  knee_pitch: {kp: 120.0, kd: 0.829}
+
+# These labels denote two observed gain sets, not firmware mode IDs.
+# The echo contains the feedforward already. Synthesize it only for simulation.
+wheel_modes:
+  hold:  {kd: 0.5, ff_per_rad_s: 0.05555555555555555}  # 1/18
+  drive: {kd: 0.2, ff_per_rad_s: 0.02222222222222222}  # 1/45

@@ -60,7 +60,12 @@ class Camera:
         self.messages = rgb, depth, info
 
     def capture(self, planning_frame, after_ns, timeout=12.0):
-        """Return a fresh aligned frame for which the capture-time TF is available."""
+        """Return a fresh aligned frame for which the capture-time TF is available.
+
+        Raises:
+            TimeoutError: No new synchronized image with a valid TF arrived in time.
+            ValueError: Images are not aligned or use an unsupported encoding.
+        """
         deadline = time.monotonic() + timeout
         last_error = "no synchronized images"
         while time.monotonic() < deadline:
@@ -98,4 +103,4 @@ class Camera:
                 color, depth_m, np.asarray(info.k).reshape(3, 3), stamp.nanoseconds,
                 depth.header.frame_id, planning_frame, transform_matrix(transform),
             )
-        raise RuntimeError(f"Timed out waiting for a fresh RGB-D observation: {last_error}.")
+        raise TimeoutError(f"Timed out waiting for a fresh RGB-D observation: {last_error}.")

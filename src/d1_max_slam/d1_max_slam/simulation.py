@@ -25,7 +25,7 @@ from std_msgs.msg import Header
 from tf2_ros import StaticTransformBroadcaster
 import yaml
 
-from d1_max_slam.acquisition import Acquisition
+from d1_max_slam.acquisition import PROFILES, Acquisition, firing_order
 from d1_max_slam.manual_motion import ManualMotion
 from d1_max_slam.point_cloud import point_cloud
 
@@ -154,7 +154,7 @@ def load_tum_trajectory(path):
 class Simulation(Node):
     """Publish Airy measurements during trajectory replay or manual driving."""
 
-    def __init__(self, model_path, lidar_config, scene_config):
+    def __init__(self, model_path, lidar_config, scene_config, acquisition_profile="default"):
         """Build the scene and schedule sensor publications on a shared clock."""
         lidars = lidar_config["lidars"]
         imus = {frame: lidar["imu"] for frame, lidar in lidars.items() if "imu" in lidar}
@@ -173,7 +173,9 @@ class Simulation(Node):
             raise ValueError("The IMU rate must be finite and positive.")
         if not (0 <= self._min_range < self._max_range < np.inf):
             raise ValueError("The scan range must contain finite, increasing distances.")
-        self._acquisition = Acquisition(lidar_config.get("acquisition", {}), self._scan_hz, lidars)
+        self._acquisition = Acquisition(
+            lidar_config.get("acquisition", {}), self._scan_hz, lidars, acquisition_profile,
+        )
         repeat = scene_config.get("repeat", "trajectory_tum" not in scene_config)
         self._tum = None
         self._end_ns = None
@@ -186,6 +188,15 @@ class Simulation(Node):
             trajectory = load_trajectory(scene_config["trajectory"], repeat)
             self._sample_base = partial(sample_trajectory, trajectory, repeat=repeat)
             self._end_ns = None if repeat else round(trajectory[-1, 0] * _NS_PER_SECOND)
+        replay_start = 0.0
+        if "replay_range_s" in scene_config:
+            replay_start, replay_end = map(float, scene_config["replay_range_s"])
+            if manual_config is not None or not 0 <= replay_start < replay_end < np.inf:
+                raise ValueError("replay_range_s requires automated replay and increasing nonnegative times.")
+            end_ns = round(replay_end * _NS_PER_SECOND)
+            if self._end_ns is not None and end_ns > self._end_ns:
+                raise ValueError("replay_range_s exceeds the trajectory duration.")
+            self._end_ns = end_ns
         self._model = load_model(model_path, lidars, scene_config["boxes"], scene_config.get("environment"))
         self._data = mujoco.MjData(self._model)
         base_joint = self._model.joint("floating_base")
@@ -195,15 +206,17 @@ class Simulation(Node):
         self._standing_height = self._data.qpos[self._base_address + 2]
         self._manual = (ManualMotion(self._model, self._data, base_joint, manual_config)
                         if manual_config is not None else None)
-        self._move_base(0.0)
+        self._move_base(replay_start)
 
         azimuth, elevation = scan_gen.generate_airy96()
         horizontal = np.cos(elevation)
-        self._rays = np.column_stack((
+        self._rays = firing_order(np.column_stack((
             horizontal * np.cos(azimuth), horizontal * np.sin(azimuth), np.sin(elevation),
-        ))
-        self._scan_index = 1
-        self._imu_index = 1
+        )))
+        # Preserve the full trajectory and its sampling grid. A clip contains
+        # stamps in (start, end] and starts fresh sensor random streams.
+        self._scan_index = int(replay_start * self._scan_hz) + 1
+        self._imu_index = int(replay_start * self._imu_hz) + 1
         chunks = lidar_config.get("ray_chunks_per_lidar", 4)
         if type(chunks) is not int or not 1 <= chunks <= 16:
             raise ValueError("ray_chunks_per_lidar must be an integer from 1 to 16.")
@@ -233,9 +246,13 @@ class Simulation(Node):
         self._tf.sendTransform([self._sensor_transform(lidar_config["base_frame"], frame)
                                 for frame in sensor_frames])
         self._steady_clock = Clock(clock_type=ClockType.STEADY_TIME)
-        self._start_ns = self._steady_clock.now().nanoseconds
+        self._start_ns = self._steady_clock.now().nanoseconds - round(replay_start * _NS_PER_SECOND)
         publish = self._publish_observations
-        if self._manual is not None:
+        if self._manual is None:
+            # Give DDS readers time to discover the high-rate IMU publishers
+            # before the first scheduled sample, without shifting ROS stamps.
+            self._start_ns += _NS_PER_SECOND // 2
+        else:
             self.create_subscription(Twist, "/cmd_vel", self._receive_twist,
                                      QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
             self.get_logger().info("Manual motion enabled. Waiting for /cmd_vel.")
@@ -246,7 +263,8 @@ class Simulation(Node):
         rate_description = "target Hz" if self._manual is not None else "Hz simulation time"
         self.get_logger().info(
             f"Publishing {len(lidars)} Airy-96 scans at {self._scan_hz:g} {rate_description} "
-            f"with {len(self._rays)} rays per sensor."
+            f"with {len(self._rays)} rays per sensor, profile={acquisition_profile}, "
+            f"sweep={self._acquisition.duration:g} s, distortion={self._acquisition.distort}."
         )
         if imus:
             self.get_logger().info(f"Publishing {len(imus)} Airy IMUs at {self._imu_hz:g} {rate_description}.")
@@ -273,7 +291,7 @@ class Simulation(Node):
         dofs = slice(self._base_dof_address, self._base_dof_address + 6)
         if self._manual is not None:
             self._manual.advance(elapsed_s)
-            if self._acquisition.timed:
+            if self._acquisition.distort:
                 self._acquisition.remember(elapsed_s, base_pose)
         elif self._tum is not None:
             position, rotation = self._tum
@@ -329,14 +347,13 @@ class Simulation(Node):
         return poses
 
     def _trace_batch(self, data, frame, group, poses):
-        """Trace sectors at their own poses, with signed seconds from the common stamp."""
+        """Trace ranges at the past poses without warping hits into the end frame."""
         if poses is None:
             return self._trace_rays(data, frame, group[0][1])
         hits = []
         for offset, rays in group:
             data.qpos[self._base_address:self._base_address + 7] = poses[offset]
-            xyz = self._trace_rays(data, frame, rays)
-            hits.append(np.column_stack((xyz, np.full(len(xyz), offset))))
+            hits.append(self._trace_rays(data, frame, rays))
         return np.concatenate(hits)
 
     def _trace_rays(self, data, frame, rays):
@@ -350,8 +367,8 @@ class Simulation(Node):
             self._model, data, site.xpos, world_rays.reshape(-1),
             _RAY_GROUPS, 1, -1, hit_geom, ranges, len(rays), self._max_range,
         )
-        valid = (hit_geom >= 0) & (ranges >= self._min_range) & (ranges <= self._max_range)
-        return rays[valid] * ranges[valid, None]
+        ranges[hit_geom < 0] = -1.0
+        return ranges
 
     def _publish_observations(self):
         """Publish every scheduled replay sample in timestamp order."""
@@ -427,8 +444,8 @@ class Simulation(Node):
         for frame, batches in self._batches.items():
             jobs = []
             poses = None
-            advance = self._acquisition.delay if frame == "rslidar_tail" else 0.0
-            if self._acquisition.timed:
+            advance = self._acquisition.advance(frame)
+            if self._acquisition.distort:
                 offsets = [offset - advance for _, group in batches for offset, _ in group]
                 poses = dict(zip(offsets, self._scan_poses(self._data.time + np.asarray(offsets))))
             for data, group in batches:
@@ -443,8 +460,8 @@ class Simulation(Node):
     def _finish_scans(self):
         """Join batches in pattern order and publish both sensors with the same timestamp."""
         for frame, jobs in self._pending_scans.items():
-            points = np.concatenate([job.result() for job in jobs])
-            points = self._acquisition.measure(frame, points, (self._min_range, self._max_range))
+            ranges = np.concatenate([job.result() for job in jobs])
+            points = self._acquisition.measure(frame, self._rays, ranges, (self._min_range, self._max_range))
             cloud = point_cloud(points, frame, self._pending_truth.header.stamp)
             self._cloud_publishers[frame].publish(cloud)
         self._truth_publisher.publish(self._pending_truth)
@@ -457,6 +474,7 @@ def main():
     parser.add_argument("--model", type=Path, default=Path("sim/robots/d1_max/scene.xml"))
     parser.add_argument("--lidar-config", type=Path, default=Path("sim/robots/d1_max/d1_max_lidar.yaml"))
     parser.add_argument("--scene-config", type=Path, default=Path("sim/scenes/d1_max_slam/config.yaml"))
+    parser.add_argument("--acquisition-profile", choices=PROFILES, default="default")
     parser.add_argument("--viewer", metavar="FRAME", help="Open the manual viewer using this RViz frame.")
     parser.add_argument("--odometry-topic", help="Watch this topic for estimator readiness.")
     parser.add_argument("--save-service", help="Map export service for the selected estimator.")
@@ -492,7 +510,7 @@ def main():
             scene_config["trajectory_tum"] = trajectory
         if args.viewer:
             print(f"Loading D1 Max and {scene_path}. The MuJoCo window will open when ready.", flush=True)
-        node = Simulation(model_path, lidar_config, scene_config)
+        node = Simulation(model_path, lidar_config, scene_config, args.acquisition_profile)
         if args.viewer:
             node.run_interactive(args.viewer, args.odometry_topic, args.save_service)
         else:

@@ -1,3 +1,4 @@
 algorithm: kiss_slam
 source: simulation
 lidar: dual
+pair_tolerance_ms: 1.0  # Maximum difference between front and rear header stamps.

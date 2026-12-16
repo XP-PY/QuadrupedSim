@@ -1,0 +1,104 @@
+Panels: []
+Visualization Manager:
+  Class: ""
+  Enabled: true
+  Global Options:
+    Fixed Frame: dummy_link
+    Background Color: 32; 38; 48
+    Frame Rate: 30
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Table plane
+      Cell Size: 0.1
+      Plane Cell Count: 12
+      Color: 96; 120; 135
+      Alpha: 0.35
+      Enabled: true
+    - Class: moveit_rviz_plugin/PlanningScene
+      Name: MoveIt scene
+      Planning Scene Topic: /monitored_planning_scene
+      Robot Description: robot_description
+      Scene Geometry:
+        Scene Alpha: 0.25
+        Show Scene Geometry: true
+      Scene Robot:
+        Show Robot Visual: true
+        Show Robot Collision: false
+      Enabled: true
+    - Class: moveit_rviz_plugin/Trajectory
+      Name: Planned motion
+      Robot Description: robot_description
+      Trajectory Topic: /display_planned_path
+      Loop Animation: false
+      Robot Alpha: 0.30
+      Enabled: true
+    - Class: rviz_default_plugins/Image
+      Name: Wrist RGB
+      Option: rgb
+      Topic: {Value: /wrist_camera/color, Reliability Policy: Best Effort, Depth: 2}
+      Enabled: true
+    - Class: rviz_default_plugins/Image
+      Name: Depth (m)
+      Option: depth
+      Topic: {Value: /wrist_camera/depth, Reliability Policy: Best Effort, Depth: 2}
+      Normalize Range: false
+      Min Value: 0.04
+      Max Value: 0.60
+      Enabled: true
+    - Class: rviz_default_plugins/Image
+      Name: Selection
+      Option: segmentation
+      Topic: {Value: /visual_grasping/preview, Depth: 1}
+      Enabled: true
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Observed scene
+      Option: pointcloud
+      Topic: {Value: /visual_grasping/scene_points, Depth: 1}
+      Position Transformer: XYZ
+      Color Transformer: FlatColor
+      Color: 154; 183; 216
+      Style: Points
+      Size (Pixels): 1
+      Alpha: 0.42
+      Enabled: true
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Target
+      Option: pointcloud
+      Topic: {Value: /visual_grasping/target_points, Depth: 1}
+      Position Transformer: XYZ
+      Color Transformer: FlatColor
+      Color: 55; 233; 155
+      Style: Points
+      Size (Pixels): 2
+      Enabled: true
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Obstacle bounds
+      Option: collision_boxes
+      Topic: {Value: /visual_grasping/collision_boxes}
+      Enabled: true
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Grasp candidates
+      Option: grasp_candidates
+      Topic: {Value: /visual_grasping/grasp_candidates}
+      Enabled: true
+    - Class: rviz_default_plugins/Marker
+      Name: Selected grasp
+      Topic: {Value: /visual_grasping/selected_grasp}
+      Enabled: true
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Select
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 1.38
+      Pitch: 0.44
+      Yaw: 5.4
+      Focal Point: {X: 0.24, Y: 0, Z: 0.28}
+Window Geometry:
+  # Saved Qt dock layout: RGB, depth and preview stacked in the left column.
+  QMainWindow State: "000000ff00000000fd0000000100000000000000f1000002dffc0200000004fb000000120057007200690073007400200052004700420100000000000000c60000002400fffffffb000000120044006500700074006800200028006d002901000000cc000000c50000002400fffffffb0000001200530065006c0065006300740069006f006e0100000197000000c60000002400fffffffb000000100044006900730070006c00610079007301000002630000007c0000002400ffffff00000297000002df00000004000000040000000800000008fc00000000"
+  Width: 1120
+  Height: 800
+  X: 400
+  Y: 35

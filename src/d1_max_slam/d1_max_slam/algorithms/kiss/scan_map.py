@@ -4,6 +4,7 @@ from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
 from multiprocessing.reduction import DupFd
 import os
+import signal
 from tempfile import TemporaryFile
 
 from kiss_icp.mapping import VoxelHashMap
@@ -72,7 +73,11 @@ class ScanMap:
         self._preview = {} if live else None
         # A separate interpreter keeps native voxel insertions from blocking ROS
         # callbacks. Spawn avoids forking the running ROS and ray-tracing threads.
-        self._writer = ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) if live else None
+        # The parent handles terminal interrupts and drains the writer in close().
+        self._writer = ProcessPoolExecutor(
+            max_workers=1, mp_context=get_context("spawn"),
+            initializer=signal.signal, initargs=(signal.SIGINT, signal.SIG_IGN),
+        ) if live else None
 
     def close(self):
         """Release the temporary scans after the last export."""

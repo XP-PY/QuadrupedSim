@@ -4,6 +4,7 @@
 import argparse
 import json
 from pathlib import Path
+import sys
 
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry
@@ -160,16 +161,18 @@ def add_voxels(cells, points, pose, voxel):
     cells.update(map(tuple, unique))
 
 
-def make_maps(bag, truth, aligned, extrinsics, clouds, voxel, body_mask, native_map=None, strict=False):
-    """Accumulate a common dual-Airy reference map and an estimated map from the selected clouds."""
-    reference, reconstruction = set(), set()
-    samples = {topic: set() for topic in DEFAULT_CLOUDS}
-    for topic, message in records(bag, dict.fromkeys(DEFAULT_CLOUDS, PointCloud2)):
+def recorded_map(bag, poses, extrinsics, topics, voxel, body_mask, strict=False):
+    """Project selected recorded scans using poses and extrinsics for their own bag."""
+    cells = set()
+    samples = {topic: set() for topic in topics}
+    for topic, message in records(bag, dict.fromkeys(topics, PointCloud2)):
         time = stamp(message)
-        if time not in truth:
+        if time not in poses:
             continue
         if strict and time in samples[topic]:
             raise ValueError(f"Duplicate clean reference timestamp on {topic}.")
+        if strict and any(field.name in ("time", "time_offset_s") for field in message.fields):
+            raise ValueError("Use instantaneous XYZ scans from acquisition_profile:=clean as the reference.")
         samples[topic].add(time)
         if message.header.frame_id not in extrinsics:
             raise ValueError(f"Missing base_link TF for {message.header.frame_id}.")
@@ -177,17 +180,12 @@ def make_maps(bag, truth, aligned, extrinsics, clouds, voxel, body_mask, native_
         points = read_points_numpy(message, field_names=["x", "y", "z"], skip_nans=True)
         points = rotation.apply(points) + position
         points = points[np.linalg.norm(points, axis=1) >= body_mask]
-        add_voxels(reference, points, truth[time], voxel)
-        if topic in clouds and time in aligned:
-            add_voxels(reconstruction, points, aligned[time], voxel)
-    if strict and any(times != truth.keys() for times in samples.values()):
+        add_voxels(cells, points, poses[time], voxel)
+    if strict and any(times != poses.keys() for times in samples.values()):
         raise ValueError("The clean bag needs both LiDAR scans at every ground-truth timestamp.")
-    if not all(samples.values()) or (native_map is None and not reconstruction):
-        raise ValueError("The map requires both reference streams and at least one estimated scan.")
-    reference_points = (np.asarray(sorted(reference), dtype=float) + 0.5) * voxel
-    if native_map is not None:
-        return reference_points, native_map
-    return reference_points, (np.asarray(sorted(reconstruction), dtype=float) + 0.5) * voxel
+    if not all(samples.values()) or not cells:
+        raise ValueError("No usable map points or missing scans for the selected topics.")
+    return (np.asarray(sorted(cells), dtype=float) + 0.5) * voxel
 
 
 def map_metrics(reference, reconstruction, thresholds):
@@ -236,7 +234,7 @@ def main():
     parser.add_argument("--trajectory", type=Path, help="Optimized TUM trajectory produced by a SLAM backend.")
     parser.add_argument("--before-loops", type=Path, help="Evaluate a paired unoptimized odometry.tum file.")
     parser.add_argument("--reference-bag", type=Path,
-                        help="Clean synchronized dual-LiDAR bag for scoring a perturbed SLAM map.")
+                        help="Clean synchronized dual-LiDAR bag for scoring a perturbed map.")
     parser.add_argument("--map", type=Path, help="Exported SLAM PLY map in the same frame as --trajectory.")
     parser.add_argument("--lidar", choices=("front", "rear", "dual"), default="front")
     parser.add_argument("--voxel-m", type=float, default=0.025)
@@ -248,15 +246,17 @@ def main():
         parser.error("--body-mask-m must be finite and nonnegative.")
     if bool(args.map) != bool(args.trajectory):
         parser.error("Supply --trajectory and --map together for SLAM evaluation.")
-    if args.reference_bag and not args.map:
-        parser.error("--reference-bag requires --trajectory and --map.")
     if args.before_loops and not args.trajectory:
         parser.error("--before-loops requires --trajectory and --map.")
 
     try:
         truth, estimated, extrinsics = read_poses(args.bag, None if args.trajectory else args.odometry)
+        reference_tf = extrinsics
         if args.reference_bag:
-            extrinsics = clean_reference(args.reference_bag, truth)
+            reference_tf = clean_reference(args.reference_bag, truth)
+        else:
+            print("Using input scans for both maps. Supply --reference-bag for an independent clean reference.",
+                  file=sys.stderr)
         if args.trajectory:
             estimated = load_tum_poses(args.trajectory)
         aligned, transform, scores = trajectory_metrics(truth, estimated)
@@ -265,7 +265,6 @@ def main():
             if raw.keys() != estimated.keys():
                 raise ValueError("The pre-loop and optimized timestamps must agree.")
             before = trajectory_metrics(truth, raw)[2]
-        native_map = None
         clouds = DEFAULT_CLOUDS if args.lidar == "dual" else [f"/{args.lidar}_lidar"]
         source = "odometry_reconstruction"
         if args.map:
@@ -282,11 +281,14 @@ def main():
                 raise ValueError("The exported SLAM map has no finite points.")
             cells = set()
             add_voxels(cells, points, transform, args.voxel_m)
-            native_map = (np.asarray(sorted(cells), dtype=float) + 0.5) * args.voxel_m
-            clouds = ()
-        reference, reconstruction = make_maps(
-            args.reference_bag or args.bag, truth, aligned, extrinsics, clouds, args.voxel_m,
-            args.body_mask_m, native_map, strict=bool(args.reference_bag)
+            reconstruction = (np.asarray(sorted(cells), dtype=float) + 0.5) * args.voxel_m
+        else:
+            reconstruction = recorded_map(
+                args.bag, aligned, extrinsics, clouds, args.voxel_m, args.body_mask_m,
+            )
+        reference = recorded_map(
+            args.reference_bag or args.bag, truth, reference_tf, DEFAULT_CLOUDS, args.voxel_m,
+            args.body_mask_m, strict=bool(args.reference_bag),
         )
         report = {
             "trajectory": scores,

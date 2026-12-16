@@ -5,15 +5,13 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import perf_counter
 
-from kiss_icp.kiss_icp import KissICP
 from kiss_icp.voxelization import voxel_down_sample
 from kiss_slam.config import load_config
 from kiss_slam.slam import KissSLAM
 import numpy as np
-from scipy.spatial.transform import RigidTransform, Rotation
+from scipy.spatial.transform import Rotation
 import yaml
 
-from d1_max_slam.algorithms.kiss.plane_refinement import PlaneRefinement
 from d1_max_slam.algorithms.kiss.scan_map import ScanMap, transform, write_cloud
 
 
@@ -23,7 +21,7 @@ def load_slam_config(config_path):
 
 
 def _load_settings(config_path):
-    """Separate project map and simulation settings from upstream defaults."""
+    """Separate map export settings from the upstream KISS-SLAM configuration."""
     path = Path(config_path)
     try:
         with path.open(encoding="utf-8") as stream:
@@ -31,7 +29,7 @@ def _load_settings(config_path):
     except yaml.YAMLError as error:
         raise ValueError(f"Cannot load KISS-SLAM configuration {path}: {error}") from error
     if not isinstance(document, dict) or "kiss_slam" not in document:
-        return load_config(path), None, False, 1.0, "ideal"
+        return load_config(path), None
 
     section = document["kiss_slam"]
     settings = section.get("ros__parameters") if isinstance(section, dict) else None
@@ -42,75 +40,20 @@ def _load_settings(config_path):
     if output is not None and (not isinstance(output, dict) or
                                not required <= set(output) <= required | {"preview_voxel_size"}):
         raise ValueError("map_output requires voxel_size and scan_stride, with optional preview_voxel_size.")
-    refine = settings.pop("refine_simulated_planes", False)
-    if not isinstance(refine, bool):
-        raise ValueError("refine_simulated_planes must be a boolean.")
-    weight = settings.pop("refined_loop_weight", 1.0)
-    if type(weight) not in (int, float) or not 0 < weight <= 1:
-        raise ValueError("refined_loop_weight must be greater than zero and at most one.")
-    profile = settings.pop("simulated_plane_profile", "ideal")
-    if profile not in ("ideal", "noisy"):
-        raise ValueError("simulated_plane_profile must be ideal or noisy.")
     # Reuse the upstream file loader so it still computes its dependent defaults.
     with NamedTemporaryFile(mode="w", suffix=".yaml", encoding="utf-8") as stream:
         yaml.safe_dump(settings, stream)
         stream.flush()
-        return load_config(Path(stream.name)), output, refine, weight, profile
-
-
-class IndoorSimulationICP(KissICP):
-    """Limit false stationary correspondences from perfectly flat simulated surfaces."""
-
-    def __init__(self, config, refine=True, noisy=False):
-        """Start source thinning with optional consecutive-scan plane refinement."""
-        super().__init__(config)
-        if refine:
-            self.registration = PlaneRefinement(self.registration, noisy=noisy, deskew=config.data.deskew)
-        self._previous_keys = None
-
-    def voxelize(self, iframe):
-        """Thin repeated ICP source samples while retaining the original mapping clouds."""
-        source, local_map = super().voxelize(iframe)
-        if isinstance(self.registration, PlaneRefinement):
-            self.registration.set_scan(local_map, self.last_pose)
-        # Motion parallel to a plane can leave exact synthetic hits unchanged
-        # in the body frame. Compare whole XYZ triplets, including vertical walls.
-        mm = np.ascontiguousarray(np.rint(source * 1000), dtype=np.int32)
-        keys = mm.view(np.dtype((np.void, 3 * mm.itemsize))).ravel()
-        previous, self._previous_keys = self._previous_keys, keys
-        indices = np.arange(len(source))
-        if previous is not None:
-            repeated = np.isin(keys, previous)
-            # At rest almost every hit repeats. Keep enough constraints to restart.
-            if np.count_nonzero(~repeated) > 0.02 * len(source):
-                # Retain some wall constraints to prevent lateral drift at startup.
-                keep = ~repeated | (indices % 8 == 0)
-                return source[keep], local_map
-
-        _, bins, counts = np.unique(mm[:, 2], return_inverse=True, return_counts=True)
-        dominant = counts[bins] >= 0.1 * len(source)
-        keep = ~dominant | (indices % 10 == 0)
-        return source[keep], local_map
+        return load_config(Path(stream.name)), output
 
 
 class MappingKissSlam(KissSLAM):
     """Retain the complete native voxel submaps for global point cloud export."""
 
-    def __init__(self, config, loop_weight=1.0):
+    def __init__(self, config):
         """Start KISS-SLAM with storage for finalized submap points."""
         super().__init__(config)
         self.submap_points = {}
-        self.loop_weight = loop_weight
-
-    def compute_closures(self, query_id, query):
-        """Scale only accepted loop factors, keeping sequential odometry edges unchanged."""
-        if self.loop_weight == 1.0:
-            return super().compute_closures(query_id, query)
-        accepted, source, target, pose = self.closer.compute(query_id, query, self.local_map_graph)
-        if accepted:
-            self.closures.append((source, target))
-            self.optimizer.add_factor(source, target, pose, self.loop_weight * np.eye(6))
-            self.optimize_pose_graph()
 
     def generate_new_node(self):
         """Keep the mapped voxels before the backend clears them at a submap boundary."""
@@ -131,26 +74,6 @@ class MappingKissSlam(KissSLAM):
         return poses
 
 
-def deskew_scan(points, last_delta, interval_s):
-    """Move hits to the frame end with the previous measured body twist.
-
-    Args:
-        points: Body-frame XYZ and signed seconds relative to the scan stamp.
-        last_delta: Previous relative transform between two registered scans.
-        interval_s: Elapsed seconds over which last_delta was measured.
-    """
-    if points.shape[1] != 4:
-        raise ValueError("Deskew requires the time_offset_s field on both simulated clouds.")
-    offsets = points[:, 3]
-    if not np.isfinite(offsets).all() or np.any(offsets > 0) or interval_s <= 0:
-        raise ValueError("Expected finite nonpositive time offsets and a positive scan interval.")
-    times, indices = np.unique(offsets, return_inverse=True)
-    # Keep the actual time scale even when the two sensors span different intervals.
-    twist = RigidTransform.from_matrix(last_delta).as_exp_coords() / interval_s
-    poses = RigidTransform.from_exp_coords(times[:, None] * twist).as_matrix()
-    return np.einsum("nij,nj->ni", poses[indices, :3, :3], points[:, :3]) + poses[indices, :3, 3]
-
-
 def _write_trajectory(path, stamps, poses):
     """Write one XYZ and XYZW pose per nanosecond acquisition stamp in TUM format."""
     with path.open("w", encoding="ascii") as stream:
@@ -163,16 +86,14 @@ def _write_trajectory(path, stamps, poses):
 class SlamSession:
     """Keep one KISS-SLAM graph and the acquisition times associated with its poses."""
 
-    def __init__(self, config_path, thin_horizontal_planes=False, live=False):
-        """Start a fresh graph with optional simulated-scan processing and live preview."""
-        self.config, output, refine, weight, profile = _load_settings(config_path)
+    def __init__(self, config_path, live=False, deskew=None):
+        """Start the upstream estimator with optional live preview and deskew override."""
+        self.config, output = _load_settings(config_path)
+        if deskew is not None:
+            self.config.odometry.preprocessing.deskew = deskew
         self.deskew = self.config.odometry.preprocessing.deskew
-        self.profile = profile if thin_horizontal_planes and refine else None
-        self.backend = MappingKissSlam(self.config, weight if self.profile == "ideal" and not self.deskew else 1.0)
-        if thin_horizontal_planes:
-            self.backend.odometry = IndoorSimulationICP(
-                self.config.kiss_icp_config(), refine=refine, noisy=profile == "noisy",
-            )
+        self.backend = MappingKissSlam(self.config)
+        self.timed_scans = 0
         self.stamps = []
         self.scan_map = ScanMap(**output, live=live) if output else None
         self.live = live
@@ -187,24 +108,25 @@ class SlamSession:
         """Register a base-frame scan and return its current map-to-base transform."""
         if self.stamps and stamp <= self.stamps[-1]:
             raise ValueError("KISS-SLAM scan timestamps must be strictly increasing.")
-        if self.deskew and points.shape[1] != 4:
-            raise ValueError("Deskew requires a timed cloud with time_offset_s.")
-        if not self.stamps and points.shape[1] == 4:
-            # Timing experiments have different odometry errors even without deskew.
-            self.backend.loop_weight = 1.0
-        # The first two scans do not yet have a measured velocity. Pass an empty
-        # time vector to upstream KISS so the same points are corrected only once.
-        if self.deskew and len(self.stamps) > 1:
-            interval = (self.stamps[-1] - self.stamps[-2]) * 1e-9
-            points = deskew_scan(points, self.backend.odometry.last_delta, interval)
-        else:
-            points = points[:, :3]
+        xyz = np.ascontiguousarray(points[:, :3], dtype=np.float64)
+        times = np.empty(0)
+        # KISS normalizes the time span internally. A constant timestamp has no span.
+        if points.shape[1] == 4 and np.ptp(points[:, 3]) > 0:
+            times = np.ascontiguousarray(points[:, 3], dtype=np.float64)
+
         # process_scan may finalize this node and start a new one on this scan.
         node = self.backend.local_map_graph.last_local_map
-        # The native Vector3dVector fast path needs contiguous doubles.
-        self.backend.process_scan(np.ascontiguousarray(points, dtype=np.float64), np.empty(0))
-        if self.scan_map is not None:
-            self.scan_map.add(len(self.stamps), points, node)
+        index = len(self.stamps)
+        export_points = None
+        if self.scan_map is not None and index % self.scan_map.scan_stride == 0:
+            # KISS-SLAM does not return the registered cloud. Reproduce only the
+            # export sample with the same native preprocessor and pre-update delta.
+            icp = self.backend.odometry
+            export_points = icp.preprocessor.preprocess(xyz, times, icp.last_delta)
+        self.backend.process_scan(xyz, times)
+        if export_points is not None:
+            self.scan_map.add(index, export_points, node)
+        self.timed_scans += int(times.size > 0)
         self._saved_points = None
         self.stamps.append(stamp)
         return self.backend.local_map_graph.last_local_map.endpose
@@ -263,17 +185,15 @@ class SlamSession:
         summary = {
             "scans": len(stamps),
             "deskew": self.deskew,
+            "timed_scans": self.timed_scans,
             "map_source": "optimized_scans" if scan_map else "native_slam_map",
             "map_voxel_m": scan_map.voxel_size if scan_map else voxel_size,
             "preview_voxel_m": scan_map.preview_voxel_size if scan_map else voxel_size,
             "map_scans": len(scan_map.scans) if scan_map else len(stamps),
             "map_scan_stride": scan_map.scan_stride if scan_map else 1,
             "cache_bytes": scan_map.cache_bytes if scan_map else 0,
-            "simulated_plane_refinement": isinstance(self.backend.odometry.registration, PlaneRefinement),
-            "simulated_plane_profile": self.profile,
             "splitting_distance_m": self.backend.local_map_splitting_distance,
             "loop_overlap_threshold": self.backend.closer.overlap_threshold,
-            "loop_weight": self.backend.loop_weight,
             "submaps": len(submaps),
             "accepted_loop_closures": [[int(a), int(b)] for a, b in self.backend.get_closures()],
             "snapshot_s": perf_counter() - started,

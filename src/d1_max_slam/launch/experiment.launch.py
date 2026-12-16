@@ -4,6 +4,8 @@ from pathlib import Path
 import re
 
 from ament_index_python.packages import get_package_share_directory
+from d1_max_slam.lidar_extrinsics import LIDAR_FRAMES, load_extrinsics
+from d1_max_slam.scan_pairs import DEFAULT_PAIR_TOLERANCE_MS
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
@@ -19,8 +21,8 @@ from launch_ros.actions import Node
 import yaml
 
 
-_LIDAR_FRAMES = {"front": "rslidar_head", "rear": "rslidar_tail"}
-_SIMULATION_FILES = {
+_SIMULATION_ARGS = {
+    "acquisition_profile": "default",
     "model": "sim/robots/d1_max/scene.xml",
     "lidar_config": "sim/robots/d1_max/d1_max_lidar.yaml",
     "scene_config": "sim/scenes/d1_max_slam/config.yaml",
@@ -80,7 +82,9 @@ def setup(context):
     if len(adapters) > 1:
         raise ValueError(f"Multiple launch adapters found for algorithm {algorithm!r}.")
     adapter = adapters[0]
-    parameters = package / "config/algorithms" / f"{adapter.parent.name}.yaml"
+    override = LaunchConfiguration("algorithm_config").perform(context)
+    parameters = (Path(override).expanduser() if override else
+                  package / "config/algorithms" / f"{adapter.parent.name}.yaml")
     if not parameters.is_file():
         raise ValueError(f"Missing parameters for algorithm {algorithm!r} at {parameters}.")
 
@@ -92,16 +96,34 @@ def setup(context):
         raise ValueError("lidar must be front, rear or dual.")
 
     actions = []
-    sides = tuple(_LIDAR_FRAMES) if lidar == "dual" else (lidar,)
+    sides = tuple(LIDAR_FRAMES) if lidar == "dual" else (lidar,)
     topics = {side: f"/{side}_lidar" for side in sides}
     base_frame = "base_link"
+    map_frame = "map"
     simulated_topics = source in ("simulation", "running_simulation")
+    if source == "robot":
+        base_frame = profile.get("base_frame", base_frame)
+        map_frame = profile.get("map_frame", map_frame)
+        if any(not isinstance(frame, str) or not frame.strip() for frame in (base_frame, map_frame)):
+            raise ValueError("Set nonempty base_frame and map_frame strings for the robot.")
+    if "lidar_extrinsics" in profile:
+        path = profile["lidar_extrinsics"]
+        if source != "robot" or not isinstance(path, str) or not path.strip():
+            raise ValueError("lidar_extrinsics requires a file path and source: robot.")
+        path = (profile_path.parent / Path(path).expanduser()).resolve()
+        # Fail launch before starting a mapper that would wait indefinitely for invalid TF.
+        load_extrinsics(path, base_frame)
+        actions.append(Node(
+            package="d1_max_slam", executable="static_lidar_tf", output="screen",
+            parameters=[{"base_frame": base_frame, "extrinsics_file": str(path),
+                         "frames": [LIDAR_FRAMES[side] for side in sides]}],
+        ))
     if simulated_topics:
         lidar_config = LaunchConfiguration("lidar_config").perform(context)
         config = read_mapping(Path(lidar_config).expanduser())
         try:
             base_frame = config["base_frame"]
-            topics = {side: config["lidars"][_LIDAR_FRAMES[side]]["topic"] for side in sides}
+            topics = {side: config["lidars"][LIDAR_FRAMES[side]]["topic"] for side in sides}
         except (KeyError, TypeError) as error:
             raise ValueError(f"The simulation LiDAR configuration must define {lidar} and base_frame.") from error
         if any(not isinstance(value, str) or not value for value in (base_frame, *topics.values())):
@@ -109,19 +131,23 @@ def setup(context):
     if lidar == "dual":
         if topics["front"] == topics["rear"]:
             raise ValueError("Dual LiDAR fusion requires two distinct input topics.")
+        tolerance = profile.get("pair_tolerance_ms", DEFAULT_PAIR_TOLERANCE_MS)
+        if type(tolerance) not in (int, float):
+            raise ValueError("pair_tolerance_ms must be a number in milliseconds.")
         topic = "/d1_max_slam/fused_lidar"
         actions.append(Node(
             package="d1_max_slam", executable="lidar_fusion", output="screen",
-            parameters=[{"base_frame": base_frame, "use_sim_time": source != "robot"}],
+            parameters=[{"base_frame": base_frame, "use_sim_time": source != "robot",
+                         "pair_tolerance_ms": float(tolerance)}],
             remappings=[*topics.items(), ("points", topic)],
         ))
     else:
         topic = topics[lidar]
     if source == "simulation":
-        files = {key: LaunchConfiguration(key).perform(context) for key in _SIMULATION_FILES}
+        simulation_args = {key: LaunchConfiguration(key).perform(context) for key in _SIMULATION_ARGS}
         actions.append(IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(package / "launch/simulation.launch.py")),
-            launch_arguments=files.items(),
+            launch_arguments=simulation_args.items(),
         ))
     elif source == "bag":
         actions.append(play_bag(profile, profile_path, topics.values()))
@@ -131,9 +157,10 @@ def setup(context):
         launch_arguments={
             "input_topic": topic,
             "base_frame": base_frame,
+            "map_frame": map_frame,
             "algorithm_config": str(parameters),
             "use_sim_time": "false" if source == "robot" else "true",
-            "simulated_scans": "true" if simulated_topics else "false",
+            "simulation_replay": "true" if source == "simulation" else "false",
             # Recorded TF and the live robot may already publish the base frame's parent.
             "publish_odom_tf": "true" if simulated_topics else "false",
         }.items(),
@@ -151,13 +178,14 @@ def setup(context):
 
 
 def generate_launch_description():
-    """Expose the experiment profile and the existing simulation file overrides."""
+    """Expose the experiment profile and the existing sensor simulation overrides."""
     package = Path(get_package_share_directory("d1_max_slam"))
     return LaunchDescription([
         DeclareLaunchArgument(
             "experiment_config", default_value=str(package / "config/experiments/kiss_icp.yaml"),
             description="YAML profile selecting the algorithm, data source and LiDAR.",
         ),
+        DeclareLaunchArgument("algorithm_config", default_value="", description="Override the algorithm YAML."),
         DeclareLaunchArgument(
             "slam_output", default_value="results/d1_max_slam/kiss_slam",
             description="Output directory for KISS-SLAM map and graph exports.",
@@ -166,6 +194,6 @@ def generate_launch_description():
             "map_publish_period_s", default_value="10.0",
             description="Time between KISS-SLAM global map updates, in seconds of scan time.",
         ),
-        *(DeclareLaunchArgument(name, default_value=path) for name, path in _SIMULATION_FILES.items()),
+        *(DeclareLaunchArgument(name, default_value=path) for name, path in _SIMULATION_ARGS.items()),
         OpaqueFunction(function=setup),
     ])

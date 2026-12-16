@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""Run a named multi-object benchmark or inspect a single layout interactively."""
+
+import argparse
+from collections import deque
+from contextlib import ExitStack
+import csv
+from datetime import datetime
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+import rclpy
+import yaml
+
+from compare import simulation, summarize
+from visual_grasping.configuration import (
+    CAMERA_MODELS, SCENE_ROOT, STRATEGIES, load_interactive, resolve_camera_model, session_settings,
+)
+from visual_grasping.evaluation.protocol import (
+    bin_boxes, layout_fingerprint, load_protocol, mesh_key, placement_xy, scene_path,
+    session_prompt,
+)
+from visual_grasping.evaluation.pick_place import (
+    MODES, SAMPLING, bin_scores, configure, episode_metrics, episode_summary, random_single_targets, reset_poses,
+)
+from visual_grasping.evaluation.scoring import aggregate
+from visual_grasping.evaluation.fixtures import case_id, read_cases
+from visual_grasping.evaluation.metrics import diagnostics, wilson
+from visual_grasping.interactive.inference import endpoints, healthy
+from visual_grasping.perception.grasp_generation.preset import validate_library
+from visual_grasping.tool_geometry import library_directory, tool_dimensions
+
+
+CONFIG = Path("src/visual_grasping/config")
+
+
+def dump(path, data):
+    """Publish a complete JSON record after a trial or progress update."""
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def session(spec, layout, names, args, folder):
+    """Bind an existing grasp route to a layout with separate, user-provided prompts."""
+    path = scene_path(spec, layout)
+    root = ET.parse(path).getroot() if path.is_file() else None
+    if root is None or root.get("model") != layout_fingerprint(spec, layout):
+        raise ValueError(f"Missing or stale {path}. Run python -m scripts.visual_grasping.build_benchmark.")
+    base = session_settings(CONFIG / "interactive.yaml")
+    route = base["routes"][args.route]
+    pipeline = yaml.safe_load((CONFIG / base["pipeline_config"]).read_text(encoding="utf-8"))
+    tracking = yaml.safe_load((CONFIG / pipeline["tracking_config"]).read_text(encoding="utf-8"))
+    # Registration uses offline CAD only. No model ID is passed to Point2Pose.
+    tracking["foundationpose"]["meshes"] = {}
+    targets = []
+    for name in names:
+        item = spec["layouts"][layout][name]
+        placement_xy(root, item.get("zone"))
+        target = {"name": name, "zone": item.get("zone"), **session_prompt(item["query"])}
+        if route["target_tracker"] == "foundationpose":
+            key = mesh_key(spec["collection"], name)
+            target["mesh"] = key
+            if "symmetry" in item:
+                pipeline["preset"].setdefault("symmetry", {})[key] = item["symmetry"]
+            cad = Path("sim/objects") / spec["collection"] / name / "meshes/cad.stl"
+            tracking["foundationpose"]["meshes"][key] = {"path": str(cad)}
+        targets.append(target)
+    pipeline["tracking_config"] = "tracking.yaml"
+    pipeline["pick_place"]["lift_m"] = spec["lift_m"]
+    # The benchmark includes objects taller than the stock colored cube.
+    workspace = [[0.21, -0.18, 0.004], [0.64, 0.21, 0.18]]
+    if "arena" in spec:
+        # Keep every possible distractor inside the source bin in the depth crop.
+        _, center, half = next(box for box in bin_boxes(root) if box[0] == "bin1_floor")
+        workspace[0][:2] = (center - half)[:2].tolist()
+        workspace[1][:2] = (center + half)[:2].tolist()
+    pipeline["scene_obstacles"]["workspace_m"] = workspace
+    options = {
+        "scene": str(path.relative_to(SCENE_ROOT).with_suffix("")),
+        "pipeline_config": "pipeline.yaml", "targets": targets, "target_selector": "sam3",
+        "camera_model": resolve_camera_model(root, args.camera_model),
+        "control_strategy": args.strategy, "visualization": base["visualization"],
+        "experiment": {**base["experiment"], "output_dir": str(folder / "interactive")},
+        **route,
+    }
+    folder.mkdir(parents=True)
+    for filename, content in (("tracking", tracking), ("pipeline", pipeline), ("session", options)):
+        (folder / f"{filename}.yaml").write_text(yaml.safe_dump(content, sort_keys=False), encoding="utf-8")
+    config = (folder / "session.yaml").resolve()
+    settings = load_interactive(config)
+    settings["scene_sha256"] = sha256(path.read_bytes()).hexdigest()
+    return config, settings, tool_dimensions(root)
+
+
+def selected_layouts(spec, args):
+    """Limit runs by layout and target while keeping every distractor in the scene."""
+    groups = {}
+    if args.layout and set(args.layout) - set(spec["layouts"]):
+        raise ValueError("Unknown layout. Use --list to inspect the benchmark.")
+    for layout, objects in spec["layouts"].items():
+        if args.layout and layout not in args.layout:
+            continue
+        targets = [key for key, item in objects.items()
+                   if "query" in item and (not args.target or key == args.target)]
+        if targets:
+            groups[layout] = targets
+    if not groups:
+        raise ValueError("No matching layout or target. Use --list to inspect the benchmark.")
+    return groups
+
+
+def check_dependencies(pipeline, task):
+    """Separate missing reports and model outages from negative predictions."""
+    if not task:
+        raise RuntimeError("Task process exited without a result. See task.log.")
+    if task.get("stage") in {"perception", "generation"} and not task.get("success"):
+        for service, port in endpoints(pipeline).items():
+            if not healthy(service, port, 3000):
+                raise RuntimeError(f"Lost inference service {service} on port {port}.")
+
+
+def run_episode(evaluation, spec, layout, targets, settings, args, directory, repeat):
+    """Reset once, then issue independent visual queries without feeding scores back."""
+    sorting = args.mode == "sort"
+    names = [target["name"] for target in targets]
+    single = names[0] if args.mode in ("single", "random_single") else None
+    poses = (spec["fixtures"][layout][repeat] if "fixtures" in spec
+             else reset_poses(spec, layout, repeat, evaluation.scene, single))
+    active = [single] if single else list(poses)
+    pipeline = settings["pipeline"]
+    context = {"layout": layout, "repeat": repeat, "mode": args.mode, "sampling": args.sampling,
+               "seed": spec["evaluation"]["seed"], "camera_model": settings["camera_model"],
+               "scene_sha256": settings["scene_sha256"], "route": args.route, "strategy": args.strategy}
+    queue = deque(targets)
+    steps, boxes = [], []
+    final = {}
+    while queue:
+        step = len(steps) + 1
+        target = queue.popleft()
+        name = target["name"]
+        path = directory / f"step_{step:02d}_{name}" if sorting else directory
+        case = {"expected": name, "poses": poses, "active_objects": active, "zone": target.get("zone"),
+                "query": {k: target[k] for k in ("text", "pixel_uv", "box_xyxy") if k in target}}
+        info = {**context, "step": step, "target": name}
+        info["case_id"] = case_id(args.benchmark, layout, repeat, args.mode, step,
+                                  settings["scene_sha256"], settings["camera_model"], case)
+        info["directory"] = str(path.relative_to(directory.parents[1 if sorting else 2]))
+        print(f"Running {layout} / episode {repeat + 1} / step {step} / {name}", flush=True)
+        try:
+            if step == 1:
+                evaluation.prepare(poses)
+            result = evaluation.attempt(
+                settings["scene"], pipeline["grasp_generator"], path, case,
+                tracker=pipeline["target_tracker"], mesh=target.get("mesh"), shift=None,
+                library=None, config=settings["pipeline_config"], strategy=settings["control_strategy"],
+                placed_boxes=boxes,
+            )
+            task = result["task"]
+            check_dependencies(pipeline, task)
+            row = summarize(args.route, args.benchmark, name, "static", result)
+            row.update(info, status="scored", lifted=result["lifted"], placed=result["placed"])
+            symmetry = spec["layouts"][layout][name].get("symmetry")
+            row.update(diagnostics(task, path / "reference.npz", name, symmetry))
+            if target.get("mesh"):
+                library = library_directory(pipeline["preset"]["directory"], tool_dimensions(evaluation.scene))
+                row["library_sha256"] = sha256((library / (target["mesh"] + ".yaml")).read_bytes()).hexdigest()
+            if "arena" in spec:
+                xyz = {k: evaluation.samples[k][-1][1:] for k in active}
+                tcp = evaluation.measured_tcp()
+                final = bin_scores(evaluation.scene, xyz, tcp)
+                result.update(final_xyz_m=xyz, tcp_xyz_m=tcp, bins=final)
+                row.update(in_bin=final[name]["in_bin"], in_bins=sum(v["in_bin"] for v in final.values()))
+            dump(path / "evaluation.json", {**info, **case, **result, "placed_boxes": boxes, "metrics": row})
+            print(f"{name}: {row['outcome']}, lift {row['lift_mm']} mm, "
+                  f"placement error {row['placement_mm']} mm", flush=True)
+            if sorting and task.get("success"):
+                # Only the controller's own estimated payload and commanded goal are available here.
+                boxes.append([*task["placement_xy_m"], task["target_center_m"][2], *task["target_size_m"]])
+            elif sorting and task.get("stage") in {"perception", "registration", "generation", "pick_planning"}:
+                queue.append(target)
+            elif sorting:
+                # Do not start a new action while the arm or gripper may be in an unknown state.
+                queue.clear()
+        except (RuntimeError, TimeoutError) as error:
+            final = {}
+            path.mkdir(parents=True, exist_ok=True)
+            row = {**info, "status": "unavailable", "success": False,
+                   "outcome": "execution_error", "error": str(error)}
+            dump(path / "evaluation.json", {**row, **case})
+            print(f"Evaluation unavailable: {error}", flush=True)
+            queue.clear()
+        steps.append(row)
+        if step >= args.max_attempts:
+            queue.clear()
+        episode = None
+        if not queue and "arena" in spec:
+            episode = {**context, "target": "all" if sorting else name,
+                       **episode_metrics(steps, names, final)}
+            dump(directory / "episode.json", {**episode, "initial_poses": poses, "steps": steps, "bins": final})
+            print(f"Final bins: {episode['in_bins']}/{len(names)}, strict: {episode['strict_success']}", flush=True)
+        yield row, episode
+
+
+def planned_episodes(names, mode, repetitions, draws):
+    """Yield the round index and requested names before checking dependencies."""
+    for repeat in range(repetitions):
+        if mode == "random_single":
+            yield repeat, [draws[repeat]]
+        elif mode == "sort":
+            yield repeat, names
+        else:
+            for name in names:
+                yield repeat, [name]
+
+
+def run_layout(spec, layout, names, args, folder, draws):
+    """Check the route once, then reset between independent episodes."""
+    config, settings, tool = session(spec, layout, names, args, folder)
+    targets = {item["name"]: item for item in settings["targets"]}
+    pipeline = settings["pipeline"]
+    libraries = library_directory(pipeline["preset"]["directory"], tool)
+    unavailable = {}
+    for name in dict.fromkeys(draws if draws is not None else names):
+        mesh = targets[name].get("mesh")
+        try:
+            if mesh:
+                path = libraries / f"{mesh}.yaml"
+                validate_library(yaml.safe_load(path.read_text(encoding="utf-8")), mesh, tool)
+        except (OSError, ValueError, yaml.YAMLError) as error:
+            outcome = "missing_library" if isinstance(error, FileNotFoundError) else "invalid_library"
+            print(f"Unavailable reviewed grasps for {mesh}: {error}", flush=True)
+            unavailable[name] = {"error": str(error), "outcome": outcome}
+    if args.interactive:
+        if unavailable:
+            raise ValueError("Select a target with reviewed grasps using --target.")
+        os.execvp("ros2", ["ros2", "launch", "visual_grasping", "interactive.launch.py", f"config:={config}"])
+
+    # Start the simulator only if at least one scheduled episode can run.
+    with ExitStack() as stack:
+        evaluation = None
+        for repeat, requested in planned_episodes(names, args.mode, args.repetitions, draws):
+            sorting = args.mode == "sort"
+            directory = (folder / f"episode_{repeat:03d}" if sorting
+                         else folder / requested[0] / f"trial_{repeat:03d}")
+            missing = next((key for key in requested if key in unavailable), None)
+            if missing is not None:
+                # Record the original draw, even when another class has a usable library.
+                row = {"layout": layout, "target": missing, "repeat": repeat,
+                       "mode": args.mode, "sampling": args.sampling, "seed": args.seed,
+                       "route": args.route, "strategy": args.strategy,
+                       "status": "unavailable", "success": False, **unavailable[missing]}
+                directory.mkdir(parents=True)
+                dump(directory / "evaluation.json", row)
+                episode = None
+                if "arena" in spec:
+                    episode = {**row, "target": "all" if sorting else missing,
+                               **episode_metrics([], requested, {})}
+                    dump(directory / "episode.json", episode)
+                yield row, episode
+                continue
+            if evaluation is None:
+                node = rclpy.create_node("visual_grasp_benchmark")
+                stack.callback(node.destroy_node)
+                evaluation = stack.enter_context(simulation(node, config, None, None, settings, folder / "simulation"))
+            batch = [targets[key] for key in requested]
+            yield from run_episode(evaluation, spec, layout, batch, settings, args, directory, repeat)
+
+
+def write_csv(path, rows):
+    """Save partial results too, allowing a long series to be inspected during execution."""
+    fields = list(dict.fromkeys(k for row in rows for k in row))
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def report(folder, rows, episodes):
+    """Keep partial step results separate from completed episode scores."""
+    write_csv(folder / "summary.csv", rows)
+    summary = aggregate(rows)
+    summary["wilson_95"] = wilson(summary["successes"], summary["attempted"])
+    if episodes:
+        write_csv(folder / "episodes.csv", episodes)
+        summary["episodes"] = episode_summary(episodes)
+    dump(folder / "summary.json", summary)
+
+
+def main():
+    """Run the selected route over the chosen layouts with independent resets."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("benchmark", help="Name under config/benchmarks, without .yaml.")
+    parser.add_argument("--route", choices=("point2pose", "preset"), default="point2pose")
+    parser.add_argument("--camera-model", choices=CAMERA_MODELS, default="auto")
+    parser.add_argument("--strategy", choices=STRATEGIES, default="staged_closed_loop")
+    parser.add_argument("--layout", action="append", help="Use a named layout. Repeat for multiple layouts.")
+    parser.add_argument("--target", help="Limit the requested object in single or targeted mode.")
+    parser.add_argument("--mode", choices=MODES, default="targeted",
+                        help="Select one of four, isolate a specified or random class, or sort all four.")
+    parser.add_argument("--sampling", choices=SAMPLING,
+                        help="Placement only. Default: jitter for targeted, random otherwise.")
+    parser.add_argument("--seed", type=int, help="Nonnegative seed shared across routes.")
+    parser.add_argument("--fixtures", help="Frozen targeted benchmark poses, with matching seed and repetitions.")
+    parser.add_argument("--max-attempts", type=int, help="Sort budget including retries. Default: four.")
+    parser.add_argument("--repetitions", type=int,
+                        help="Total rounds for random_single and sort, otherwise rounds per selected target.")
+    parser.add_argument("--output", type=Path, help="A new results directory.")
+    parser.add_argument("--interactive", action="store_true", help="Open one layout in MuJoCo and RViz.")
+    parser.add_argument("--list", action="store_true", help="Show the selected layouts without starting ROS.")
+    args = parser.parse_args()
+    try:
+        spec = load_protocol(args.benchmark)
+        if args.interactive and (args.mode != "targeted" or args.sampling not in (None, "fixed")
+                                 or args.seed is not None):
+            parser.error("Interactive sessions use the fixed layout. Use batch mode for sampled episodes.")
+        if args.max_attempts is not None and (args.mode != "sort" or args.max_attempts < 4):
+            parser.error("--max-attempts requires --mode sort and a value of at least four.")
+        if args.max_attempts is None:
+            args.max_attempts = 4 if args.mode == "sort" else 1
+        configure(spec, args.mode, "fixed" if args.interactive else args.sampling, args.seed, args.target)
+        args.sampling = spec["evaluation"]["sampling"]
+        args.seed = spec["evaluation"]["seed"]
+        groups = selected_layouts(spec, args)
+    except (OSError, KeyError, ValueError) as error:
+        parser.error(str(error))
+    if args.interactive and len(groups) != 1:
+        parser.error("Choose one layout for --interactive.")
+    if args.interactive and args.repetitions is not None:
+        parser.error("Use --repetitions only for batch evaluation.")
+    if args.repetitions is None:
+        args.repetitions = spec["evaluation"]["repetitions"]
+    if args.repetitions < 1:
+        parser.error("Expected a positive --repetitions value.")
+    if args.fixtures:
+        try:
+            spec["fixtures"] = read_cases(args.fixtures, spec, args.repetitions)
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            parser.error(str(error))
+    schedules = {}
+    if args.mode == "random_single":
+        schedules = {layout: random_single_targets(spec, layout, args.repetitions) for layout in groups}
+    if args.list:
+        for layout, names in groups.items():
+            print(layout, *schedules.get(layout, names))
+        return 0
+    output = args.output or (Path("results/visual_grasping/benchmarks") / args.benchmark /
+                             datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
+    if output.exists():
+        parser.error("Use a new output directory.")
+    output.mkdir(parents=True)
+    dump(output / "protocol.json", {"protocol": spec, "selection": groups,
+         **({"target_schedule": schedules} if schedules else {}),
+         "options": {key: value for key, value in vars(args).items() if key != "output"}})
+    print(f"Results: {output}", flush=True)
+    rows, episodes = [], []
+    rclpy.init()
+    try:
+        for layout, names in groups.items():
+            for row, episode in run_layout(spec, layout, names, args, output / layout, schedules.get(layout)):
+                rows.append(row)
+                if episode is not None:
+                    episodes.append(episode)
+                report(output, rows, episodes)
+    except (RuntimeError, ValueError, TimeoutError) as error:
+        print(f"Benchmark aborted: {error}", flush=True)
+        return 2
+    finally:
+        rclpy.try_shutdown()
+    summary = aggregate(rows)
+    print(f"Physical successes: {summary['successes']}/{summary['attempted']}, "
+          f"unavailable: {summary['unavailable']}")
+    if episodes:
+        totals = episode_summary(episodes)
+        print(f"Successful episodes: {totals['bin_successes']}/{totals['scored']} by bins, "
+              f"{totals['strict_successes']}/{totals['scored']} strict.")
+        return 0 if not summary["unavailable"] and all(e["strict_success"] for e in episodes) else 1
+    return 0 if rows and all(r["success"] for r in rows) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

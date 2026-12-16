@@ -1,0 +1,18 @@
+# D2C uses the color projection in the scene. Both camera modes share this rate.
+publish_rate_hz: 30.0
+gemini305:
+  # Nominal geometry and operating window. Depth FOV is specified at 0.20 m.
+  baseline_m: 0.018
+  min_depth_m: 0.04
+  max_depth_m: 1.0
+  depth_fov_deg: [88.0, 65.0]
+  # Experiment assumptions, not factory calibration. See the camera guide.
+  disparity_std_px_at_1280: 0.08
+  edge_jump_m: 0.010
+  edge_radius_px: 1
+  dropout: 0.005
+  block_dropout: 0.01
+  block_size_px: 16
+  # Minimum age at publication, including elapsed simulator time since capture.
+  latency_ms: 60.0
+  seed: 305

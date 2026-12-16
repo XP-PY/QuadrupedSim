@@ -6,6 +6,7 @@ from control_msgs.action import FollowJointTrajectory, GripperCommand
 from rclpy.action import ActionClient
 
 from visual_grasping.planning_execution.ros_calls import action
+from visual_grasping.tool_geometry import gap_for_position
 
 
 class RosActions:
@@ -14,19 +15,20 @@ class RosActions:
     def __init__(self, node, tool):
         """Set up the action clients and read the physical jaw gap limits."""
         self.node = node
+        self.tool = tool
         self.maximum = tool["max_gap_m"]
         self.minimum = tool["min_gap_m"]
         self.arm = ActionClient(node, FollowJointTrajectory,
                                 "/nova5_group_controller/follow_joint_trajectory")
         self.jaw = ActionClient(node, GripperCommand, "/nova5_gripper/gripper_cmd")
 
-    def move(self, trajectory):
-        """Run the time-stamped arm trajectory and require a successful result."""
+    def move(self, trajectory, *, monitor=None):
+        """Execute a trajectory and cancel it if the optional camera monitor raises."""
         duration = trajectory.points[-1].time_from_start
         seconds = duration.sec + duration.nanosec * 1e-9
         result = action(self.node, self.arm, FollowJointTrajectory.Goal(
             trajectory=trajectory, goal_time_tolerance=Duration(sec=2)
-        ), max(25.0, seconds + 10.0))
+        ), max(25.0, seconds + 10.0), monitor=monitor)
         if result.error_code != FollowJointTrajectory.Result.SUCCESSFUL:
             raise RuntimeError(f"Arm tracking failed: {result.error_string}.")
 
@@ -45,7 +47,7 @@ class RosActions:
     def measure(self, state):
         """Return the inner gap from a fresh arm and gripper joint state."""
         joint = state.joint_state.name.index("left_finger_joint")
-        return self.maximum - 2.0 * state.joint_state.position[joint]
+        return gap_for_position(self.tool, state.joint_state.position[joint])
 
     def close(self, opening_m):
         """Close in small gap increments and apply a short position preload at contact."""

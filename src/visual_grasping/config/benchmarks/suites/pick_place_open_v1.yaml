@@ -1,0 +1,8 @@
+# Reuse the exact PickPlace subset of paired_v1 for the open-loop control.
+seed: 20261216
+camera_model: gemini305
+routes: [preset, point2pose]
+strategies: [open_loop]
+benchmarks:
+  robosuite_pick_place: 2
+fixtures: paired_v1.json

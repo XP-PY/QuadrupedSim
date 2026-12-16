@@ -1,0 +1,8 @@
+algorithm: kiss_slam
+source: robot
+lidar: dual
+pair_tolerance_ms: 1.0
+base_frame: base_link
+map_frame: kiss_map
+# Remove this entry when the robot already publishes the two sensor transforms.
+lidar_extrinsics: ../calibration/d1_max_lidar.yaml

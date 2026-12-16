@@ -1,0 +1,22 @@
+# Initial prompts on the fixed observation image. World poses go only to the reset service.
+cases:
+  - expected: meat_can
+    query: {pixel_uv: [216, 193]}
+    gemini305: {pixel_uv: [288, 217]}
+    poses: &initial
+      meat_can: [0.375, 0.012, 0.0]
+      mustard: [0.465, -0.026, 0.0]
+  - expected: mustard
+    query: {pixel_uv: [432, 241]}
+    gemini305: {pixel_uv: [352, 243]}
+    poses: *initial
+  - expected: meat_can
+    query: {pixel_uv: [416, 236]}
+    gemini305: {pixel_uv: [350, 233]}
+    poses: &swapped
+      meat_can: [0.463, -0.012, 25.0]
+      mustard: [0.378, -0.025, 0.0]
+  - expected: mustard
+    query: {pixel_uv: [230, 275]}
+    gemini305: {pixel_uv: [290, 242]}
+    poses: *swapped

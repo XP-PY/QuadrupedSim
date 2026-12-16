@@ -1,0 +1,19 @@
+# SI units. The CAD supplies geometry only. These are simulation parameters.
+max_gap_m: 0.120
+# Fixed planning reference, approximately 16 mm behind the extended tip.
+tcp_z_m: 0.295
+drive:
+  kp: 24.0
+  kv: 0.65
+  max_torque_nm: 3.0
+# Approximate mass distribution, not identified hardware inertias.
+mass_kg:
+  housing: 1.00
+  flange: 0.212
+  bracket: 0.058
+  finger: 0.110
+  carrier: 0.028
+  follower: 0.044
+  crank: 0.026
+  rocker: 0.020
+  drive: 0.022

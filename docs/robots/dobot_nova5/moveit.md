@@ -1,5 +1,7 @@
 # Dobot Nova 5 MoveIt 接入
 
+[设备总览](../README.md) · [Nova 5 仿真](simulation.md) · [末端装配](wrist_assembly.md)
+
 `src/dobot_nova5_moveit/` 是 ROS 2 包，使用越疆 ROS 2 V4 的 Nova 5 规划组 `nova5_group`、末连杆 `Link6`、KDL 运动学和关节规划限位。当前接入的是固定底座的六轴 MuJoCo 场景。 [越疆官方 MoveIt 配置](https://github.com/Dobot-Arm/DOBOT_6Axis_ROS2_V4/tree/7807ef8fb31e8f86a76cd474a4a9cddffef6eca9/nova5_moveit/config)
 
 ## 准备依赖

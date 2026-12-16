@@ -1,0 +1,38 @@
+# Nova 5 视觉抓取
+
+固定底座的 Nova 5 用腕部 RGB-D 相机观察桌面。SAM 3 分割指定目标，抓取模块给出夹爪位姿，MoveIt 规划路径，机械臂和夹爪在 MuJoCo 中执行抓放。
+
+## 第一次运行
+
+1. 按[仿真环境准备](simulation.md)生成桌面场景，构建 ROS 2 包，安装所选路线的模型。所有命令均在仓库根目录执行。
+2. 选择下表中的一个示例。已有物体 CAD 和位姿库时可直接试预设路线。
+3. 等待 `ready`，点击 MuJoCo 窗口，按 `Ctrl+P` 在 RViz 预览，再按 `Ctrl+G` 抓放。按 `Ctrl+R` 复位，`Ctrl+N` 切换目标。
+
+| 路线 | 怎样得到抓法 | 可运行的示例 |
+| --- | --- | --- |
+| `point2pose` | GraspGen-X 或 AnyGrasp 从当前点云生成候选，闭环进近时由 Point2Pose 跟踪 | [用像素点指定肉罐头](dynamic_grasping.md#示例一-在线生成抓法并抓取肉罐头) |
+| `preset` | FoundationPose 定位目标，将 [Grasp Editor](../grasp_editor/README.md) 筛选的抓法变换到当前场景 | [用文字指定红色方块](dynamic_grasping.md#示例二-用预设抓法抓取方块) |
+
+## 选择操作
+
+| 想做什么 | 从哪里开始 |
+| --- | --- |
+| 理解首帧选抓法、跟踪物体和修正轨迹 | [两条路线的流程图与 Demo](dynamic_grasping.md) |
+| 切换场景、控制策略或相机，查看结果 | [交互操作与 RViz](guides/interactive.md) |
+| 手动启动节点、查看接口或更换算法 | [ROS 2 调试与源码](guides/ros.md) · [AnyGrasp 接入](guides/anygrasp.md) |
+| 对比静止和横移 20 mm 的抓放结果 | [四物体回归评测](benchmarks/regression.md) · `run.sh --compare` |
+| 测试双料箱分拣或扫描物体抓放 | [PickPlace](benchmarks/README.md#pickplace) · [GSO 桌面](benchmarks/README.md#gso-桌面) · `run.sh --benchmark` |
+| 用相同摆放比较两条路线，查看分割和失败回放 | [固定用例与批量报告](benchmarks/paired.md) · [配对基线](experiments/paired.md) · `run.sh --suite` |
+| 按优先级改进抓取成功率 | [P0–P3 优化清单](benchmarks/roadmap.md#抓取成功率优化清单) · [失败原因复核](experiments/paired.md#失败原因复核) |
+| 查找测试条件、结果和失败原因 | [实验索引](experiments/README.md) · [后续评测计划](benchmarks/roadmap.md) |
+
+## 场景与物体
+
+| 入口 | 物体 | 用途 |
+| --- | --- | --- |
+| `--scene stock` | 红色方块、圆瓶 | [双物体桌面](../../scenes/visual_grasping/nova5_tabletop.md)，用文字选目标 |
+| `--scene ycb` | 肉罐头、芥末酱瓶 | [带纹理的桌面](simulation.md#生成-ycb-场景)，用初始画面的像素点选目标 |
+| `--benchmark robosuite_pick_place` | 牛奶盒、面包、麦片盒、易拉罐 | [双料箱](../../scenes/visual_grasping/robosuite_pick_place.md)，单件、四选一或连续分拣 |
+| `--benchmark gso_tabletop` | 20 个 Google Scanned Objects 模型，每组 4 件 | [五组桌面布局](../../scenes/visual_grasping/nova5_tabletop.md#扫描物体评测)，抓取指定物体并避开其余三件 |
+
+四个回归物体用于验证流程。两套多物体评测使用各自的物体清单和评分条件。机器狗固定站立时的演示见[狗背机械臂桌面场景](../../scenes/visual_grasping/d1_max_nova5_tabletop.md)。

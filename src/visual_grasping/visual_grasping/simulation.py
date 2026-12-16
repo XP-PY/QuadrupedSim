@@ -1,14 +1,18 @@
 """Derive the ROS tool model from the geometry used by MuJoCo."""
 
+from itertools import combinations
 import xml.etree.ElementTree as ET
 
 import numpy as np
+from builtin_interfaces.msg import Duration
+from controller_manager_msgs.srv import SwitchController
+from mujoco_ros2_control_msgs.msg import SimulationState
+from mujoco_ros2_control_msgs.srv import ResetWorld
 from scipy.spatial.transform import Rotation
 
-
-def numbers(element, attribute, default):
-    """Read a space-delimited MJCF vector, with a default for omitted values."""
-    return np.fromstring(element.get(attribute, default), sep=" ")
+from visual_grasping.configuration import TABLETOP_DIR
+from visual_grasping.planning_execution.ros_calls import service
+from visual_grasping.tool_geometry import numbers, tool_dimensions
 
 
 def vector(values):
@@ -16,53 +20,96 @@ def vector(values):
     return " ".join(f"{value:.12g}" for value in values)
 
 
-def add_link(robot, name, parent, xyz, *, rpy=(0, 0, 0), mjcf=None, joint_name=None):
-    """Add a fixed or prismatic tool link and its MJCF box geometry."""
+def add_geometry(link, geom, meshes):
+    """Use the same visual meshes and contact boxes in MoveIt as in MuJoCo."""
+    kind = geom.get("type")
+    if kind == "mesh":
+        roles = ("visual",)
+    elif kind == "box":
+        roles = ("collision",) if geom.get("group") == "3" else ("visual", "collision")
+    else:
+        raise ValueError(f"Unsupported tool geometry: {kind}")
+    for role in roles:
+        item = ET.SubElement(link, role)
+        rotation = Rotation.from_euler("XYZ", numbers(geom, "euler", "0 0 0"))
+        ET.SubElement(item, "origin", xyz=geom.get("pos", "0 0 0"),
+                      rpy=vector(rotation.as_euler("xyz")))
+        shape = ET.SubElement(item, "geometry")
+        if kind == "box":
+            ET.SubElement(shape, "box", size=vector(2 * numbers(geom, "size", "")))
+        else:
+            ET.SubElement(shape, "mesh", filename=meshes[geom.get("mesh")])
+        if role == "visual" and geom.get("rgba"):
+            material = ET.SubElement(item, "material", name=geom.get("name") + "_material")
+            ET.SubElement(material, "color", rgba=geom.get("rgba"))
+
+
+def add_link(robot, name, parent, xyz, *, rpy=(0, 0, 0), joint=None):
+    """Attach a named tool frame and return the URDF link and incoming joint."""
     link = ET.SubElement(robot, "link", name=name)
-    joint = ET.SubElement(robot, "joint", name=joint_name or f"{name}_fixed",
-                          type="prismatic" if joint_name else "fixed")
-    ET.SubElement(joint, "parent", link=parent)
-    ET.SubElement(joint, "child", link=name)
-    ET.SubElement(joint, "origin", xyz=vector(xyz), rpy=vector(rpy))
-    if mjcf is None:
-        return joint
-    for geom in mjcf.findall("geom"):
-        if geom.get("type") != "box":
-            raise ValueError(f"Expected a box for tool geometry {geom.get('name')}.")
-        for kind in ("visual", "collision"):
-            element = ET.SubElement(link, kind)
-            ET.SubElement(element, "origin", xyz=geom.get("pos", "0 0 0"))
-            geometry = ET.SubElement(element, "geometry")
-            ET.SubElement(geometry, "box", size=vector(2 * numbers(geom, "size", "")))
-    return joint
+    kind = "fixed" if joint is None else {"slide": "prismatic", "hinge": "revolute"}[joint.get("type")]
+    incoming = ET.SubElement(robot, "joint", name=name + "_fixed" if joint is None else joint.get("name"),
+                             type=kind)
+    ET.SubElement(incoming, "parent", link=parent)
+    ET.SubElement(incoming, "child", link=name)
+    ET.SubElement(incoming, "origin", xyz=vector(xyz), rpy=vector(rpy))
+    return link, incoming
 
 
-def extensions(scene):
-    """Return URDF and SRDF fragments for the tabletop gripper and wrist camera.
+def extensions(scene, directory=TABLETOP_DIR):
+    """Build URDF, mimic relationships and SRDF from the assembled tool tree.
 
     Args:
-        scene: Generated MJCF scene with a tool on the Link6 flange.
+        scene: Generated MJCF root with the tool mounted on Link6.
+        directory: Directory containing the XML, used to resolve local mesh paths.
     """
     flange = scene.find(".//body[@name='Link6']")
     mount = flange.find("body[@name='gripper_mount']")
     camera_mount = flange.find("body[@name='wrist_camera_mount']")
     robot = ET.Element("robot")
-    add_link(robot, "gripper_mount", "Link6", numbers(mount, "pos", "0 0 0"), mjcf=mount)
+    meshes = {obj.get("name"): (directory / obj.get("file")).resolve().as_uri()
+              for obj in scene.findall("asset/mesh") if obj.get("file")}
+    relations = {row.get("joint1"): numbers(row, "polycoef", "0 1 0 0 0")
+                 for row in scene.findall("equality/joint")}
+    actuator = scene.find("actuator/position[@name='gripper_close']")
+    master = actuator.get("joint")
+    # The original fixture writes left = right, while the STEP tool writes
+    # each follower as a polynomial in the driven joint.
+    for row in scene.findall("equality/joint"):
+        if row.get("joint1") == master and np.array_equal(
+                relations[master], [0, 1, 0, 0, 0]):
+            relations[row.get("joint2")] = relations[master]
+    travel = numbers(actuator, "ctrlrange", "")[1]
+    effort = actuator.get("forcerange").split()[1]
+
+    def attach(body, parent):
+        """Copy one MJCF link and descend into its parallel linkage branches."""
+        name = body.get("name")
+        joint = body.find("joint")
+        # The sensor installation rotates its whole body, including the optical frame.
+        rotation = Rotation.from_euler("XYZ", numbers(body, "euler", "0 0 0"))
+        link, incoming = add_link(robot, name, parent, numbers(body, "pos", "0 0 0"),
+                                  rpy=rotation.as_euler("xyz"), joint=joint)
+        for geom in body.findall("geom"):
+            add_geometry(link, geom, meshes)
+        if joint is not None:
+            ET.SubElement(incoming, "axis", xyz=joint.get("axis"))
+            scale = 1.0
+            if joint.get("name") != master:
+                # URDF supports only linear mimic. The jaw carrier and counter
+                # rotation are exact. Fit outer cosmetic links at both limits.
+                poly = relations[joint.get("name")]
+                scale = float(np.polynomial.polynomial.polyval(travel, poly) / travel)
+                ET.SubElement(incoming, "mimic", joint=master, multiplier=str(scale))
+            ET.SubElement(incoming, "limit", lower="0", upper=str(scale * travel),
+                          effort=effort, velocity="1.0" if joint.get("type") == "hinge" else "0.1")
+        for child in body.findall("body"):
+            attach(child, name)
+
+    attach(mount, "Link6")
+    attach(camera_mount, "Link6")
     tcp = mount.find("site[@name='gripper_tcp']")
     add_link(robot, "gripper_tcp", "gripper_mount", numbers(tcp, "pos", "0 0 0"))
-    for side in ("left", "right"):
-        body = mount.find(f"body[@name='{side}_finger']")
-        mjcf_joint = body.find("joint")
-        joint = add_link(robot, body.get("name"), "gripper_mount",
-                         numbers(body, "pos", "0 0 0"), mjcf=body,
-                         joint_name=mjcf_joint.get("name"))
-        ET.SubElement(joint, "axis", xyz=mjcf_joint.get("axis"))
-        lower, upper = mjcf_joint.get("range").split()
-        ET.SubElement(joint, "limit", lower=lower, upper=upper, effort="28", velocity="0.1")
-        if side == "right":
-            ET.SubElement(joint, "mimic", joint="left_finger_joint")
-
-    add_link(robot, "wrist_camera_mount", "Link6", (0, 0, 0), mjcf=camera_mount)
     camera = camera_mount.find("camera")
     right, up = numbers(camera, "xyaxes", "").reshape((2, 3))
     # MJCF camera looks down -Z while ROS optical coordinates look along +Z.
@@ -78,32 +125,48 @@ def extensions(scene):
     ET.SubElement(driven, "state_interface", name="velocity")
 
     semantics = ET.Element("robot")
-    for first, second in (
-        ("Link6", "gripper_mount"), ("Link6", "wrist_camera_mount"),
-        ("gripper_mount", "wrist_camera_mount"),
-        ("gripper_mount", "left_finger"), ("gripper_mount", "right_finger"),
-    ):
+    # The linked proxies overlap at their pins. Keep arm and environment
+    # collisions enabled while matching the tool's internal MJCF contact mask.
+    links = [body.get("name") for body in mount.iter("body")] + ["wrist_camera_mount"]
+    pairs = [("Link6", "gripper_mount"), ("Link6", "wrist_camera_mount")]
+    for first, second in [*pairs, *combinations(links, 2)]:
         ET.SubElement(semantics, "disable_collisions", link1=first, link2=second,
                       reason="Tool assembly")
     return ET.tostring(robot, encoding="unicode"), ET.tostring(semantics, encoding="unicode")
 
 
-def tool_dimensions(scene):
-    """Read the TCP, jaw footprint, and opening limits from the simulated gripper."""
-    mount = scene.find(".//body[@name='gripper_mount']")
-    finger = mount.find("body[@name='left_finger']")
-    half = numbers(finger.find("geom"), "size", "")
-    finger_center = numbers(finger, "pos", "0 0 0")
-    tcp = numbers(mount.find("site[@name='gripper_tcp']"), "pos", "0 0 0")
-    opening = 2.0 * (finger_center[0] - half[0])
-    travel = numbers(finger.find("joint"), "range", "")[1]
-    return {
-        "flange_to_tcp_m": numbers(mount, "pos", "0 0 0") + tcp,
-        "mount_tcp_m": tcp,
-        "max_gap_m": opening,
-        "min_gap_m": opening - 2.0 * travel,
-        "finger_sweep_center_m": np.array([0.0, finger_center[1], finger_center[2]]),
-        "finger_depth_m": 2.0 * half[2],
-        "finger_span_m": 2.0 * half[1],
-        "finger_width_m": 2.0 * half[0],
-    }
+class WorldReset:
+    """Reset the simulated arm and objects without replaying stale controller commands."""
+
+    def __init__(self, node):
+        """Create simulator and controller service clients on a standalone task node."""
+        self.node = node
+        self.reset = node.create_client(ResetWorld, "/mujoco_ros2_control_node/reset_world")
+        self.switch = node.create_client(SwitchController, "/controller_manager/switch_controller")
+
+    def controllers(self, active):
+        """Switch the motion controllers so their previous command cannot survive a reset."""
+        names = ["nova5_group_controller", "gripper_controller"]
+        result = service(self.node, self.switch, SwitchController.Request(
+            activate_controllers=names if active else [],
+            deactivate_controllers=[] if active else names,
+            strictness=SwitchController.Request.STRICT, timeout=Duration(sec=3),
+        ))
+        if not result.ok:
+            raise RuntimeError("The simulator could not switch the motion controllers for reset.")
+
+    def observe(self, bodies=()):
+        """Restore the observation keyframe, optionally overriding free-body poses.
+
+        Call only between actions. Both controllers are reactivated even when
+        the simulator rejects a pose override.
+        """
+        self.controllers(False)
+        try:
+            response = service(self.node, self.reset, ResetWorld.Request(
+                keyframe="observe", state_overrides=SimulationState(free_joints=list(bodies))
+            ))
+        finally:
+            self.controllers(True)
+        if not response.success:
+            raise RuntimeError(f"Scene reset failed: {response.message}.")

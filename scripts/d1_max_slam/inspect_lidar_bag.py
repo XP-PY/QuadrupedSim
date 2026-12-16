@@ -12,6 +12,7 @@ from sensor_msgs.msg import Imu, PointCloud2
 from sensor_msgs_py.point_cloud2 import read_points
 from tf2_msgs.msg import TFMessage
 
+from d1_max_slam.scan_pairs import DEFAULT_PAIR_TOLERANCE_MS, ScanPairs
 from evaluate_slam import DEFAULT_CLOUDS, NS_PER_SECOND, stamp
 
 
@@ -52,8 +53,11 @@ def layout(cloud):
             "first_cloud_ranges": samples}
 
 
-def inspect_bag(path):
-    """Inspect recorded frame IDs, direct static extrinsics and exact pairing coverage."""
+def inspect_bag(path, pair_tolerance_ms=DEFAULT_PAIR_TOLERANCE_MS):
+    """Inspect recorded frames, extrinsics and one-to-one pairing in bag order."""
+    matcher = ScanPairs(tolerance_ms=pair_tolerance_ms)
+    sides = dict(zip(DEFAULT_CLOUDS, ("front", "rear"), strict=True))
+    matched = 0
     reader = SequentialReader()
     reader.open(StorageOptions(uri=str(path)), ConverterOptions("", ""))
     streams = {name: PointCloud2 for name in DEFAULT_CLOUDS}
@@ -82,11 +86,15 @@ def inspect_bag(path):
             continue
         times[topic].append(stamp(message))
         frames[topic].add(message.header.frame_id)
-        if topic in DEFAULT_CLOUDS and topic not in clouds:
-            clouds[topic] = layout(message)
+        if topic in sides:
+            if matcher.add(sides[topic], message) is not None:
+                matched += 1
+            if topic not in clouds:
+                clouds[topic] = layout(message)
 
     front, rear = (times[name] for name in DEFAULT_CLOUDS)
-    pairs = len(set(front).intersection(rear))
+    exact = len(set(front).intersection(rear))
+    total = max(len(front), len(rear), 1)
     return {
         "missing_or_wrong_type": sorted(streams.keys() - selected.keys()),
         "streams": {name: {**timing(values), "frames": sorted(frames[name])}
@@ -94,8 +102,11 @@ def inspect_bag(path):
         "clouds": clouds,
         "direct_base_link_transforms": transforms,
         "frames_without_direct_tf": sorted(set().union(*frames.values()) - transforms.keys() - {"base_link"}),
-        "exact_unique_pairs": pairs,
-        "pair_fraction": pairs / max(len(front), len(rear), 1),
+        "exact_unique_pairs": exact,
+        "exact_pair_fraction": exact / total,
+        "pair_tolerance_ms": matcher.tolerance_ns / 1e6,
+        "matched_pairs": matched,
+        "pair_fraction": matched / total,
         "front_to_rear": nearest_skew(front, rear),
         "lidar_to_imu": {key: nearest_skew(times[key], times[f"{key}/imu"]) for key in DEFAULT_CLOUDS},
     }
@@ -105,9 +116,11 @@ def main():
     """Print a JSON inventory without sending commands or modifying the recording."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bag", type=Path, help="Directory of a ROS 2 bag.")
+    parser.add_argument("--pair-tolerance-ms", type=float, default=DEFAULT_PAIR_TOLERANCE_MS,
+                        help="Maximum dual LiDAR header skew in ms (default: %(default)s).")
     args = parser.parse_args()
     try:
-        print(json.dumps(inspect_bag(args.bag), indent=2))
+        print(json.dumps(inspect_bag(args.bag, args.pair_tolerance_ms), indent=2))
     except (OSError, RuntimeError, ValueError) as error:
         parser.exit(1, f"Bag inspection failed: {error}\n")
 

@@ -1,0 +1,5 @@
+# Keep the wrist RGB-D displays while reducing GPU load. Use ROS services for input.
+defaults: interactive.yaml
+visualization:
+  mujoco: false
+  rviz: true

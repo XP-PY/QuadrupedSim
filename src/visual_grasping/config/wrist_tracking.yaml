@@ -1,0 +1,61 @@
+# Use the stock two-object scene and SAM 3 cues for both starting layouts.
+pipeline_config: tabletop.yaml
+scenes:
+  stock: {xml: multi_object.xml, cases: multi_object_cases.yaml}
+  ycb: {xml: tracking_ycb.xml, cases: ycb_tracking_cases.yaml}
+layouts: [[1, 2], [3, 4]]
+tracker: foundationpose
+
+foundationpose:
+  register_iterations: 5
+  track_iterations: 2
+  # Human2Sim2Robot mask agreement check. Timers use capture timestamps.
+  recovery:
+    enabled: true
+    min_iou: 0.4
+    mismatch_s: 1.0
+    retry_s: 1.0
+    min_depth_pixels: 100
+  meshes:
+    target: {body: target}
+    cube: {body: cube}
+    bottle: {body: bottle}
+    meat_can: {body: meat_can}
+    mustard: {body: mustard}
+
+point2pose:
+  config: configs/realsense/default.yaml
+  min_depth_m: 0.04
+  max_depth_m: 2.0
+
+# Bound updates of a single locked grasp before the final Cartesian descent.
+approach:
+  max_translation_m: 0.05
+  max_rotation_deg: 30.0
+  position_tolerance_m: 0.003
+  rotation_tolerance_deg: 4.0
+  max_replans: 3
+  recovery_timeout_s: 4.0
+  max_frame_age_s: 0.35
+
+evaluation:
+  # These equivalences are only for scoring the absolute mesh orientation.
+  symmetry: {cube: cube, bottle: axial}
+
+# Relative to the observation keyframe. Each waypoint ends at zero velocity.
+normal:
+  seconds_per_leg: 1.6
+  joint_offsets_rad:
+    - [-0.068, 0.090,  0.018, -0.080,  0.015,  0.25]
+    - [ 0.030, 0.135, -0.044, -0.060, -0.025, -0.22]
+    - [ 0.042, 0.055,  0.045, -0.110, -0.040,  0.16]
+    - [-0.037, 0.025, -0.036,  0.035,  0.025, -0.18]
+    - [ 0.000, 0.000,  0.000,  0.000,  0.000,  0.00]
+
+# Move the tops across the image boundary to test invalidation and recovery.
+edge:
+  seconds_per_leg: 2.2
+  joint_offsets_rad:
+    - [ 0.21, 0.025,  0.02, -0.035, 0.0, -0.08]
+    - [-0.21, 0.040, -0.02, -0.030, 0.0,  0.12]
+    - [ 0.00, 0.000,  0.00,  0.000, 0.0,  0.00]

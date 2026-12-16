@@ -10,7 +10,7 @@ import mujoco
 import mujoco.viewer
 
 
-SCENE = Path(__file__).resolve().parents[2] / "sim/scenes/nova5_tabletop/scene.xml"
+SCENE = Path(__file__).resolve().parents[2] / "sim/scenes/visual_grasping/nova5_tabletop/scene.xml"
 
 
 def main():
@@ -28,7 +28,9 @@ def main():
     mujoco.mj_resetDataKeyframe(model, data, model.key("observe").id)
     mujoco.mj_forward(model, data)
     steps = max(1, round(0.02 / model.opt.timestep))
-    print("Use gripper_close in the Control panel. The value is finger travel in meters.")
+    hinge = model.joint("left_finger_joint").type[0] == mujoco.mjtJoint.mjJNT_HINGE
+    unit = "closing angle in radians" if hinge else "finger travel in meters"
+    print(f"Use gripper_close in the Control panel. The value is the {unit}.")
     with mujoco.viewer.launch_passive(model, data) as viewer:
         with viewer.lock():
             if options.scene.resolve() == SCENE:

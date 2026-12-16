@@ -1,0 +1,18 @@
+repository: ARISE-Initiative/robosuite
+revision: 5ce6643f3092639d08f7b0f90ed1c6a84f50552c
+objects:
+  milk:
+    sha256: 2bfe8175560a19195e9fb8350c29f08ed30c50d11ca9d21270ab3caf6e3c4446
+  bread:
+    sha256: 987052e7345bd77d311d4fbe649bd1dac59b634a81b0c2a691d14a062f90c7a0
+  can:
+    sha256: e31346a3d475154002ffa5064b69614d915f16a7f1ff39cce5f5aa2260472c41
+  cereal:
+    sha256: 4d694f50604f82b89e7a3a25909e626578cf21ec596b76480d80e4ebc6c62ccb
+arena_sha256: f0e6231a5647ed90d691594a92887acf29a3b3a67d1c52fb598c5dbf344baf64
+arena_textures:
+  light-gray-floor-tile.png: a2aae4ba3b38c3ab9851eca9ad6e76cef9357ef75b3e9a4b280f694ca30acbc5
+  steel-brushed.png: 43f30e7a2d0e8085aa15f58623b1753a003f93e5fe336eeaf65c146f955a81d5
+  light-gray-plaster.png: d0bdaf13b44ab6ef3122451f6b3853e40bdf20bb9be7662649683ba525dfe191
+  light-wood.png: 967be64bdb170d36283bc43c2ae5d525ec88f78bc837dc7d0efc9a28d68caad1
+  dark-wood.png: 5da8dbf7af06ecd251840aceec25fedcfa98267041cea289b2829c982e008dc3

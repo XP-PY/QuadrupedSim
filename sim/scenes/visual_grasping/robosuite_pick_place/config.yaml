@@ -1,0 +1,4 @@
+# Nova 5 base XY in the unmodified robosuite arena. Z follows the bin floor.
+base_xy_m: [-0.25, 0.0]
+# Aim the wrist at the source bin without moving the room or scaling either bin.
+observe_rad: [-0.1635121504, 0.1138671088, -1.6940029894, 0.0093435697, 1.5707962221, -1.7342982354]

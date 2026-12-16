@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Keep system Python for ROS. Each inference server selects its own interpreter.
+set -eo pipefail
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+config="$root/src/visual_grasping/config/interactive.yaml"
+if [[ ${1:-} == --help || ${1:-} == -h ]]; then
+    echo "Usage: bash scripts/visual_grasping/run.sh [config.yaml] [--route preset|point2pose] [--scene stock|ycb]"
+    echo "       bash scripts/visual_grasping/run.sh --compare [--route NAME] [--scene NAME] [--output DIR]"
+    echo "       bash scripts/visual_grasping/run.sh --benchmark robosuite_pick_place|gso_tabletop [--target NAME] [--interactive]"
+    echo "       bash scripts/visual_grasping/run.sh --suite NAME [--plan-only|--selection-only|--modules-only|--report-only] [--videos] [--output DIR]"
+    echo "Suites: paired_v1, pick_place_open_v1, variation_v1. Use --suite NAME --help for details."
+    echo "PickPlace batch: --mode single|random_single|targeted|sort [--sampling fixed|jitter|random] [--seed N] [--repetitions N]"
+    echo "PickPlaceSingle: --mode random_single draws one class per reset. Preview the sequence with --list."
+    echo "Continuous sorting: --mode sort [--max-attempts N] (at least four attempts)"
+    echo "Use --strategy open_loop|staged_closed_loop|visual_servoing or configure strategies in the suite YAML."
+    echo "Select the wrist sensor with --camera-model auto|ideal|gemini305"
+    echo "For --compare --strategy visual_servoing, add --shift-on-servo to delay target motion."
+    exit 0
+fi
+if [[ ${1:-} == --suite ]]; then
+    shift
+    cd "$root"
+    export MUJOCO_GL=${MUJOCO_GL:-egl}
+    exec env PYTHONPATH="$root/src/visual_grasping" "$root/.venv/bin/python" scripts/visual_grasping/suite.py "$@"
+fi
+overrides=()
+if [[ ${1:-} != --compare && ${1:-} != --benchmark ]]; then
+    if [[ $# -gt 0 && $1 != -* ]]; then
+        config=$(realpath "$1")
+        shift
+    fi
+    while (( $# )); do
+        if (( $# < 2 )) || [[ -z $2 || $2 == -* ]]; then
+            echo "Missing value for $1. Use --help for usage." >&2
+            exit 2
+        fi
+        case "$1" in
+            --route) overrides+=("route:=$2") ;;
+            --strategy) overrides+=("strategy:=$2") ;;
+            --scene) overrides+=("scene_key:=$2") ;;
+            --camera-model) overrides+=("camera_model:=$2") ;;
+            *) echo "Unknown option: $1" >&2; exit 2 ;;
+        esac
+        shift 2
+    done
+fi
+cd "$root"
+export SHARED_ROOT=${SHARED_ROOT:-$(dirname "$root")}
+export ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-101} ROS_LOCALHOST_ONLY=${ROS_LOCALHOST_ONLY:-1}
+cache="$SHARED_ROOT/.cache/quadrupedsim"
+if [[ -f "$cache/visual_grasping.bash" ]]; then
+    source "$cache/visual_grasping.bash"
+else
+    source /opt/ros/humble/setup.bash
+    if [[ -f "$cache/ros2_humble/install/setup.bash" ]]; then
+        source "$cache/ros2_humble/install/setup.bash"
+    fi
+    export PYTHONPATH="$cache/ros2_python${PYTHONPATH:+:$PYTHONPATH}"
+fi
+# Also support a user-local extraction of the Humble Servo package.
+servo_prefix="$cache/ros2_servo/opt/ros/humble"
+if [[ -d "$servo_prefix" ]]; then
+    export AMENT_PREFIX_PATH="$servo_prefix${AMENT_PREFIX_PATH:+:$AMENT_PREFIX_PATH}"
+    export LD_LIBRARY_PATH="$servo_prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+if ! ros2 pkg prefix visual_grasping >/dev/null 2>&1; then
+    echo "Build and source the ROS workspace first. See docs/tasks/visual_grasping/simulation.md." >&2
+    exit 1
+fi
+# Keep any driver compatibility libraries local to the model processes.
+if [[ -n ${GRASPGENX_DRIVER_LIBS:-} && -d "$cache/sam3/driver-libs" ]]; then
+    export SAM3_DRIVER_LIBS=${SAM3_DRIVER_LIBS:-"$cache/sam3/driver-libs"}
+fi
+if [[ ${1:-} == --benchmark ]]; then
+    shift
+    if [[ -z ${DISPLAY:-} && " $* " != *" --interactive "* && " $* " != *" --list "* ]]; then
+        exec xvfb-run -a python3 scripts/visual_grasping/benchmark.py "$@"
+    fi
+    exec python3 scripts/visual_grasping/benchmark.py "$@"
+fi
+if [[ ${1:-} == --compare ]]; then
+    shift
+    if [[ -z ${DISPLAY:-} ]]; then
+        exec xvfb-run -a python3 scripts/visual_grasping/compare.py "$@"
+    fi
+    exec python3 scripts/visual_grasping/compare.py "$@"
+fi
+echo "Interactive visual grasping | ROS domain $ROS_DOMAIN_ID | $config"
+exec ros2 launch visual_grasping interactive.launch.py config:="$config" "${overrides[@]}"

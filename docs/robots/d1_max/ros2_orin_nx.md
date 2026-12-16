@@ -1,5 +1,7 @@
 # D1 Max Orin NX ROS 2 接口说明
 
+[设备总览](../README.md) · [D1 Max 本体仿真](simulation.md) · [RK3588 控制接口](ros2_rk3588.md)
+
 适用机型为 D1 Max 标准版（ZSM-1）。Orin NX 采集时的固件版本为 `0.4.5`。它负责接入传感器、感知、建图定位、导航和回充。本文以 2026-12-02 从 Orin 有线采集的 ROS 2 图、运行进程和板上消息定义为准。本次只查询接口、配置和状态样本，导航、建图与回充请求均未执行。
 
 [程序关系](#orin-programs) · [传感器与图像](#orin-sensors) · [定位和建图状态](#orin-perception-state) · [建图服务](#orin-mapping-services) · [导航](#orin-navigation) · [避障与回充](#orin-velocity-docking) · [字段索引](#orin-fields)

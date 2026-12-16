@@ -1,0 +1,9 @@
+# The sensor frame is centered between the front lens rims, with +Z forward.
+mass_kg: 0.068
+# Full extents of the collision proxy, including the lens rims.
+housing_size_m: [0.042, 0.042, 0.0252]
+
+# Aligned depth uses the color projection. Halve each axis of the 1280 x 800
+# image to limit the rendering and transport cost during wrist tracking.
+fovy_deg: 68
+resolution: [640, 400]

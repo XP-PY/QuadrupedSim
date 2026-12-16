@@ -10,6 +10,8 @@ from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalRespons
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.node import Node
 
+from visual_grasping.tool_geometry import gap_for_position, position_for_gap
+
 
 class GripperWidth(Node):
     """Translate metric inner-gap commands and feedback at the simulation boundary."""
@@ -19,6 +21,11 @@ class GripperWidth(Node):
         super().__init__("nova5_gripper_width")
         self.minimum = self.declare_parameter("minimum_opening_m", 0.012).value
         self.maximum = self.declare_parameter("maximum_opening_m", 0.074).value
+        self.tool = {
+            "max_gap_m": self.maximum,
+            "link_radius_m": self.declare_parameter("link_radius_m", 0.0).value,
+            "open_angle_rad": self.declare_parameter("open_angle_rad", 0.0).value,
+        }
         self.active = False
         self.driver_goal = None
         group = ReentrantCallbackGroup()
@@ -45,15 +52,15 @@ class GripperWidth(Node):
         return CancelResponse.ACCEPT
 
     def _gap(self, travel):
-        """Convert one finger's positive closing travel into inner gap."""
-        return self.maximum - 2.0 * travel
+        """Convert the driver's joint measurement to inner gap in meters."""
+        return gap_for_position(self.tool, travel)
 
     async def _execute(self, handle):
         """Relay one gap command and convert the driver's feedback and final position."""
         output = GripperCommand.Result()
         command = GripperCommand.Goal()
         gap = min(self.maximum, max(self.minimum, handle.request.command.position))
-        command.command.position = 0.5 * (self.maximum - gap)
+        command.command.position = position_for_gap(self.tool, gap)
         command.command.max_effort = handle.request.command.max_effort
 
         def feedback(message):

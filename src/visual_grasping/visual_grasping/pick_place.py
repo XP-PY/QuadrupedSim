@@ -2,57 +2,86 @@
 """Run or replay one visual pick-and-place attempt."""
 
 import argparse
-from functools import partial
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import time
 import xml.etree.ElementTree as ET
 
 import numpy as np
+import yaml
 import rclpy
 from ament_index_python.packages import get_package_share_directory
 from rclpy.parameter import Parameter
 from tf2_ros import TransformException
 
-from visual_grasping.configuration import load_config
+from visual_grasping.configuration import STRATEGIES, TABLETOP_DIR, TRACKERS, load_config, select_strategy
 from visual_grasping.interfaces import GraspCandidate, Observation, TargetQuery
 from visual_grasping.perception.geometry import estimate_target_bounds
-from visual_grasping.perception.grasp_generation import GraspGenerator, GraspGenX, TopDown
+from visual_grasping.perception.grasp_generation import GRASP_GENERATORS, GraspGenerator
 from visual_grasping.perception.rgbd import Camera, transform_matrix
+from visual_grasping.perception.scene_obstacles import obstacle_boxes, tabletop_target
 from visual_grasping.perception.target_selection import DepthCluster, Sam3Selector, TargetSelector
+from visual_grasping.perception.target_tracking.runtime import TrackerProcess
+from visual_grasping.perception.target_tracking.symmetry import equivalent_pose
 from visual_grasping.planning_execution.candidate_checks import (
-    foreground_clear, grasp_options, offset,
+    foreground_clear, offset,
 )
 from visual_grasping.planning_execution.executor import RosActions
+from visual_grasping.planning_execution.preset_refinement import pick_options
 from visual_grasping.planning_execution.planner import (
     FLANGE, JOINTS, TARGET, MoveItPlanner, NoPlan, collision_box, translated,
 )
+from visual_grasping.planning_execution.control_strategies import Approach, Pick, execute_approach
+from visual_grasping.evaluation.protocol import bin_boxes, placement_xy
 from visual_grasping.simulation import numbers, tool_dimensions
+from visual_grasping.tool_geometry import library_directory
 
 
 _TARGET_SELECTORS = {"depth_cluster": DepthCluster, "sam3": Sam3Selector}
 
 
 def static_geometry(scene, frame):
-    """Read the known table and obstacle collision geometry from the scene."""
-    for name in ("tabletop", "obstacle"):
-        geom = scene.find(f"worldbody/geom[@name='{name}']")
+    """Expose the mount, supports, obstacle and imported bin collisions to MoveIt."""
+    for name, center, half in bin_boxes(scene):
+        yield collision_box(name, frame, 2 * half, translated(center))
+    for geom in scene.findall("worldbody/geom"):
+        name = geom.get("name", "")
+        if name not in ("tabletop", "obstacle") and not name.startswith("bin_"):
+            continue
         yield collision_box(name, frame, 2 * numbers(geom, "size", ""),
                             translated(numbers(geom, "pos", "0 0 0")))
 
 
-def save_inputs(directory, observation, candidates, *, target_points_m, non_target_points_m):
+def without_bin_walls(scene, points):
+    """Exclude known tray walls from clustering to avoid one box enclosing a whole bin."""
+    for _, center, half in bin_boxes(scene):
+        points = points[np.any(np.abs(points - center) > half + 0.004, axis=1)]
+    for geom in scene.findall("worldbody/geom"):
+        if geom.get("name", "").startswith("bin_"):
+            delta = np.abs(points - numbers(geom, "pos", ""))
+            points = points[np.any(delta > numbers(geom, "size", "") + 0.004, axis=1)]
+    return points
+
+
+def save_inputs(directory, observation, candidates, target_mask):
     """Save replayable observations, geometry, and ranked candidates."""
     directory.mkdir(parents=True, exist_ok=True)
+    image_mask = np.zeros_like(observation.valid_depth_mask)
+    image_mask[observation.valid_depth_mask] = target_mask
+    points = observation.scene_points_m
     np.savez_compressed(
         directory / "observation.npz", rgb=observation.rgb, depth_m=observation.depth_m,
         intrinsics=observation.intrinsics, stamp_ns=observation.stamp_ns, frame=observation.frame,
         planning_frame=observation.planning_frame, planning_from_camera=observation.planning_from_camera,
-        target_points_m=target_points_m, scene_points_m=non_target_points_m,
+        target_image_mask=image_mask, target_points_m=points[target_mask],
+        # Keep the legacy key for the observed background in saved recordings.
+        scene_points_m=points[~target_mask],
     )
     records = [
         {"pose": grasp.pose.tolist(), "frame": grasp.frame, "stamp_ns": grasp.stamp_ns,
-         "score": grasp.score, "opening_m": grasp.opening_m, "source": grasp.source}
+         "score": grasp.score, "opening_m": grasp.opening_m, "source": grasp.source,
+         "approach_m": grasp.approach_m}
         for grasp in candidates
     ]
     (directory / "candidates.json").write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
@@ -73,12 +102,19 @@ def carry_poses(pose, target_center_m, placement, config):
     return offset(pose, lift), offset(placed, lift), placed
 
 
-def plan_pick(planner, start, candidate, pregrasp, world_object, carry, *, center_m, size_m):
+def plan_pick(planner, start, candidate, pregrasp, world_object, carry, *, center_m, size_m, tracked):
     """Verify approach and held-object paths before committing to one candidate."""
     planner.finger_contact(False)
-    travel = planner.pose_to(pregrasp, start)
+    travel = (planner.straight_to if tracked else planner.pose_to)(pregrasp, start)
+    descend = plan_finish(planner, planner.endpoint(start, travel), candidate, world_object, carry,
+                          center_m=center_m, size_m=size_m)
+    return travel, descend
+
+
+def plan_finish(planner, start, candidate, world_object, carry, *, center_m, size_m):
+    """Check insertion and transport from a planned or measured pregrasp state."""
     planner.finger_contact(True)
-    descend = planner.straight_to(candidate.pose, planner.endpoint(start, travel))
+    descend = planner.straight_to(candidate.pose, start)
     state = planner.endpoint(start, descend)
     planner.attach(planner.flange_pose(candidate.pose), center_m=center_m, size_m=size_m)
     try:
@@ -88,27 +124,65 @@ def plan_pick(planner, start, candidate, pregrasp, world_object, carry, *, cente
     finally:
         planner.remove()
         planner.apply(objects=[world_object])
-    return travel, descend
+    return descend
 
 
-def run(node, scene, config, args, report, query: TargetQuery):
-    """Run the requested stages and record which stage succeeded or failed."""
+def run(node, scene, config, args, report, query: TargetQuery, *, observer=None, on_stage=None):
+    """Run one attempt and optionally expose intermediate results without changing planning."""
+    started = time.monotonic()
+    stages = []
+
+    def timed_stage(name):
+        """Measure elapsed wall time even if the simulation clock pauses."""
+        stages.append((name, time.monotonic()))
+        if on_stage:
+            on_stage(name)
+
+    try:
+        with ExitStack() as workers:
+            return _attempt(node, scene, config, args, report, query, observer, timed_stage, workers)
+    finally:
+        timings = {}
+        end = time.monotonic()
+        for name, begin in reversed([("initialization", started), *stages]):
+            timings[name] = round(timings.get(name, 0.0) + end - begin, 5)
+            end = begin
+        report["stage_seconds"] = timings
+
+
+def _attempt(node, scene, config, args, report, query, observer, on_stage, workers):
+    """Use one registration for both preset generation and monitored execution."""
     def stage(name):
         """Record task progress for diagnosis against the evaluation telemetry."""
         report["stage"] = name
         report.setdefault("stage_clock_ns", {})[name] = node.get_clock().now().nanoseconds
         node.get_logger().info(f"Stage: {name}.")
+        if on_stage:
+            on_stage(name)
 
     tool = tool_dimensions(scene)
     support_z_m = float(config["support_z_m"])
     source = config["grasp_generator"]
-    generator_factory = {
-        "graspgenx": partial(GraspGenX, config, tool),
-        "top_down": partial(TopDown, support_z_m),
-    }[source]
-    generator: GraspGenerator = generator_factory()
     report["generator"] = source
+    report["target_tracker"] = config["target_tracker"]
+    report["control_strategy"] = config["control_strategy"]
+    tracked = config["control_strategy"] != "open_loop"
+    registration = None
+    mesh = args.mesh or "target"
+    if source == "preset" and not args.candidates:
+        if config["target_tracker"] != "foundationpose":
+            raise ValueError("Preset generation requires --tracker foundationpose.")
+        settings = yaml.safe_load(config["tracking_config"].read_text(encoding="utf-8"))
+        if mesh not in settings["foundationpose"]["meshes"]:
+            raise ValueError("The preset mesh must be in foundationpose.meshes.")
+        directory = library_directory(config["preset"]["directory"], tool)
+        library = getattr(args, "library", None) or directory / f"{mesh}.yaml"
+        if not library.is_file():
+            raise FileNotFoundError(f"Save a reviewed library first: {library}")
+    report["target_selector"] = config["target_selector"]
+    report["query"] = {"text": query.text, "pixel_uv": query.pixel_uv, "box_xyxy": query.box_xyxy}
     camera = None if args.observation else Camera(node)
+    placed_boxes = [(np.asarray(box[:3]), np.asarray(box[3:])) for box in getattr(args, "placed_box", ())]
     planner = None
     executor = None
     if not args.infer_only:
@@ -116,6 +190,9 @@ def run(node, scene, config, args, report, query: TargetQuery):
         planner = MoveItPlanner(node, config, tool)
         planner.remove()
         planner.setup_scene(static_geometry(scene, planner.frame))
+        # Protect previous deposits even while returning to the observation pose.
+        if placed_boxes:
+            planner.replace_obstacles(placed_boxes)
         observe = numbers(scene.find("keyframe/key[@name='observe']"), "qpos", "")[:len(JOINTS)]
         if not args.plan_only:
             executor = RosActions(node, tool)
@@ -132,25 +209,62 @@ def run(node, scene, config, args, report, query: TargetQuery):
     observation = (load_observation(args.observation) if args.observation else
                    camera.capture(config["planning_frame"], required_after))
     selector: TargetSelector = _TARGET_SELECTORS[config["target_selector"]](config)
-    target = selector.select(observation, query)
+    report["capture_ns"] = observation.stamp_ns
+    selected = None
+    started = time.monotonic()
+    try:
+        selected = selector.select(observation, query)
+    finally:
+        report["selection_seconds"] = round(time.monotonic() - started, 5)
+        if args.output:
+            # Preserve the raw mask before support-plane and depth filtering, even on misses.
+            args.output.mkdir(parents=True, exist_ok=True)
+            np.savez(args.output / "selection.npz", rgb=observation.rgb, depth_m=observation.depth_m,
+                     stamp_ns=observation.stamp_ns, planning_from_camera=observation.planning_from_camera,
+                     mask=(selected.image_mask if selected is not None and selected.image_mask is not None
+                           else np.empty((0, 0), dtype=bool)))
+    target = tabletop_target(observation, selected, support_z_m)
     target_mask = target.mask_for_points(observation)
     scene_points_m = observation.scene_points_m
     target_points_m = scene_points_m[target_mask]
     non_target_points_m = scene_points_m[~target_mask]
     center_m, size_m = estimate_target_bounds(target_points_m, support_z_m)
+    obstacles = obstacle_boxes(without_bin_walls(scene, non_target_points_m), center_m, size_m, config)
+    if observer:
+        observer.perception(observation, target_mask, obstacles)
+    report["obstacles"] = [
+        {"center_m": center.tolist(), "size_m": size.tolist()} for center, size in obstacles
+    ]
     report["target_center_m"] = center_m.tolist()
     report["target_size_m"] = size_m.tolist()
+    if source == "preset" and not args.candidates:
+        stage("registration")
+        worker = workers.enter_context(TrackerProcess(settings, mesh, args.scene, "foundationpose"))
+        raw = worker.initialize(observation, target)
+        symmetry = config["preset"].get("symmetry", {}).get(mesh)
+        seed = equivalent_pose(raw, symmetry)
+        registration = (worker, seed)
+        config = dict(config, preset_seed=seed, preset_object=mesh, preset_path=library,
+                      preset_symmetry=symmetry, preset_mesh=settings["foundationpose"]["meshes"][mesh],
+                      preset_position_tolerance_m=settings["approach"]["position_tolerance_m"])
+        report["preset"] = {
+            "object_id": mesh, "symmetry": symmetry,
+            "raw_planning_from_object": raw.planning_from_reference.tolist(),
+            "planning_from_object": seed.planning_from_reference.tolist(),
+        }
     stage("generation")
     if args.candidates:
         records = json.loads(args.candidates.read_text(encoding="utf-8"))
         candidates = [GraspCandidate(**{**record, "pose": np.asarray(record["pose"])})
                       for record in records]
     else:
+        generator: GraspGenerator = GRASP_GENERATORS[source](config, tool)
         candidates = generator.generate(target, observation)
     report["candidates"] = len(candidates)
+    if observer:
+        observer.candidates(candidates)
     if args.output:
-        save_inputs(args.output, observation, candidates, target_points_m=target_points_m,
-                    non_target_points_m=non_target_points_m)
+        save_inputs(args.output, observation, candidates, target_mask)
     if not candidates:
         raise RuntimeError("The grasp generator returned no usable candidates.")
     if args.infer_only:
@@ -158,28 +272,41 @@ def run(node, scene, config, args, report, query: TargetQuery):
         return
 
     stage("pick_planning")
+    planner.replace_obstacles([*placed_boxes, *obstacles])
     world_object = collision_box(TARGET, planner.frame, size_m, translated(center_m))
     planner.apply(objects=[world_object])
-    placement = numbers(scene.find("worldbody/geom[@name='placement_marker']"), "pos", "")[:2]
+    placement = placement_xy(scene, getattr(args, "placement_zone", None))
+    report["placement_xy_m"] = placement.tolist()
     start = planner.state()
     reasons = []
-    for index, candidate, opening, pregrasp in grasp_options(
-        candidates, center_m, observation, tool, config
+    report["planning_attempts"] = 0
+    report["foreground_rejections"] = 0
+    for index, candidate, opening, pregrasp, change in pick_options(
+        candidates, center_m, observation, tool, config, args.scene, reasons, report
     ):
-        if not foreground_clear(non_target_points_m, candidate.pose, pregrasp, tool, support_z_m):
-            reasons.append(f"{index}: observed foreground obstructs the jaws")
+        label = f"{index} {change}" if change else str(index)
+        if not foreground_clear(non_target_points_m, candidate.pose, pregrasp, tool, support_z_m,
+                                opening_m=opening):
+            report["foreground_rejections"] += 1
+            reasons.append(f"{label}: observed foreground obstructs the jaws")
             continue
         carry = carry_poses(candidate.pose, center_m, placement, config)
         try:
-            travel, descend = plan_pick(planner, start, candidate, pregrasp, world_object, carry,
-                                        center_m=center_m, size_m=size_m)
+            report["planning_attempts"] += 1
+            approach_start = planner.with_opening(start, opening, tool)
+            travel, descend = plan_pick(planner, approach_start, candidate, pregrasp, world_object, carry,
+                                        center_m=center_m, size_m=size_m, tracked=tracked)
         except NoPlan as error:
-            reasons.append(f"{index}: {error}")
+            reasons.append(f"{label}: {error}")
             continue
         report["candidate"] = {
             "index": index, "score": candidate.score, "source": candidate.source,
-            "planned_tcp": candidate.pose.tolist(),
+            "planned_tcp": candidate.pose.tolist(), "opening_m": opening,
+            "adjustment": change, "approach_m": candidate.approach_m,
+            "initial_tcp": candidate.pose.tolist(),
         }
+        if observer:
+            observer.selected(candidate)
         break
     else:
         report["rejected_candidates"] = reasons
@@ -191,11 +318,27 @@ def run(node, scene, config, args, report, query: TargetQuery):
         stage("planning_complete")
         return
 
-    stage("approach")
     if abs(executor.measure(start) - opening) > 0.002:
         executor.grip(opening)
-    executor.move(travel)
-    executor.move(descend)
+
+    def finish(pick, box):
+        """Validate the remaining trajectories from the measured approach state."""
+        poses = carry_poses(pick.candidate.pose, pick.center_m, placement, config)
+        insertion = plan_finish(planner, planner.state(), pick.candidate, box, poses,
+                                center_m=pick.center_m, size_m=pick.size_m)
+        if observer:
+            observer.selected(pick.candidate)
+        return insertion, poses
+
+    approach = Approach(
+        planner, executor, camera, Pick(candidate, pregrasp, center_m, size_m),
+        (travel, descend, carry), config, tool, opening, non_target_points_m, report, stage, finish,
+    )
+    corrected, carry = execute_approach(approach, observation, target, args.scene, mesh, registration)
+    candidate, center_m, size_m = corrected.candidate, corrected.center_m, corrected.size_m
+    report["candidate"]["planned_tcp"] = candidate.pose.tolist()
+    report["target_center_m"] = center_m.tolist()
+    report["target_size_m"] = size_m.tolist()
     flange = camera.buffer.lookup_transform(planner.frame, FLANGE, rclpy.time.Time())
     measured = transform_matrix(flange) @ planner.flange_from_tcp
     report["approach_error_m"] = float(np.linalg.norm(measured[:3, 3] - candidate.pose[:3, 3]))
@@ -237,13 +380,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     share = Path(get_package_share_directory("visual_grasping"))
     parser.add_argument("--config", type=Path, default=share / "config/tabletop.yaml")
-    parser.add_argument("--scene", type=Path, default=Path("sim/scenes/nova5_tabletop/scene.xml"))
+    parser.add_argument("--scene", type=Path, default=TABLETOP_DIR / "scene.xml")
     parser.add_argument("--target-selector", choices=_TARGET_SELECTORS, help="Override the target selector.")
     parser.add_argument("--target-text", help="Short phrase identifying the object to grasp.")
+    parser.add_argument("--placement-zone", type=int, help="Numbered destination in a multi-zone tray.")
+    parser.add_argument("--placed-box", nargs=6, type=float, action="append", default=[],
+                        help="Previous planned deposit center XYZ and estimated size XYZ in meters.")
     parser.add_argument("--target-pixel", type=int, nargs=2, metavar=("U", "V"), help="Positive target pixel.")
     parser.add_argument("--target-box", type=int, nargs=4, metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"),
                         help="Target box in original image pixel coordinates.")
-    parser.add_argument("--generator", choices=("graspgenx", "top_down"))
+    parser.add_argument("--strategy", choices=STRATEGIES, help="Select the approach controller.")
+    parser.add_argument("--tracker", choices=TRACKERS, help="Track a locked grasp during arm travel.")
+    parser.add_argument("--mesh", help="FoundationPose mesh key (default: target for single-object scenes).")
+    parser.add_argument("--library", type=Path, help="Override the preset library YAML file.")
+    parser.add_argument("--generator", choices=GRASP_GENERATORS)
     parser.add_argument("--output", type=Path, help="Directory for captured data and the result.")
     parser.add_argument("--observation", type=Path, help="Replay a stored observation.npz.")
     parser.add_argument("--candidates", type=Path, help="Replay matching saved candidates.")
@@ -262,15 +412,24 @@ def main():
         parser.error(str(error))
     if args.target_selector:
         config["target_selector"] = args.target_selector
+    if args.tracker:
+        config["target_tracker"] = args.tracker
     if args.generator:
         config["grasp_generator"] = args.generator
+    try:
+        select_strategy(config, args.strategy)
+    except ValueError as error:
+        parser.error(str(error))
+    if args.library and config["grasp_generator"] != "preset":
+        parser.error("--library requires --generator preset.")
     query = TargetQuery(
         text=args.target_text,
         pixel_uv=tuple(args.target_pixel) if args.target_pixel is not None else None,
         box_xyxy=tuple(args.target_box) if args.target_box is not None else None,
     )
     scene = ET.parse(args.scene).getroot()
-    for key, supported in {"target_selector": _TARGET_SELECTORS, "planner": ("moveit",),
+    for key, supported in {"target_selector": _TARGET_SELECTORS, "grasp_generator": GRASP_GENERATORS,
+                           "planner": ("moveit",),
                            "executor": ("ros_actions",)}.items():
         if config[key] not in supported:
             parser.error(f"Unsupported {key}: {config[key]}.")
@@ -283,7 +442,7 @@ def main():
     try:
         run(node, scene, config, args, report, query)
         report["success"] = True
-    except (RuntimeError, ValueError, LookupError, TransformException,
+    except (RuntimeError, ValueError, LookupError, OSError, yaml.YAMLError, TransformException,
             rclpy.exceptions.ROSInterruptException) as error:
         report["error"] = str(error)
         node.get_logger().error(f"{report['stage']}: {error}")

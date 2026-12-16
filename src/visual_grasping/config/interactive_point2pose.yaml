@@ -1,0 +1,4 @@
+# Shortcut for the shared interactive session.
+defaults: interactive.yaml
+route: point2pose
+scene: ycb

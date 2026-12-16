@@ -1,6 +1,8 @@
 # Python environments and caches
 .venv/
 .cache/
+.ruff_cache/
+.vscode
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -21,16 +23,38 @@ __pycache__/
 /sim/scenes/d1_max_nova5/scene.xml
 /sim/scenes/d1_max_nova5/manifest.json
 /sim/scenes/d1_max_nova5/.build-*/
-/sim/scenes/nova5_tabletop/scene.xml
-/sim/scenes/nova5_tabletop/bottle.xml
 /sim/scenes/d1_max_slam/MVSim-SLAM-Bench/office/scene.xml
 /sim/scenes/d1_max_slam/MVSim-SLAM-Bench/office/SOURCE_LICENSE.txt
 /sim/scenes/d1_max_slam/MVSim-SLAM-Bench/office/DATA_LICENSE.md
 /sim/scenes/d1_max_slam/MVSim-SLAM-Bench/office/spins.gt_200hz.tum
 /sim/scenes/d1_max_slam/MVSim-SLAM-Bench/office/walk.gt_200hz.tum
-/sim/scenes/nova5_tabletop/.tabletop-build-*.xml
-/sim/scenes/d1_max_nova5_tabletop/scene.xml
-/sim/scenes/d1_max_nova5_tabletop/.tabletop-build-*.xml
+
+# Generated visual grasping scenes
+/sim/scenes/visual_grasping/d1_max_nova5_tabletop/scene.xml
+/sim/scenes/visual_grasping/d1_max_nova5_tabletop/.tabletop-build-*.xml
+/sim/scenes/visual_grasping/nova5_tabletop/scene.xml
+/sim/scenes/visual_grasping/nova5_tabletop/bottle.xml
+/sim/scenes/visual_grasping/nova5_tabletop/multi_object.xml
+/sim/scenes/visual_grasping/nova5_tabletop/tracking_ycb.xml
+/sim/scenes/visual_grasping/nova5_tabletop/.tabletop-build-*.xml
+/sim/scenes/visual_grasping/nova5_tabletop/generated/
+/sim/scenes/visual_grasping/robosuite_pick_place/generated/
 
 # Simulation validation results
 /results/
+
+# Grasp editor build products
+/src/visual_grasping/grasp_editor/web/node_modules/
+/src/visual_grasping/grasp_editor/web/dist/
+
+# Generated end-effector assets derived from the local vendor assembly
+/sim/robots/ctag2f120d/meshes/
+/sim/robots/ctag2f120d/tool.xml
+/sim/robots/ctag2f120d/.build-*/
+/sim/sensors/gemini305/meshes/
+/sim/sensors/gemini305/camera.xml
+/sim/sensors/gemini305/.build-*/
+
+# Downloaded geometry and textures
+/sim/objects/*/*/
+/sim/objects/robosuite/bins_arena.xml

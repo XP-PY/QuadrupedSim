@@ -34,8 +34,8 @@ class Observation:
         return np.isfinite(self.depth_m) & (self.depth_m > 0)
 
     @cached_property
-    def scene_points_m(self) -> np.ndarray:
-        """Project valid pixels in row-major order into the planning frame.
+    def camera_points_m(self) -> np.ndarray:
+        """Project valid pixels in row-major order into the optical frame.
 
         Returns:
             N x 3 XYZ points in meters, in the order of the valid depth pixels.
@@ -48,8 +48,13 @@ class Observation:
         fx, fy = self.intrinsics[0, 0], self.intrinsics[1, 1]
         if min(fx, fy) <= 0:
             raise ValueError("The RGB-D camera calibration has no positive focal lengths.")
-        xyz = np.column_stack(((cols - self.intrinsics[0, 2]) * z / fx,
-                               (rows - self.intrinsics[1, 2]) * z / fy, z))
+        return np.column_stack(((cols - self.intrinsics[0, 2]) * z / fx,
+                                (rows - self.intrinsics[1, 2]) * z / fy, z))
+
+    @cached_property
+    def scene_points_m(self) -> np.ndarray:
+        """Transform camera points to planning-frame meters without reordering the mask."""
+        xyz = self.camera_points_m
         transform = self.planning_from_camera
         return (xyz @ transform[:3, :3].T + transform[:3, 3]).astype(np.float32)
 
@@ -138,6 +143,7 @@ class GraspCandidate:
         score: Generator-specific score used for ordering within a run.
         opening_m: Suggested inner jaw gap in meters, if available.
         source: Generator or generator branch which produced the candidate.
+        approach_m: Optional reviewed insertion distance in meters along TCP +Z.
     """
 
     pose: np.ndarray
@@ -146,3 +152,4 @@ class GraspCandidate:
     score: float
     opening_m: float | None = None
     source: str = ""
+    approach_m: float | None = None

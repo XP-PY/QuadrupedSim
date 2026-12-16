@@ -36,6 +36,7 @@ def setup(context):
     odometry = "/kiss_slam/odometry" if mapping else "/kiss/odometry"
     frame = "map" if mapping else "odom_lidar"
     viewer_args = ["--scene-config", str(scene), "--viewer", frame, "--odometry-topic", odometry]
+    viewer_args.extend(["--acquisition-profile", LaunchConfiguration("acquisition_profile")])
     remappings = [("/tf", "/d1_max_slam/view_tf")]
     if mapping:
         viewer_args.extend(["--save-service", "/kiss_slam/save_map"])
@@ -46,6 +47,7 @@ def setup(context):
         PythonLaunchDescriptionSource(str(package / "launch/experiment.launch.py")),
         launch_arguments={
             "experiment_config": str(profile_path),
+            "algorithm_config": LaunchConfiguration("algorithm_config").perform(context),
             "slam_output": LaunchConfiguration("slam_output").perform(context),
             "map_publish_period_s": "1.0",
         }.items(),
@@ -95,9 +97,7 @@ def generate_launch_description():
             "experiment_config", default_value="src/d1_max_slam/config/experiments/manual_mapping.yaml",
         ),
         DeclareLaunchArgument("slam_output", default_value=f"results/d1_max_slam/manual_mapping/{session}"),
-        DeclareLaunchArgument(
-            "thin_horizontal_planes", default_value="true",
-            description="Enable source thinning and configured plane refinement for simulated scans.",
-        ),
+        DeclareLaunchArgument("acquisition_profile", default_value="default"),
+        DeclareLaunchArgument("algorithm_config", default_value=""),
         OpaqueFunction(function=setup),
     ])

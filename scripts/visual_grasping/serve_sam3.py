@@ -75,7 +75,10 @@ def main():
                 raw = socket.recv()
                 try:
                     request = msgpack.unpackb(raw, raw=False, object_hook=msgpack_numpy.decode)
-                    response = predict(model, processor, request, args.device)
+                    if request.get("action") == "health":
+                        response = {"status": "ok", "service": "sam3"}
+                    else:
+                        response = predict(model, processor, request, args.device)
                 except Exception as error:
                     response = {"error": str(error)}
                 socket.send(msgpack.packb(response, default=msgpack_numpy.encode, use_bin_type=True))

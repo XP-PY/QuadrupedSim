@@ -1,0 +1,45 @@
+# Override the defaults with run.sh --route, --strategy, --scene and --camera-model.
+route: point2pose
+# Auto selects Gemini 305 for the STEP tool and ideal for the simple fixture.
+camera_model: auto
+# Choose open_loop, staged_closed_loop or visual_servoing independently of the route.
+control_strategy: staged_closed_loop
+scene: ycb
+pipeline_config: tabletop.yaml
+target_selector: sam3
+planner: moveit
+executor: ros_actions
+
+routes:
+  preset:
+    target_tracker: foundationpose
+    grasp_generator: preset
+  point2pose:
+    target_tracker: point2pose
+    # Use anygrasp here only with a licensed SDK.
+    grasp_generator: graspgenx
+
+# Keys refer to the layouts in wrist_tracking.yaml. Only the preset route
+# receives mesh keys. Ctrl+N cycles through the prompts of the selected scene.
+scenes:
+  stock:
+    - {name: cube, mesh: cube, text: red cube}
+    - {name: bottle, mesh: bottle, text: round blue and yellow object}
+  ycb:
+    - {name: meat_can, mesh: meat_can, pixel_uv: [216, 193], gemini305: {pixel_uv: [288, 217]}}
+    - {name: mustard, mesh: mustard, pixel_uv: [432, 241], gemini305: {pixel_uv: [352, 243]}}
+
+visualization:
+  mujoco: true
+  rviz: true
+  tile_windows: true
+  rgb: true
+  depth: true
+  segmentation: true
+  pointcloud: true
+  grasp_candidates: true
+  collision_boxes: true
+
+experiment:
+  save_results: true
+  output_dir: results/visual_grasping/interactive

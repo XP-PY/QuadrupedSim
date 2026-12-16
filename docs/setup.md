@@ -16,49 +16,17 @@ python -m pip install -r requirements.txt
 python -m pip check
 ```
 
-## 下载 D1 Max URDF
+## 生成与检查设备模型
 
-从仓库根目录运行下载脚本。脚本从智元的固定下载链接获取文件，核对 SHA-256 后保存为 `d1-max-urdf.zip`。已有匹配文件时直接复用。 [智元 D1 Max 下载页](https://www.agibot.com.cn/support/software/p36) [官方 ZIP](https://cms-tos.agibot.com/legacy/cn/file/ueditor/php/upload/file/20260515/1778836628774244.zip)
+按所需设备选择后续步骤。模型生成与离屏检查共用上面的 Python venv，打开图形窗口需要桌面会话。
 
-```bash
-python scripts/d1_max/download_urdf.py
-```
+| 设备 | 下一步 |
+| --- | --- |
+| D1 Max | [下载 URDF、生成轮足模型](robots/d1_max/simulation.md#生成模型) · [检查关节和落地状态](robots/d1_max/simulation.md#查看与验证) |
+| Dobot Nova 5 | [下载 URDF 与网格、生成机械臂模型](robots/dobot_nova5/simulation.md#生成模型) · [查看六轴运动](robots/dobot_nova5/simulation.md#查看与验证) |
+| CTAG2F120D 与 Gemini 305 | 先生成 Nova 5，再[从厂商 STEP 生成夹爪和相机](robots/dobot_nova5/wrist_assembly.md#从-step-生成末端) |
 
-默认保存为 `$SHARED_ROOT/.cache/robot_assets/d1_max/d1-max-urdf.zip`，其中 `SHARED_ROOT` 默认取仓库的父目录。也可手动下载同一 ZIP，按这个文件名放入缓存，再运行下载脚本校验。缓存校验失败时，用上述固定链接的 ZIP 替换该文件。
-
-## 运行 D1 Max 检查
-
-在仓库根目录构建仿真描述并验证。
-
-```bash
-source scripts/env.sh
-python scripts/d1_max/build_d1_model.py
-python scripts/d1_max/check_d1_model.py --no-video
-```
-
-以上命令默认读取并校验缓存中的官方 ZIP。如果使用其他版本的 D1 Max ZIP，请在构建和检查时都传入同一文件。
-
-```bash
-python scripts/d1_max/build_d1_model.py --archive /path/to/d1-max-urdf.zip
-python scripts/d1_max/check_d1_model.py --archive /path/to/d1-max-urdf.zip --no-video
-```
-
-默认使用 EGL 离屏渲染。若 EGL 无法初始化，可安装 `libosmesa6` 后用 `MUJOCO_GL=osmesa python scripts/d1_max/check_d1_model.py --no-video` 改用软件渲染。需要输出 MP4 时，安装 `ffmpeg` 并省略 `--no-video`。
-
-图形窗口需要可用的桌面会话。场景、物理参数、检查结果及图形窗口的启动命令见 [D1 Max 仿真说明](robots/d1_max/simulation.md)。
-
-## 下载和检查 Dobot Nova 5
-
-从仓库根目录下载固定提交的官方 RViz URDF 与 STL。下载脚本按文件核对 SHA-256，有效的缓存可以直接复用。构建和检查使用同一个 Python venv。
-
-```bash
-source scripts/env.sh
-python scripts/dobot_nova5/download_description.py
-python scripts/dobot_nova5/build_nova5_model.py
-python scripts/dobot_nova5/check_nova5_model.py
-```
-
-检查输出写入 `results/dobot_nova5/`。离屏检查默认使用 EGL，也可通过 `MUJOCO_GL=osmesa` 切换到已安装的 OSMesa。图形窗口、控制参数和验证项目见 [Dobot Nova 5 仿真说明](robots/dobot_nova5/simulation.md)。
+设备接口与厂商手册见[设备总览](robots/README.md)。完成模型检查后，可选择[仿真场景](scenes/README.md)。
 
 ## 工作区共享缓存
 

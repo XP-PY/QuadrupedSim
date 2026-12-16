@@ -1,0 +1,65 @@
+# Lengths are in meters. The arm mount and the tabletop surface share z = 0.
+table:
+  center_xy_m: [0.30, 0.0]
+  size_m: [0.90, 0.70, 0.04]
+  height_m: 0.75
+
+target:
+  center_xy_m: [0.42, 0.0]
+  size_m: 0.04
+  mass_kg: 0.035
+
+# The body height sets the rest pose. The cap sits above that body.
+bottle:
+  shape: bottle
+  center_xy_m: [0.42, 0.0]
+  size_m: 0.058
+  radius_m: 0.019
+  cap_radius_m: 0.012
+  cap_height_m: 0.014
+  mass_kg: 0.044
+
+# Each named instance reuses one of the single-object definitions above.
+multi_object:
+  cube: {prototype: target, center_xy_m: [0.375, 0.012]}
+  bottle: {prototype: bottle, center_xy_m: [0.465, -0.026]}
+
+obstacle:
+  center_xy_m: [0.50, 0.19]
+  size_m: [0.06, 0.06, 0.09]
+
+placement_xy_m: [0.41, -0.19]
+
+# Auto uses the locally built vendor tool. A public checkout can use the simple fixture.
+tool: auto
+# Pose of the sensor optical frame on the 418-02 bracket, relative to Link6.
+# Both the fixed-base and dog-mounted Nova 5 use this installation.
+wrist_mount:
+  sensor: gemini305
+  position_m: [0, 0.11053, 0.02146]
+  tilt_deg: 20
+
+observation_joints_rad:
+  ctag2f120d: [0.327231854, 0.09910413, -1.948362695, 0.278466254, 1.570796222, -1.243554231]
+  simple: [0.3272318, -0.3305807, -2.3463674, 1.1061556, 1.5707962, -1.2435543]
+
+# Keep the four-object benchmark layouts below the wrist's visible finger pads.
+benchmark_observe_rad: [0.4964878496, 0.1138671088, -1.6940029894, 0.0093435697, 1.5707962221, -1.0742982354]
+
+# Only the simple fixture uses the dimensions below.
+gripper:
+  mount_xyz_m: [0.0, 0.0, 0.0]
+  palm_size_m: [0.10, 0.056, 0.046]
+  finger_size_m: [0.012, 0.025, 0.083]
+  finger_center_z_m: 0.092
+  open_width_m: 0.074
+  finger_travel_m: 0.031
+  tcp_z_m: 0.111
+
+# Shift the camera to the side so the wrist can see the approach area between the fingers.
+camera:
+  mount_xyz_m: [0.0, 0.065, 0.052]
+  aim_xyz_m: [0.0, 0.0, 0.24]
+  housing_size_m: [0.050, 0.028, 0.034]
+  fovy_deg: 64
+  resolution: [640, 480]

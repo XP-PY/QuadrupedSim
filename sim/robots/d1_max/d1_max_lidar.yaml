@@ -5,15 +5,22 @@ ray_chunks_per_lidar: 4
 imu_hz: 200.0
 range_m: [0.1, 60.0]
 
-# Ideal defaults preserve the instantaneous XYZ reference. Timed sweeps append
-# time_offset_s relative to the common end stamp. Values are simulation inputs.
+# Illustrative, uncalibrated inputs. Noise standard deviation in meters is
+# hypot(range_std_m, range_std_per_m * distance_m). Losses are independent.
 acquisition:
   seed: 42
-  range_std_m: 0.0
-  drop_probability: 0.0
+  range_std_m: 0.01
+  range_std_per_m: 0.001
+  drop_probability: 0.02
+  block_drop_probability: 0.01
+  block_columns: 6
+  # The common header marks the front sweep end. Positive lead shifts the
+  # rear sweep earlier. All 900 columns retain their own firing times.
   rear_advance_s: 0.0
-  sweep_duration_s: 0.0
-  sweep_steps: 30
+  sweep_duration_s: 0.1
+  motion_distortion: true
+  # Trace at sector midpoints. Set to 900 for a separate pose per column.
+  sweep_steps: 60
 
 # Positions and fixed-axis RPY angles are relative to each URDF mount link.
 # The CAD domes face out along the D1 Max front and rear. Confirm the complete

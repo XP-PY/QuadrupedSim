@@ -1,0 +1,40 @@
+# Groups of four full-size scans share a reset and one deposit area.
+# Describe visible features in the wrist view without referring to image locations.
+scene: nova5_tabletop
+collection: google_scanned_objects
+# Keep a common transport height above the tallest 162 mm scans.
+lift_m: 0.18
+evaluation:
+  repetitions: 1
+  seed: 42
+  jitter_xy_m: 0.002
+  jitter_yaw_deg: 3
+  # Outer footprint limits stay inside the depth crop and clear of the deposit area.
+  random_bounds_m: [[0.22, -0.15], [0.63, 0.20]]
+  minimum_gap_m: 0.012
+layouts:
+  group_1:
+    dog: {pose: [0.33, 0.076, 0], query: {text: the smallest figurine}}
+    train: {pose: [0.505, 0.076, 0], query: {text: black train}}
+    figure: {pose: [0.33, -0.09, 0], query: {text: orange robot toy}}
+    vitamins: {pose: [0.505, -0.09, 0], query: {text: round white object}}
+  group_2:
+    mouse: {pose: [0.33, 0.076, 0], query: {text: black computer mouse}}
+    tape: {pose: [0.505, 0.076, 0], query: {text: green roll of tape}}
+    crayons: {pose: [0.33, -0.09, 0], query: {text: yellow rectangular box}}
+    supplement: {pose: [0.505, -0.09, 0], query: {text: container with white cap}}
+  group_3:
+    ramekin: {pose: [0.33, 0.076, 0], query: {text: small silver bowl}}
+    pot: {pose: [0.505, 0.076, 0], query: {text: green container}}
+    ink: {pose: [0.33, -0.09, 0], query: {text: rectangular white object}}
+    sugar: {pose: [0.505, -0.09, 0], query: {text: black cylindrical bottle with white cap}}
+  group_4:
+    car: {pose: [0.33, 0.076, 0], query: {text: colorful object with wheels}}
+    cup: {pose: [0.505, 0.076, 0], query: {text: tan round object}}
+    clock: {pose: [0.33, -0.09, 0], query: {text: silver colored box}}
+    labels: {pose: [0.505, -0.09, 0], query: {text: blue rectangular box}}
+  group_5:
+    snail: {pose: [0.305, 0.076, 90], query: {text: toy with red circles}}
+    candy: {pose: [0.532, 0.076, 0], query: {text: yellow wrapper}}
+    racer: {pose: [0.33, -0.09, 0], query: {text: brown toy car}}
+    oil: {pose: [0.505, -0.09, 0], query: {text: blue box}}

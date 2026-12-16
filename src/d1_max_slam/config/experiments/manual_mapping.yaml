@@ -4,3 +4,4 @@ scene: sim/scenes/d1_max_slam/MVSim-SLAM-Bench/office/manual.yaml
 algorithm: kiss_slam
 source: running_simulation
 lidar: dual
+pair_tolerance_ms: 1.0  # Maximum difference between front and rear header stamps.

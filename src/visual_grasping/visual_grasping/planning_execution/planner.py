@@ -20,16 +20,31 @@ from shape_msgs.msg import SolidPrimitive
 from std_msgs.msg import Header
 
 from visual_grasping.planning_execution.ros_calls import action, service
+from visual_grasping.tool_geometry import position_for_gap
 
 
 JOINTS = tuple(f"joint{i}" for i in range(1, 7))
 FINGERS = ("left_finger", "right_finger")
 TARGET = "visual_grasp_target"
+OBSTACLE_PREFIX = "visual_grasp_obstacle_"
 FLANGE = "Link6"
 
 
 class NoPlan(RuntimeError):
     """A candidate is unreachable or the requested path is not valid."""
+
+
+def check_cartesian_sweep(trajectory, start):
+    """Reject joint windings on short tabletop Cartesian segments.
+
+    Retiming can interpolate an IK branch change into many small steps. Check
+    the full commanded excursion without wrapping the bounded revolute joints.
+    """
+    positions = dict(zip(start.joint_state.name, start.joint_state.position))
+    initial = [positions[name] for name in trajectory.joint_names]
+    path = np.asarray([initial, *(point.positions for point in trajectory.points)])
+    if not np.isfinite(path).all() or np.any(np.ptp(path, axis=0) > math.pi):
+        raise NoPlan("Cartesian path has invalid angles or a joint sweep above 180 degrees.")
 
 
 def ros_pose(matrix):
@@ -114,6 +129,14 @@ class MoveItPlanner:
             name=list(positions), position=list(positions.values())
         ))
 
+    def with_opening(self, state, opening_m, tool):
+        """Predict the two symmetric finger positions without changing the measured state."""
+        command = float(position_for_gap(tool, opening_m))
+        names = list(state.joint_state.name)
+        values = [command if name in ("left_finger_joint", "right_finger_joint") else position
+                  for name, position in zip(names, state.joint_state.position)]
+        return RobotState(is_diff=True, joint_state=JointState(name=names, position=values))
+
     def apply(self, *, objects=(), attached=(), matrix=None):
         """Apply a scene diff for static, world, attached, or allowed collision geometry."""
         scene = PlanningScene(is_diff=True)
@@ -134,6 +157,30 @@ class MoveItPlanner:
         allow_pairs(matrix, [("tabletop", "base_link")], True)
         self.collision_defaults = matrix
         self.apply(objects=static_objects, matrix=matrix)
+
+    def replace_obstacles(self, boxes):
+        """Replace only this task's observed obstacles, including those from prior runs.
+
+        Args:
+            boxes: Pairs of center and full size in planning-frame XYZ meters.
+                An empty sequence clears all previously observed boxes.
+        """
+        components = PlanningSceneComponents(components=PlanningSceneComponents.WORLD_OBJECT_NAMES)
+        world = service(self.node, self.get_service, GetPlanningScene.Request(
+            components=components
+        )).scene.world
+        objects = [
+            collision_box(f"{OBSTACLE_PREFIX}{index}", self.frame, size, translated(center))
+            for index, (center, size) in enumerate(boxes)
+        ]
+        current = {obj.id for obj in objects}
+        for obj in world.collision_objects:
+            if obj.id.startswith(OBSTACLE_PREFIX) and obj.id not in current:
+                objects.append(CollisionObject(
+                    id=obj.id, header=Header(frame_id=self.frame), operation=CollisionObject.REMOVE
+                ))
+        if objects:
+            self.apply(objects=objects)
 
     def finger_contact(self, allowed):
         """Control whether the two fingers may touch the target in MoveIt."""
@@ -232,4 +279,5 @@ class MoveItPlanner:
         solution = response.solution.joint_trajectory
         if response.error_code.val != MoveItErrorCodes.SUCCESS or response.fraction < 0.999 or not solution.points:
             raise NoPlan(f"Cartesian path covered {response.fraction:.1%} (code {response.error_code.val}).")
+        check_cartesian_sweep(solution, start)
         return solution

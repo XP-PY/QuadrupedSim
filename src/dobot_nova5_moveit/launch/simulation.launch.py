@@ -125,6 +125,17 @@ def launch_setup(context):
     controllers = ["joint_state_broadcaster", CONTROLLER]
     controllers.extend(LaunchConfiguration("extra_controllers").perform(context).split())
 
+    optional_nodes = []
+    servo_config = LaunchConfiguration("servo_config").perform(context)
+    if servo_config:
+        # Share move_group's exact robot model, limits and tool extensions.
+        servo = yaml.safe_load(Path(servo_config).read_text(encoding="utf-8"))
+        optional_nodes.append(Node(
+            package="moveit_servo", executable="servo_node_main", name="servo_node",
+            parameters=[moveit_config, {"moveit_servo": servo}, sim_time],
+            output="screen",
+        ))
+
     return [
         Node(
             package="robot_state_publisher",
@@ -155,10 +166,11 @@ def launch_setup(context):
             parameters=[moveit_config, moveit_controllers, sim_time],
             output="screen",
         ),
+        *optional_nodes,
         Node(
             package="rviz2",
             executable="rviz2",
-            arguments=["-d", str(config / "moveit.rviz")],
+            arguments=["-d", LaunchConfiguration("rviz_config", default=str(config / "moveit.rviz"))],
             parameters=[moveit_config, sim_time],
             condition=IfCondition(LaunchConfiguration("rviz")),
             output="screen",
@@ -185,6 +197,7 @@ def generate_launch_description():
         DeclareLaunchArgument("rviz", default_value="false", description="Start RViz with MoveIt"),
         DeclareLaunchArgument("urdf_extension", default_value=""),
         DeclareLaunchArgument("srdf_extension", default_value=""),
+        DeclareLaunchArgument("servo_config", default_value="", description="Optional MoveIt Servo YAML"),
         DeclareLaunchArgument("simulation_parameters", default_value=""),
         DeclareLaunchArgument("extra_controllers", default_value=""),
         DeclareLaunchArgument("initial_keyframe", default_value=""),

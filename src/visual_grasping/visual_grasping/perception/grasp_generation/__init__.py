@@ -4,10 +4,14 @@ from typing import Protocol
 
 from visual_grasping.interfaces import GraspCandidate, Observation, TargetSelected
 
+from .anygrasp import AnyGrasp
 from .graspgenx import GraspGenX
-from .top_down import TopDown
+from .preset import Preset
 
-__all__ = ["GraspGenerator", "GraspGenX", "TopDown"]
+__all__ = ["GRASP_GENERATORS", "GraspGenerator", "AnyGrasp", "GraspGenX", "Preset"]
+
+
+GRASP_GENERATORS = {"graspgenx": GraspGenX, "anygrasp": AnyGrasp, "preset": Preset}
 
 
 class GraspGenerator(Protocol):

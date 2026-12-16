@@ -1,7 +1,27 @@
 target_selector: depth_cluster
+# Use none for a single observation, or foundationpose / point2pose for monitored execution.
+target_tracker: none
+# Single-shot defaults to open_loop. A tracker defaults to staged_closed_loop.
+control_strategy: auto
+tracking_config: wrist_tracking.yaml
 grasp_generator: graspgenx
 planner: moveit
 executor: ros_actions
+
+staged_closed_loop:
+  # Stop the active trajectory early for large target shifts.
+  interrupt_translation_m: 0.012
+  interrupt_rotation_deg: 10.0
+
+visual_servoing:
+  control_frequency_hz: 40.0
+  linear_gain: 8.0
+  angular_gain: 8.0
+  max_speed_m_s: 0.15
+  max_angular_speed_rad_s: 1.5
+  timeout_s: 22.0
+  # Preserve visibility and finger clearance before the last planned insertion.
+  handoff_m: 0.045
 
 scene:
   planning_frame: dummy_link
@@ -17,9 +37,37 @@ sam3:
   port: 5557
   confidence_threshold: 0.5
 
+scene_obstacles:
+  # Bound tabletop objects below the visible fingertips in the observation pose.
+  workspace_m: [[0.22, -0.16, 0.004], [0.62, 0.16, 0.095]]
+  cell_m: 0.004
+  minimum_points: 100
+  padding_m: 0.004
+
+preset:
+  directory: results/grasp_editor/libraries
+  # Enable only for uniform CAD objects with symmetry about the mesh origin.
+  symmetry: {cube: cube, bottle: axial}
+
+# Fall back to a bounded local search only after exhausting all reviewed originals.
+preset_refinement:
+  enabled: true
+  insertion_m: 0.005
+  lateral_m: 0.003
+  yaw_deg: 5.0
+  approach_delta_m: 0.015
+  narrow_by_m: 0.004
+  max_attempts: 96
+
 graspgenx:
   port: 5556
   samples: 100
+  max_candidates: 36
+
+anygrasp:
+  # Keep the scene and the target mask aligned within the detector's point budget.
+  port: 8117
+  max_points: 100000
   max_candidates: 36
 
 candidate_checks:

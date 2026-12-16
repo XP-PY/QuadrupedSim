@@ -1,0 +1,20 @@
+# Each pose is [x (m), y (m), yaw (degrees)]. Only the query reaches pick_place.
+cases:
+  - expected: cube
+    query: {text: red cube}
+    poses: &initial
+      cube: [0.375, 0.012, 0.0]
+      bottle: [0.465, -0.026, 0.0]
+  - expected: bottle
+    query: {text: round blue and yellow object}
+    poses: *initial
+  - expected: cube
+    query: {pixel_uv: [416, 242]}
+    gemini305: {pixel_uv: [350, 234]}
+    poses: &swapped
+      cube: [0.463, -0.012, 25.0]
+      bottle: [0.378, -0.025, 0.0]
+  - expected: bottle
+    query: {box_xyxy: [125, 185, 275, 340]}
+    gemini305: {box_xyxy: [269, 220, 308, 264]}
+    poses: *swapped

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish one base-frame cloud for each simultaneous D1 Max Airy scan pair."""
+"""Publish one base-frame cloud for each time-matched D1 Max Airy scan pair."""
 
 from functools import partial
 
@@ -11,7 +11,8 @@ from rclpy.time import Time
 from sensor_msgs.msg import PointCloud2
 from tf2_ros import Buffer, TransformException, TransformListener
 
-from d1_max_slam.point_cloud import ScanPairs, fuse_pair, point_cloud
+from d1_max_slam.point_cloud import fuse_pair, point_cloud
+from d1_max_slam.scan_pairs import DEFAULT_PAIR_TOLERANCE_MS, ScanPairs
 
 
 class LidarFusion(Node):
@@ -23,20 +24,21 @@ class LidarFusion(Node):
         self.base_frame = self.declare_parameter("base_frame", "base_link").value
         self.buffer = Buffer()
         self.listener = TransformListener(self.buffer, self)
-        self.pairs = ScanPairs()
+        tolerance = self.declare_parameter("pair_tolerance_ms", DEFAULT_PAIR_TOLERANCE_MS).value
+        self.pairs = ScanPairs(tolerance_ms=tolerance)
         self.unpaired_count = 0
         self.publisher = self.create_publisher(PointCloud2, "points", 2)
         for side in ("front", "rear"):
             self.create_subscription(PointCloud2, side, partial(self.on_scan, side), qos_profile_sensor_data)
 
     def on_scan(self, side, message):
-        """Transform one complete pair into the base frame at the common acquisition time."""
+        """Publish a complete pair stamped with the original front scan time."""
         pair = self.pairs.add(side, message)
         if pair is None:
             self.unpaired_count += 1
             if self.unpaired_count >= 10:
                 self.get_logger().warning(
-                    "Waiting for front and rear scans with identical timestamps.",
+                    f"Waiting for front and rear scans within {self.pairs.tolerance_ns / 1e6:g} ms.",
                     throttle_duration_sec=5.0,
                 )
             return
@@ -52,7 +54,7 @@ class LidarFusion(Node):
             return
         points = fuse_pair(pair, transforms)
         if len(points):
-            self.publisher.publish(point_cloud(points, self.base_frame, message.header.stamp))
+            self.publisher.publish(point_cloud(points, self.base_frame, pair[0].header.stamp))
 
 
 def main():

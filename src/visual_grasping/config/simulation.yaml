@@ -38,5 +38,5 @@ nova5_group_controller:
       evaluation:
         type: mujoco_ros2_control_plugins/FreeJointStatePublisherPlugin
         publish_rate: 25.0
-        body_names: [target]
+        # Publish all free bodies so evaluation can identify unintended motion.
         topic: /visual_grasping/evaluation/free_joint_states

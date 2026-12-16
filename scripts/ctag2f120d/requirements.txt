@@ -1,0 +1,2 @@
+# This version fixes the STEP assembly and shell traversal order.
+cadquery-ocp-novtk==7.8.1.1.post1

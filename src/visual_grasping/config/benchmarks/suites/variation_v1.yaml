@@ -1,0 +1,9 @@
+# Separate placement seed for the larger, class-balanced protocol.
+seed: 20261217
+camera_model: gemini305
+routes: [preset, point2pose]
+strategies: [staged_closed_loop]
+benchmarks:
+  robosuite_pick_place: 10
+  gso_tabletop: 10
+fixtures: variation_v1.json

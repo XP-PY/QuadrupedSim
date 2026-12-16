@@ -1,0 +1,17 @@
+# Nominal T_base_sensor for the D1 Max, in meters, using homogeneous column vectors.
+# The 29-link URDF places F_AIRY_LINK and R_AIRY_LINK at (+/-0.4043, 0, -0.0377)
+# with zero RPY. Compose each mount with the scan axes in d1_max_lidar.yaml
+# under sim/robots/d1_max. The point cloud +Z axes face forward and backward.
+# These are model estimates, not surveyed sensor origins or IMU extrinsics.
+base_frame: base_link
+transforms:
+  rslidar_head:
+    - [ 0,  0,  1,  0.4043]
+    - [ 0,  1,  0,  0.0]
+    - [-1,  0,  0, -0.0377]
+    - [ 0,  0,  0,  1.0]
+  rslidar_tail:
+    - [ 0,  0, -1, -0.4043]
+    - [ 0, -1,  0,  0.0]
+    - [-1,  0,  0, -0.0377]
+    - [ 0,  0,  0,  1.0]

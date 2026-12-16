@@ -241,17 +241,22 @@ def run_viewer(node, model, data, fixed_frame, odometry_topic, save_service):
 
         node.create_timer(1 / 30, snapshot)
         # Rendering complex CAD meshes must not block the IMU or velocity callbacks.
-        with ThreadPoolExecutor(max_workers=1) as pool, SingleThreadedExecutor() as executor:
-            executor.add_node(node)
-            spinning = pool.submit(executor.spin)
-            while rclpy.ok() and not glfw.window_should_close(window) and not spinning.done():
-                start = monotonic()
-                glfw.poll_events()
-                controls.drive(window)
-                view.draw(window, context, controls)
-                sleep(max(0, 1 / 30 - (monotonic() - start)))
-            if spinning.done():
-                spinning.result()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            executor = SingleThreadedExecutor()
+            try:
+                executor.add_node(node)
+                spinning = pool.submit(executor.spin)
+                while rclpy.ok() and not glfw.window_should_close(window) and not spinning.done():
+                    start = monotonic()
+                    glfw.poll_events()
+                    controls.drive(window)
+                    view.draw(window, context, controls)
+                    sleep(max(0, 1 / 30 - (monotonic() - start)))
+                if spinning.done():
+                    spinning.result()
+            finally:
+                # Humble lacks the executor context manager. Stop spin before joining the pool.
+                executor.shutdown()
     finally:
         if context is not None:
             context.free()

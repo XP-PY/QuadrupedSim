@@ -1,49 +1,164 @@
+# The two estimators read independent sections. Defaults refer to KISS-ICP 1.3.0,
+# KISS-SLAM 0.0.2 and MapClosures 2.0.2. See docs/tasks/d1_max_slam/kiss/kiss_parameters.md.
+# ICP   = KISS-ICP (Vizzo et al., 2023), especially Sec. III and Table I.
+# SLAM  = KISS-SLAM (Guadagnino et al., 2025), especially Fig. 2 and Sec. III.
+# Loops = Effectively Detecting Loop Closures Using Point Cloud Density Maps
+#         (Gupta et al., 2024), the detector used in SLAM Sec. III-C.
+#
+# Both ICP frontends hard-code the two subsampling factors in ICP Sec. III-B.
+# Map updates use alpha * v (alpha = 0.5). Registration uses beta * v (beta = 1.5).
+# Neither factor is a YAML setting. SLAM uses a different beta for submap splitting.
+# The two frontends use the configured range limit, not the farthest hit in a scan.
+# ICP Eq. (13) uses kappa = sigma / 3. Version 1.3.0 passes sigma to the robust
+# kernel and 3 * sigma to correspondence search. There is no separate kernel setting.
+
+# Standalone KISS-ICP ROS 2 node, used by the kiss_icp experiment.
 kiss_icp_node:
   ros__parameters:
     data:
-      # The standalone KISS-ICP node uses the default instantaneous XYZ scans.
-      deskew: false
+      # ICP III-A, Eqs. (1)-(4). Correct within-scan motion using point times. Default true.
+      # The motion prediction for the ICP initial guess remains active either way.
+      deskew: true
+      # Near-range filter in meters. Upstream default 0.0, separate from the body mask.
+      min_range: 0.0
+      # ICP III-C/D, r_max in meters. Limits returns, map extent and the rotation
+      # error bound in Eq. (6). Upstream default 100.0.
       max_range: 60.0
+
+    mapping:
+      # ICP III-B/C, Table I. Omit this ROS double to derive v = r_max / 100.
+      # At 60 m, v = 0.60 m. Uncomment only for a fixed-size comparison.
+      # voxel_size: 0.60
+      # ICP III-C, N_max. Maximum stored points per odometry voxel. Default 20.
+      max_points_per_voxel: 20
+
+    adaptive_threshold:
+      # ICP III-D, Table I, tau_0. Version 1.3.0 seeds sigma with 2.0 m by default, so
+      # the initial correspondence distance limit is 3 * sigma = 6.0 m.
+      initial_threshold: 2.0
+      # ICP Eq. (10), delta_min in meters. Count prediction errors above this
+      # value when updating sigma. Default 0.1. All scans still enter ICP.
+      min_motion_th: 0.1
+      # The standalone ROS node exposes no fixed_threshold override.
+
     registration:
-      # Leave CPU capacity for the concurrent MuJoCo sensor simulation.
+      # ICP III-E stops on convergence alone. The implementation also caps
+      # iterations per scan. Keep its default 500 in both frontends.
+      max_num_iterations: 500
+      # ICP III-E, Table I, gamma. Stop below this pose increment norm. Default 1e-4.
+      convergence_criterion: 0.0001
+      # CPU thread limit. Upstream 0 selects automatically. Reserve CPU for MuJoCo.
       max_num_threads: 4
 
+    # ROS output and TF options come from launch. Setting them here overrides
+    # the experiment's frame, TF publication and visualization choices.
+    # base_frame: base_link
+    # lidar_odom_frame: odom_lidar
+    # publish_odom_tf: true  # Simulation only. Bag and robot profiles disable it.
+    # invert_odom_tf: false
+    # publish_debug_clouds: false
+    # position_covariance: 0.1
+    # orientation_covariance: 0.1
+
+# KISS-SLAM uses its own KISS-ICP frontend for online and offline runs.
 kiss_slam:
   ros__parameters:
-    # Applied only with the simulated-scan frontend, never to ordinary bag or live input.
-    refine_simulated_planes: true
-    # Use noisy for the 1 cm simulated range-noise experiment.
-    simulated_plane_profile: ideal
-    # Only the simulated plane frontend has sub-centimeter relative motion
-    # errors in the ideal office. Keep unit loop weights on ordinary inputs.
-    refined_loop_weight: 0.001
-    # Output density is independent of the registration and loop closure grids.
-    map_output:
-      voxel_size: 0.05
-      preview_voxel_size: 0.10
-      scan_stride: 5
+    # SLAM III-A, Eqs. (1)-(4). These are the ICP settings for the kiss_slam experiment.
     odometry:
       preprocessing:
-        # Enable only for sweeps with signed time_offset_s from the simulator.
-        deskew: false
+        # ICP III-A, Eqs. (1)-(4). Deskew timed scans by default. The CLI can override this.
+        deskew: true
+        # Minimum return range in meters after input preparation. Default 0.0.
+        min_range: 0.0
+        # ICP III-C/D, r_max in meters. Also scales the rotation error in Eq. (6).
+        # Upstream default 100.0.
         max_range: 60.0
-      registration:
-        max_num_threads: 4
-        # Bound the cost of difficult turns at the 100 ms scan interval.
-        max_num_iterations: 50
-      adaptive_threshold:
-        # A 0.30 m robust scale limits the correspondence gate to 0.90 m indoors.
-        fixed_threshold: 0.30
+
       mapping:
-        # Preserve more nearby wall and corner geometry for indoor registration.
-        voxel_size: 0.20
+        # ICP III-B/C, Table I. The Python loader computes v = r_max / 100
+        # for null. At 60 m, v = 0.60 m. Update at 0.30 m and register at 0.90 m.
+        voxel_size: null
+        # ICP III-C, N_max. Maximum stored points per odometry voxel. Default 20.
+        max_points_per_voxel: 20
+
+      adaptive_threshold:
+        # ICP III-D/E, Eqs. (9)-(13). Default null keeps adaptive matching and weighting.
+        # A positive value fixes sigma in meters. The match limit remains 3 * sigma.
+        fixed_threshold: null
+        # ICP Table I, tau_0. Initial sigma in meters for adaptive mode. Default 2.0.
+        initial_threshold: 2.0
+        # ICP Eq. (10), delta_min. Minimum prediction error included in the
+        # running scale estimate, in meters. Default 0.1.
+        min_motion_th: 0.1
+
+      registration:
+        # ICP III-E stops on convergence alone. Keep the upstream cap of 500.
+        max_num_iterations: 500
+        # ICP III-E, Table I, gamma. Pose increment norm for early stopping. Default 1e-4.
+        convergence_criterion: 0.0001
+        # CPU thread limit for the ICP frontend. Upstream 0 selects automatically.
+        max_num_threads: 4
+
     local_mapper:
-      # Small submaps let the loop detector compare separate visits in the office.
+      # SLAM III-B, beta in meters. Split when displacement from the current
+      # keypose exceeds this distance. Section III-B gives no fixed value.
+      # The upstream default is 100.0 m.
+      # Smaller submaps let the detector compare separate visits in the office.
       splitting_distance: 8.0
+      # SLAM III-B/C, cell width of V_k in meters. Used for submap centroids
+      # and normals during closure validation. Independent of ICP v. Default 0.5.
       voxel_size: 0.20
+
     loop_closer:
-      # Require a majority of shared occupied cells before adding a loop edge.
-      overlap_threshold: 0.60
       detector:
-        # KISS-SLAM v0.0.2 counts target centroids as occupied cells in overlap validation.
+        # Loops Eq. (3), nu_res in meters per bird's-eye pixel. The detector
+        # paper and software use 0.5 m. Keep the indoor submap resolution here.
+        # SLAM 0.0.2 also uses this for overlap voxels and a sqrt(3) * nu_res
+        # registration gate. Match the submap grid for consistent centroid counts.
         density_map_resolution: 0.20
+        # Loops Eqs. (4)-(5). Suppress low-density pixels before ORB extraction.
+        # Default 0.05 is a fraction of the normalized density range.
+        density_threshold: 0.05
+        # Loops, feature matching. Hamming distance cutoff in differing bits
+        # between binary ORB descriptors. Default 50.
+        hamming_distance_threshold: 50
+        # Loops, gamma. Minimum 2D RANSAC inliers for 3D validation.
+        # The detector default is 5. The 2024 paper evaluated gamma = 10.
+        inliers_threshold: 5
+      # SLAM III-C, Eq. (5), Gamma_0. Accept after 3D registration only when
+      # overlap Gamma > Gamma_0. The paper and upstream default use 0.40.
+      overlap_threshold: 0.40
+
+    pose_graph_optimizer:
+      # SLAM III-C, Fig. 2. Iteration cap for keypose graph optimization after
+      # an accepted loop. Default 10. This does not enable the III-D offline pass.
+      max_iterations: 10
+
+    # Project-only point cloud export. These options do not affect registration
+    # or loop closure. Remove the block to export only the native submap cloud.
+    map_output:
+      # Voxel width in meters for the reconstructed map.ply point cloud.
+      voxel_size: 0.05
+      # RViz preview voxel width in meters. Falls back to voxel_size if omitted.
+      preview_voxel_size: 0.10
+      # Retain every Nth scan for export starting with the first. ICP sees every scan.
+      scan_stride: 5
+
+    # Upstream pipeline options. The D1 Max adapter loads these settings but
+    # saves PLY files via slam_output or --output-dir and does not run the
+    # optional occupancy mapper. Editing this block has no effect on those PLY files.
+    out_dir: slam_output  # Upstream pipeline output directory, unchanged from default.
+    occupancy_mapper:
+      # SLAM IV-D. 3D occupancy voxel size in meters. Upstream default 0.5.
+      # The paper's navigation experiment used 0.05 m.
+      resolution: 0.5
+      # Ray integration range in meters. Default null inherits preprocessing.max_range.
+      max_range: null
+      # SLAM IV-D, z_min and z_max. Height interval in meters for projecting
+      # 3D occupancy to a 2D grid. Upstream defaults are 0.1 and 0.5.
+      # The paper's initial 0.1-0.2 m slice was specific to its 2D scanner.
+      z_min: 0.1
+      z_max: 0.5
+      # Probability thresholds for free and occupied cells. Defaults 0.2 and 0.65.
+      free_threshold: 0.2
+      occupied_threshold: 0.65

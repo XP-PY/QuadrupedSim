@@ -1,0 +1,135 @@
+# MuJoCo 交互抓放与 RViz
+
+[视觉抓取](../README.md) · [环境准备](../simulation.md)
+
+本页使用[两条抓取路线](../dynamic_grasping.md)的交互入口。先准备[场景和推理模型](../simulation.md)，再从仓库根目录启动。双料箱和扫描物体使用[评测场景的交互入口](../benchmarks/README.md#3-预览和手动执行)。
+
+## 交互模式
+
+在有桌面的终端运行下列命令。启动器从共享缓存加载 ROS 工作区，为所选算法启动缺少的推理服务，复用通过健康检查的已有服务。无需单独启动 `tabletop.launch.py`。同一 ROS 域中只运行一套仿真。
+
+```bash
+bash scripts/visual_grasping/run.sh
+```
+
+默认进入 `point2pose` 路线的 `ycb` 场景。按[场景与跟踪环境](../simulation.md#场景与跟踪环境)准备 Point2Pose、GraspGen-X 和带纹理的场景。等终端或 RViz 显示 `meat_can | ready` 后，点击 **MuJoCo 窗口**使其获得焦点。第一次加载跟踪模型时机械臂会停在观察位。
+
+| 路线 | 首帧抓法 | 进近跟踪 | 额外准备 |
+|---|---|---|---|
+| `preset` | 按人工优先级尝试物体系抓法 | FoundationPose | 对应 CAD 和[预设库](../../grasp_editor/guides/library.md) |
+| `point2pose` | 从当前点云调用一次 GraspGen-X，可换用 AnyGrasp | Point2Pose | 抓取生成模型，不需要目标 CAD 和预设库 |
+
+两条路线都用 SAM 3 选择目标。`stock` 包含方块和圆瓶，用文字提示。`ycb` 包含肉罐头和芥末瓶，用初始画面的像素点提示，接触几何为简化碰撞盒。下列命令任选一条，切换前先退出当前会话。
+
+```bash
+bash scripts/visual_grasping/run.sh --route preset --scene stock
+bash scripts/visual_grasping/run.sh --route preset --scene ycb
+bash scripts/visual_grasping/run.sh --route point2pose --scene stock
+bash scripts/visual_grasping/run.sh --route point2pose --scene ycb
+```
+
+建议先预览，再执行抓取。完成后按 `Ctrl+R` 复位，按 `Ctrl+N` 切换到该场景的另一个物体。
+
+| 快捷键 | 功能 | 备用 ROS 服务 |
+| --- | --- | --- |
+| `Ctrl+P` | 用当前腕部画面分割目标并生成候选，机械臂保持静止 | `/visual_grasping/preview` |
+| `Ctrl+G` | 从观察姿态重新采集、生成候选、规划并执行抓放 | `/visual_grasping/grasp` |
+| `Ctrl+R` | 恢复机械臂、夹爪、桌面物体和规划场景，保留当前目标选择 | `/visual_grasping/reset` |
+| `Ctrl+N` | 按配置顺序切换目标，清除上一轮的可视化结果 | `/visual_grasping/next` |
+| `Space` | MuJoCo 自带的暂停和继续。执行抓取前应保持运行，长时间暂停可能导致动作超时 | — |
+
+任务执行期间其他命令会被拒绝。预览和抓取各自使用新的一帧，采样得到的候选可能不同。抓取结束后先复位，避免物体占用放置区。退出时在启动终端按 `Ctrl+C`，或关闭 MuJoCo 窗口。启动器会结束本次启动的服务，保留之前已有的服务。
+
+## 选择控制策略
+
+`--route` 决定如何生成抓法和估计物体位姿。`--strategy` 决定如何控制机械臂接近目标。两条路线均支持下列三种策略，默认读取 [interactive.yaml](../../../../src/visual_grasping/config/interactive.yaml) 的 `control_strategy`。在 MuJoCo 窗口按 `Ctrl+G` 执行。每次任务只在首帧选择一次抓法。
+
+| `--strategy` | 进近行为 |
+|---|---|
+| `open_loop` | 按首帧计划执行。已知物体仍用 FoundationPose 注册一次，不再更新位姿 |
+| `staged_closed_loop`（默认） | 监视 MoveIt 轨迹。预抓取目标偏移超过 12 mm 或 10° 时提前取消轨迹并重规划，小偏差到预抓取位再校正 |
+| `visual_servoing` | MoveIt 完成长距离进近和转腕，在预抓取位置切换到 [MoveIt Servo](https://moveit.picknik.ai/humble/doc/examples/realtime_servo/realtime_servo_tutorial.html)，连续更新速度，默认在距抓取点约 45 mm 处停下复核 |
+
+```bash
+bash scripts/visual_grasping/run.sh --route preset --scene stock --strategy staged_closed_loop
+bash scripts/visual_grasping/run.sh --route preset --scene stock --strategy visual_servoing
+```
+
+两个闭环策略均以腕部图像时间戳计算物体相对首帧的运动，跟踪失效时暂停，超时或修正超限则结束任务。到达交接位置后重新检查净空、下降及搬运路径，再采一帧确认对准。最后一段下降和合爪沿用复核后的计划。非目标障碍物仍使用首帧观测。
+
+[tabletop.yaml](../../../../src/visual_grasping/config/tabletop.yaml) 中 `staged_closed_loop` 设置提前中断阈值，`visual_servoing` 设置速度环频率、增益、速度上限、交接距离及超时。两个策略共用 [wrist_tracking.yaml](../../../../src/visual_grasping/config/wrist_tracking.yaml) 中的 `approach` 运动上限、容差、重试和观测有效期。Servo 的 ROS 话题、碰撞和奇异位形处理见 [servo.yaml](../../../../src/visual_grasping/config/servo.yaml)。厂商总成请求 30 Hz 腕部图像，简化夹爪默认请求 10 Hz。控制定时器 40 Hz，Servo 的关节轨迹输出周期 50 ms。实际频率还取决于推理耗时和仿真实时率。
+
+## 运行已知物体的预设抓法
+
+先用 [Grasp Editor](../../grasp_editor/guides/editing.md) 为要抓取的目标保存抓法。CTAG2F120D 从 `results/grasp_editor/libraries/ctag2f120d/` 读取位姿库，简化夹爪使用其上级目录。按 `mesh` 加载 `cube.yaml`、`bottle.yaml`、`meat_can.yaml` 或 `mustard.yaml`。用 `--route preset --scene stock` 可从方块开始，换成 `--scene ycb` 则从肉罐头开始。单独运行 `pick_place` 或 `evaluate.py` 时可用 `--generator preset --tracker foundationpose --mesh cube`，通过 `--library` 覆盖库路径。未通过几何和路径检查的条目将被跳过。
+
+[tabletop.yaml](../../../../src/visual_grasping/config/tabletop.yaml) 中的 `preset.symmetry` 仅为均匀方块和无标识圆瓶声明等价方向。沿圆瓶轴线进近时，额外检查瓶轴在指垫宽度方向的接触余量。物体的形状或抓取要求打破对称性时，删除对应键。详情见[对照实验](../experiments/grasping.md#12-两条抓取路线对照)。
+
+[局部搜索](../../../../src/visual_grasping/visual_grasping/planning_execution/preset_refinement.py)由 `tabletop.yaml` 的 `preset_refinement.enabled` 控制。开启时对候选额外检查张开的夹爪扫掠体与 CAD 的碰撞，并要求两侧指垫的闭合区都能接触模型表面。所有原始项都不可行时，才按配置在 TCP 局部坐标系中尝试小幅调整。每次只改变一个量，调整后仍需通过几何检查和完整路径规划。此步骤仅针对从当前观测注册的预设抓法。`result.json` 的 `candidate.index` 保留原库编号，`candidate.adjustment` 记录采纳的偏移，`refinement` 记录搜索次数。编辑器保存的 YAML 保持原样。
+
+## 更换场景和算法
+
+默认读取 [interactive.yaml](../../../../src/visual_grasping/config/interactive.yaml)。`route` 和 `scene` 选择默认组合，命令行优先。`routes` 为各路线指定生成器和跟踪器，`scenes` 为各场景设置目标顺序、提示和网格键。XML 和评测用例路径由 [wrist_tracking.yaml](../../../../src/visual_grasping/config/wrist_tracking.yaml) 的 `scenes` 提供。`interactive_preset.yaml` 和 `interactive_point2pose.yaml` 是保留的快捷配置。
+
+也可以在同目录保存独立配置，直接指定场景与各算法。将下面的单方块示例保存为 `src/visual_grasping/config/single_object.yaml`。启动器只需启动 GraspGen-X 推理服务。
+
+```yaml
+scene: nova5_tabletop/scene
+pipeline_config: tabletop.yaml
+target_selector: depth_cluster
+target_tracker: none
+grasp_generator: graspgenx
+planner: moveit
+executor: ros_actions
+experiment:
+  save_results: false
+```
+
+```bash
+bash scripts/visual_grasping/run.sh src/visual_grasping/config/single_object.yaml
+```
+
+- 独立配置的 `scene` 以 `sim/scenes/visual_grasping/` 为根目录，省略 `.xml` 后缀。可选 `nova5_tabletop/scene`、`nova5_tabletop/bottle`、`nova5_tabletop/multi_object` 和 `nova5_tabletop/tracking_ycb`。若 XML 缺失，启动器会调用项目的 MuJoCo 虚拟环境生成。修改布局后需重新生成 XML。
+- `pipeline_config` 相对于交互配置文件解析。交互配置中的模块选择优先，其余参数读取 [tabletop.yaml](../../../../src/visual_grasping/config/tabletop.yaml)。
+- `sam3` 的每个 `targets` 条目需要一个显示名称 `name` 和至少一种提示，可用 `text`、`pixel_uv` 或 `box_xyxy`。例如 `{name: cube, pixel_uv: [216, 194], gemini305: {pixel_uv: [288, 218]}}` 为两套夹爪分别指定方块上的点。`depth_cluster` 只支持单物体，自动选择前景。
+- `visualization` 可分别开关 `mujoco`、`rviz`、`tile_windows`、`rgb`、`depth`、`segmentation`、`pointcloud`、`grasp_candidates` 和 `collision_boxes`。默认均开启。显示选项不改变规划时的碰撞检测。
+- 默认每次预览和抓取都保存到 `results/visual_grasping/interactive/` 下独立的时间戳目录。`result.json` 记录流程执行状态。需要独立判断物体是否实际抬起、是否误抓时使用[批量评测](../benchmarks/regression.md#物理评分)。
+
+## 查看 RViz 和使用服务
+
+腕部 RGB 与深度图实时更新。深度显示范围为 0.04–0.60 m。Gemini 305 面板按毫米显示，理想深度面板按米显示。Selection 面板显示当前目标和任务阶段，执行预览后显示分割叠加图。三维视图显示最后一次观测的场景点云、绿色目标点云、橙色障碍盒和最多八个候选夹爪。黄色夹爪是通过规划检查的最终抓取位姿。通过 RViz 的 Panels 菜单添加 Displays 面板可以逐项检查话题。
+
+快捷键依赖 X11，且只绑定本次启动的 MuJoCo 窗口。通过 SSH 操作时，`DISPLAY` 应指向运行仿真的桌面会话。在无快捷键的环境下，可从另一个已加载 ROS 的终端执行以下命令。ROS 域和 `ROS_LOCALHOST_ONLY` 要与启动终端相同，脚本默认使用 101 和 1。
+
+```bash
+source /opt/ros/humble/setup.bash
+export ROS_DOMAIN_ID=101 ROS_LOCALHOST_ONLY=1
+ros2 service call /visual_grasping/preview std_srvs/srv/Trigger '{}'
+ros2 topic echo /visual_grasping/status
+```
+
+服务返回的 `success` 表示请求是否被接收。执行进度由状态话题和终端输出提供。
+
+若两个窗口同时运行时频繁出现图像过期或伺服超时，可用 [interactive_rviz.yaml](../../../../src/visual_grasping/config/interactive_rviz.yaml) 仅显示 RViz。MuJoCo 仍运行物理仿真与腕部相机。该配置继承相同的场景和算法选项。以下示例需先准备圆瓶和方块的预设库。
+
+```bash
+bash scripts/visual_grasping/run.sh src/visual_grasping/config/interactive_rviz.yaml \
+  --route preset --scene stock --strategy visual_servoing
+```
+
+等方块显示 `ready`，在相同 ROS 域的另一终端切到圆瓶，再触发抓放。此模式没有 MuJoCo 快捷键。
+
+```bash
+ros2 service call /visual_grasping/next std_srvs/srv/Trigger '{}'
+ros2 service call /visual_grasping/grasp std_srvs/srv/Trigger '{}'
+```
+
+## 排查停顿与超时
+
+同一台设备上建议一次只开一套图形仿真。即使 ROS 域不同，多个窗口也会争用渲染资源。若进近时反复停顿，先查看 `result.json` 中的 `tracking`，再用相同路线和场景执行[无界面评测](../benchmarks/regression.md)。
+
+- `samples[].arrival_age_s` 是开始跟踪前图像在仿真时钟下的年龄，`inference_s` 是等待推理结果的实际耗时，`age_s` 是用于判断观测是否过期的时间。三者的时钟来源不同。
+- `capture_timeouts` 和 `last_capture_error` 在等待同步图像超时时记录。此时机械臂暂停，重新获取有效观测后才能继续，重试次数有限。
+- `watchdog_holds` 统计视觉目标过期时速度环主动发出零速的次数。同一轮可能出现多次短暂停顿。`servo_commands` 只计有效指令，`handoff_mm` 表示退出伺服时实测 TCP 到抓取点的距离。
+
+手动启动跟踪和 Servo 节点见 [ROS 2 调试](ros.md#跟踪与控制参数)。不同控制策略的实测对照见[控制实验](../experiments/control.md#13-分阶段闭环和连续视觉伺服)。

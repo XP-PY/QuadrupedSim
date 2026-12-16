@@ -1,0 +1,5 @@
+environment: scene.xml
+repeat: false
+boxes: {}
+trajectory_tum: spins.gt_200hz.tum
+replay_range_s: [40.0, 52.0]

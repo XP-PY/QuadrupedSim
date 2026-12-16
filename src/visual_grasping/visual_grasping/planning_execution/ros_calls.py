@@ -1,5 +1,7 @@
 """Bounded waits for the ROS services and actions used by the task."""
 
+import time
+
 import rclpy
 from action_msgs.msg import GoalStatus
 
@@ -19,8 +21,11 @@ def service(node, client, request, seconds=8.0):
     return wait(node, client.call_async(request), seconds)
 
 
-def action(node, client, goal, seconds=30.0):
-    """Send one goal, cancel on timeout, and return a successful action result."""
+def action(node, client, goal, seconds=30.0, *, monitor=None):
+    """Wait for a goal while optionally servicing a camera monitor.
+
+    The monitor must spin the task node while waiting for its next frame.
+    If it raises, wait for a terminal action state before allowing a replan."""
     if not client.wait_for_server(timeout_sec=8.0):
         raise RuntimeError("The required action server is unavailable.")
     pending = client.send_goal_async(goal)
@@ -38,11 +43,23 @@ def action(node, client, goal, seconds=30.0):
         raise
     if not handle.accepted:
         raise RuntimeError("The action server rejected the goal.")
+    result_future = handle.get_result_async()
     try:
-        response = wait(node, handle.get_result_async(), seconds)
-    except (RuntimeError, KeyboardInterrupt):
-        handle.cancel_goal_async()
-        rclpy.spin_once(node, timeout_sec=0.1)
+        if monitor is None:
+            response = wait(node, result_future, seconds)
+        else:
+            deadline = time.monotonic() + seconds
+            while not result_future.done():
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Monitored trajectory timed out.")
+                monitor()
+            response = result_future.result()
+    except (Exception, KeyboardInterrupt):
+        if not result_future.done():
+            wait(node, handle.cancel_goal_async(), 2.0)
+        terminal = wait(node, result_future, 3.0)
+        if terminal.status not in (GoalStatus.STATUS_CANCELED, GoalStatus.STATUS_SUCCEEDED):
+            raise RuntimeError(f"Could not stop the action cleanly (status {terminal.status}).")
         raise
     if response.status != GoalStatus.STATUS_SUCCEEDED:
         result = response.result
