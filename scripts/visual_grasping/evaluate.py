@@ -73,6 +73,8 @@ def prompt_arguments(query):
     args = ["--target-selector", "sam3"]
     if "text" in query:
         args.extend(["--target-text", query["text"]])
+    if "fallback_text" in query:
+        args.extend(["--fallback-text", query["fallback_text"]])
     for field, option in (("pixel_uv", "--target-pixel"), ("box_xyxy", "--target-box")):
         if field in query:
             args.extend([option, *map(str, query[field])])

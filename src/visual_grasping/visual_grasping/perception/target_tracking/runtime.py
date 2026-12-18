@@ -91,6 +91,14 @@ class TrackerProcess:
         """Initialize a new single-target sequence with an aligned image or point mask."""
         return self._estimate(observation, seed_mask(observation, target))
 
+    def surface_mask(self, points_m, tolerance_m):
+        """Query object-local XYZ points once in the worker that already owns the CAD."""
+        if self.backend != "foundationpose":
+            raise ValueError("A surface query requires a registered CAD tracker.")
+        reply = self._request(dict(surface_xyz=np.asarray(points_m, dtype=np.float32).tobytes(),
+                                   tolerance_m=float(tolerance_m)))
+        return np.frombuffer(reply["matched"], dtype=np.bool_)
+
     def update(self, observation, *, timeout=180.0):
         """Update last_status and return a pose or None. A timeout ends the stream."""
         return self._estimate(observation, None, timeout=timeout)
@@ -144,9 +152,11 @@ def load_backend(backend, settings, scratch):
     models = Path(os.environ["SHARED_ROOT"]) / ".cache/checkpoints"
     sam2 = Path(os.environ.get("SAM2_CHECKPOINT_DIR", models / "sam2")) / "sam2.1_hiera_small.pt"
     if backend == "foundationpose":
-        from .foundationpose import FoundationPoseTracker, load_mesh
+        from .foundationpose import FoundationPoseTracker, load_mesh, uv_mesh
 
-        mesh = load_mesh(settings["mesh"], settings["scene"])
+        # Only visual registration uses UVs. Contact checks retain the original STL.
+        spec = settings["mesh"]
+        mesh = uv_mesh(spec["uv_path"]) if "uv_path" in spec else load_mesh(spec, settings["scene"])
         return FoundationPoseTracker(settings, mesh, scratch, sam2)
     from .point2pose import Point2PoseTracker
 
@@ -156,7 +166,14 @@ def load_backend(backend, settings, scratch):
 
 
 def measure(tracker, packet):
-    """Rebuild the observation and return diagnostics even when the pose is missing."""
+    """Answer a surface query without advancing tracking, or estimate a new frame."""
+    if "surface_xyz" in packet:
+        from .foundationpose import mesh_surface_mask
+
+        points = np.frombuffer(packet["surface_xyz"], np.float32).reshape(-1, 3)
+        matched = mesh_surface_mask(tracker.registration_mesh, points, packet["tolerance_m"])
+        return {"matched": matched.tobytes()}
+
     h, w = packet["shape"]
     obs = Observation(
         np.frombuffer(packet["rgb"], np.uint8).reshape(h, w, 3).copy(),

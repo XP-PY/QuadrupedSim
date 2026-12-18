@@ -1,0 +1,14 @@
+# D1 recordings can preserve avoid_ros_namespace_conventions=true. Replay with
+# ROS topic names so the bridge and the upstream reliable IMU subscriber match.
+/front_lidar:
+  history: keep_last
+  depth: 5
+  reliability: reliable
+  durability: volatile
+  avoid_ros_namespace_conventions: false
+/front_lidar/imu:
+  history: keep_last
+  depth: 100
+  reliability: reliable
+  durability: volatile
+  avoid_ros_namespace_conventions: false

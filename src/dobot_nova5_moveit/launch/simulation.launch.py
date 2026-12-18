@@ -1,6 +1,6 @@
 """Launch MoveIt and the Nova 5 trajectory controller against MuJoCo."""
 
-import os
+import math
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -12,10 +12,9 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 import yaml
 
+from dobot_nova5_moveit.teleoperation.launch_support import default_urdf, load_robot
 
 PACKAGE = "dobot_nova5_moveit"
-DOBOT_REVISION = "7807ef8fb31e8f86a76cd474a4a9cddffef6eca9"
-DOBOT_MESH_PREFIX = "package://dobot_rviz/"
 CONTROLLER = "nova5_group_controller"
 JOINTS = tuple(f"joint{index}" for index in range(1, 7))
 
@@ -36,22 +35,10 @@ def make_robot_description(urdf, scene, headless, extension="", initial_keyframe
     Raises:
         FileNotFoundError: If the URDF, scene, or a Dobot mesh is missing.
     """
-    if not urdf.is_file():
-        raise FileNotFoundError(
-            f"Dobot URDF not found: {urdf}. "
-            "Run python3 scripts/dobot_nova5/download_description.py or set urdf."
-        )
     if not scene.is_file():
         raise FileNotFoundError(f"MuJoCo scene not found: {scene}. Set the scene argument.")
 
-    robot = ET.parse(urdf).getroot()
-    for mesh in robot.iter("mesh"):
-        filename = mesh.attrib["filename"]
-        if filename.startswith(DOBOT_MESH_PREFIX):
-            mesh_path = urdf.parent.parent / filename.removeprefix(DOBOT_MESH_PREFIX)
-            if not mesh_path.is_file():
-                raise FileNotFoundError(f"Dobot mesh not found: {mesh_path}")
-            mesh.set("filename", mesh_path.as_uri())
+    robot = load_robot(urdf)
 
     control = ET.SubElement(robot, "ros2_control", name="Nova5MuJoCo", type="system")
     hardware = ET.SubElement(control, "hardware")
@@ -115,6 +102,14 @@ def launch_setup(context):
         "default_planning_pipeline": "ompl",
         "ompl": yaml.safe_load((config / "ompl_planning.yaml").read_text(encoding="utf-8")),
     }
+    cap = LaunchConfiguration("joint_speed_cap").perform(context)
+    if cap:
+        speed = float(cap)
+        if not math.isfinite(speed) or speed <= 0:
+            raise ValueError("joint_speed_cap must be a positive speed in rad/s.")
+        limits = moveit_config["robot_description_planning"]["joint_limits"]
+        for name in JOINTS:
+            limits[name]["max_velocity"] = min(speed, limits[name]["max_velocity"])
     moveit_controllers = yaml.safe_load(
         (config / "moveit_controllers.yaml").read_text(encoding="utf-8")
     )
@@ -163,6 +158,7 @@ def launch_setup(context):
         Node(
             package="moveit_ros_move_group",
             executable="move_group",
+            condition=IfCondition(LaunchConfiguration("move_group")),
             parameters=[moveit_config, moveit_controllers, sim_time],
             output="screen",
         ),
@@ -181,11 +177,7 @@ def launch_setup(context):
 def generate_launch_description():
     """Declare inputs for the Nova 5 planning and execution launch."""
     repo = Path.cwd()
-    workspace = Path(os.environ.get("SHARED_ROOT") or repo.parent).expanduser()
-    urdf = (
-        workspace / ".cache" / "robot_assets" / "dobot_nova5" / DOBOT_REVISION
-        / "dobot_rviz" / "urdf" / "nova5_robot.urdf"
-    )
+    urdf = default_urdf()
     return LaunchDescription([
         DeclareLaunchArgument("urdf", default_value=str(urdf), description="Dobot URDF path"),
         DeclareLaunchArgument(
@@ -195,11 +187,15 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument("headless", default_value="true", description="Hide the MuJoCo UI"),
         DeclareLaunchArgument("rviz", default_value="false", description="Start RViz with MoveIt"),
+        DeclareLaunchArgument("move_group", default_value="true",
+                              description="Start move_group for planning requests"),
         DeclareLaunchArgument("urdf_extension", default_value=""),
         DeclareLaunchArgument("srdf_extension", default_value=""),
         DeclareLaunchArgument("servo_config", default_value="", description="Optional MoveIt Servo YAML"),
         DeclareLaunchArgument("simulation_parameters", default_value=""),
         DeclareLaunchArgument("extra_controllers", default_value=""),
         DeclareLaunchArgument("initial_keyframe", default_value=""),
+        DeclareLaunchArgument("joint_speed_cap", default_value="",
+                              description="Optional stricter arm velocity limit in rad/s"),
         OpaqueFunction(function=launch_setup),
     ])

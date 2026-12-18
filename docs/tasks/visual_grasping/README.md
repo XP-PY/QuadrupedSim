@@ -11,13 +11,14 @@
 | 路线 | 怎样得到抓法 | 可运行的示例 |
 | --- | --- | --- |
 | `point2pose` | GraspGen-X 或 AnyGrasp 从当前点云生成候选，闭环进近时由 Point2Pose 跟踪 | [用像素点指定肉罐头](dynamic_grasping.md#示例一-在线生成抓法并抓取肉罐头) |
-| `preset` | FoundationPose 定位目标，将 [Grasp Editor](../grasp_editor/README.md) 筛选的抓法变换到当前场景 | [用文字指定红色方块](dynamic_grasping.md#示例二-用预设抓法抓取方块) |
+| `preset` | FoundationPose 定位目标，将[离线筛选的抓法](guides/cad_presets.md)变换到当前场景，MoveIt 按 CAD 网格避碰 | [用文字指定红色方块](dynamic_grasping.md#示例二-用预设抓法抓取方块) |
 
 ## 选择操作
 
 | 想做什么 | 从哪里开始 |
 | --- | --- |
 | 理解首帧选抓法、跟踪物体和修正轨迹 | [两条路线的流程图与 Demo](dynamic_grasping.md) |
+| 建立已知物体的抓法库 | [从 CAD 批量生成](guides/cad_presets.md) · [在网页中手动编辑](../grasp_editor/README.md) |
 | 切换场景、控制策略或相机，查看结果 | [交互操作与 RViz](guides/interactive.md) |
 | 手动启动节点、查看接口或更换算法 | [ROS 2 调试与源码](guides/ros.md) · [AnyGrasp 接入](guides/anygrasp.md) |
 | 对比静止和横移 20 mm 的抓放结果 | [四物体回归评测](benchmarks/regression.md) · `run.sh --compare` |

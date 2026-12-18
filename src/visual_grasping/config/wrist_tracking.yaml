@@ -28,10 +28,12 @@ point2pose:
   min_depth_m: 0.04
   max_depth_m: 2.0
 
-# Bound updates of a single locked grasp before the final Cartesian descent.
+# Track a locked grasp until the final Cartesian descent.
 approach:
+  # Flag large TCP corrections from the initial observation in the log only.
   max_translation_m: 0.05
   max_rotation_deg: 30.0
+  # Alignment and tracking checks still govern the approach.
   position_tolerance_m: 0.003
   rotation_tolerance_deg: 4.0
   max_replans: 3

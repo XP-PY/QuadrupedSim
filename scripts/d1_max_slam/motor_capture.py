@@ -113,7 +113,7 @@ class MotorCapture:
             topics["/cmd_vel"] = "geometry_msgs/msg/Twist"
         if not self.node.count_publishers(BATTERY):
             topics.update({f"/battery_controller/battery{i}": BATTERY_TYPE for i in (1, 2)})
-        for name in (*self.references, "/d1_max_slam/ground_truth", "/kiss_slam/odometry"):
+        for name in (*self.references, "/d1_max_slam/ground_truth", "/kiss_slam/odometry", "/fast_lio/odometry"):
             types = graph.get(name, [])
             if len(types) == 1 and self.node.count_publishers(name):
                 topics.setdefault(name, types[0])
@@ -132,8 +132,8 @@ class MotorCapture:
             inventory[name] = {"expected_type": expected, "publishers": publishers, "selected": usable}
         return inventory
 
-    def start(self, form):
-        """Create a fresh combined trial and launch exactly one raw recorder."""
+    def start(self, form, mapping=None):
+        """Start one raw recorder, noting the dashboard map active at trial start."""
         details = conditions(form)
         with self.lock:
             if self.phase in ("starting", "recording", "checking"):
@@ -148,6 +148,7 @@ class MotorCapture:
             self.trial = Path(tempfile.mkdtemp(prefix=time.strftime("trial_%Y%m%d_%H%M%S_"), dir=self.root))
             self.notes = {
                 "trial_id": self.trial.name, "motor_bag_path": "bag", "recording": "combined",
+                "mapping_at_start": mapping,
                 "ros_distro": os.environ.get("ROS_DISTRO"), "storage_id": "sqlite3", **details,
                 "clock_sync": "unknown", "clock_offset_notes": None,
                 "segment_origin_ns": None, "segment_origin_source": "motor_bag_first_record",
@@ -220,7 +221,9 @@ class MotorCapture:
                 write_notes(self.trial, self.notes)
             notes = inspect_all(self.trial)
             with self.lock:
-                self.result = {key: notes[key] for key in ("quality", "missing_topics", "duration_s", "segments")}
+                self.result = {key: notes[key] for key in (
+                    "quality", "missing_topics", "duration_s", "segments", "mapping_at_start", "topic_counts"
+                )}
                 for stream in ("echo_stats", "state_stats"):
                     self.result[stream] = {key: notes[stream][key] for key in ("count", "hz", "max_gap_ms")}
                 self.phase = "saved"

@@ -12,6 +12,11 @@ import yaml
 from ..configuration import SCENE_ROOT
 
 
+PROMPTS = Path("src/visual_grasping/config/benchmarks/prompts")
+# Limit slow tangential slip during long trials without changing other robot scenes.
+BENCHMARK_CONTACT_OPTIONS = {"cone": "elliptic", "impratio": "10"}
+
+
 def identifier(value):
     """Reject paths and reserved XML punctuation in benchmark identifiers."""
     if not isinstance(value, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,47}", value):
@@ -39,6 +44,10 @@ def load_protocol(name):
     if spec["scene"] == "robosuite_pick_place":
         config = SCENE_ROOT / spec["scene"] / "config.yaml"
         spec["arena"] = yaml.safe_load(config.read_text(encoding="utf-8"))
+    if "observation_joints_rad" in spec:
+        angles = np.asarray(spec["observation_joints_rad"], dtype=float)
+        if angles.shape != (6,) or not np.isfinite(angles).all():
+            raise ValueError(f"Expected six finite observation joint angles in {name}.")
     settings = spec["evaluation"]
     for key, lower in (("seed", 0), ("repetitions", 1)):
         if type(settings[key]) is not int or settings[key] < lower:
@@ -69,11 +78,33 @@ def load_protocol(name):
     return spec
 
 
+def apply_prompt_profile(spec, profile, *, fallback=False):
+    """Set replacement or fallback text after checking the original fixtures.
+
+    All other query fields and unspecified targets retain their original values.
+    The effective queries must be in place before computing case IDs.
+    """
+    path = PROMPTS / (identifier(profile) + ".yaml")
+    profiles = yaml.safe_load(path.read_text(encoding="utf-8"))
+    phrases = profiles.get(spec["name"]) if isinstance(profiles, dict) else None
+    if not isinstance(phrases, dict):
+        raise ValueError(f"No prompt mapping for {spec['name']} in {path}.")
+    targets = {key for layout in spec["layouts"].values() for key, item in layout.items()
+               if "text" in item.get("query", {})}
+    for key, text in phrases.items():
+        if key not in targets or not isinstance(text, str) or not text.strip():
+            raise ValueError(f"Invalid text override for {key} in {path}.")
+    for layout in spec["layouts"].values():
+        for key, item in layout.items():
+            if key in phrases and "text" in item.get("query", {}):
+                item["query"]["fallback_text" if fallback else "text"] = phrases[key].strip()
+
+
 def session_prompt(query):
     """Keep text camera-independent and reproject only prompts with image coordinates."""
     if "pixel_uv" in query or "box_xyxy" in query:
         return {"gemini305": query.copy()}
-    return {"text": query["text"]}
+    return query.copy()
 
 
 def scene_path(spec, layout):
@@ -82,11 +113,14 @@ def scene_path(spec, layout):
 
 
 def layout_fingerprint(spec, layout):
-    """Detect stale physical layouts while allowing prompt and repetition edits."""
+    """Invalidate layouts when geometry, contact settings or the initial arm pose change."""
     poses = {k: item["pose"] for k, item in spec["layouts"][layout].items()}
-    payload = [spec["scene"], spec["collection"], spec["assets"]["revision"], poses]
+    payload = [spec["scene"], spec["collection"], spec["assets"]["revision"], poses, BENCHMARK_CONTACT_OPTIONS]
     if "arena" in spec:
         payload.extend([spec["arena"], spec["assets"]["arena_sha256"], spec["assets"]["arena_textures"]])
+    if "observation_joints_rad" in spec:
+        # Pose changes affect the scene ID without resampling the frozen objects.
+        payload.append(spec["observation_joints_rad"])
     return sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 

@@ -3,7 +3,7 @@
   "seed": 20261216,
   "benchmarks": {
     "robosuite_pick_place": {
-      "signature": "e9c95a03f7ce4c25bb2935942a6a9a948654541c9740da0a4946c5594618506a",
+      "signature": "64a36e0d6dd287738f38c6813a3511d19d8f68308f9d456707f6416f979bad38",
       "layouts": {
         "sorting": [
           {

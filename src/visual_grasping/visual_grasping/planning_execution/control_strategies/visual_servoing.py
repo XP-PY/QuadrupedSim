@@ -17,7 +17,7 @@ from tf2_ros import Buffer, TransformException, TransformListener
 
 from visual_grasping.perception.rgbd import transform_matrix
 from visual_grasping.planning_execution.candidate_checks import offset
-from visual_grasping.planning_execution.planner import FLANGE
+from visual_grasping.planning_execution.planner import FLANGE, NoPlan
 from visual_grasping.planning_execution.ros_calls import service
 from .feedback import PauseApproach, pose_error
 
@@ -197,7 +197,7 @@ def follow(ctx, feedback, loop, deadline):
             return current, goal
         phase = "insertion"
         stable = 0
-        # The planned finger corridor may overlap the target's bounding box.
+        # The planned finger corridor may intersect the target's collision geometry.
         ctx.planner.finger_contact(True)
         ctx.planner.apply(objects=[current.world_object(ctx.planner.frame)])
     raise RuntimeError("Servo approach did not converge before the deadline.")
@@ -217,7 +217,7 @@ def execute(ctx, feedback):
         initial = feedback.stationary("preplan")
         ctx.check_clearance(initial)
         ctx.planner.apply(objects=[initial.world_object(ctx.planner.frame)])
-        travel = ctx.planner.straight_to(initial.pregrasp, ctx.planner.state())
+        travel = ctx.planner.segment("pregrasp", initial.pregrasp, ctx.planner.state())
         try:
             ctx.executor.move(travel, monitor=monitor)
             break
@@ -241,6 +241,8 @@ def execute(ctx, feedback):
                 current, goal = follow(ctx, feedback, loop, deadline)
         except PauseApproach:
             feedback.log["pauses"] += 1
+            if retry == budget:
+                raise RuntimeError("Tracking did not recover before the Servo handoff.")
             continue
         ctx.planner.state()
         measured = ctx.measured_tcp()
@@ -250,4 +252,4 @@ def execute(ctx, feedback):
         result = ctx.complete(feedback, current)
         if result:
             return result
-    raise RuntimeError("Servo handoff did not converge within the correction limit.")
+    raise NoPlan("Servo handoff did not converge within the correction limit.", "alignment")

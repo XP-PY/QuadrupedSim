@@ -5,13 +5,18 @@ import time
 import message_filters
 import numpy as np
 import rclpy
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
 from scipy.spatial.transform import Rotation
 from sensor_msgs.msg import CameraInfo, Image
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from visual_grasping.interfaces import Observation
+
+
+def simulated_camera_qos():
+    """Match the MuJoCo publisher and keep a short history for aligned triplets."""
+    return QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE)
 
 
 def image_array(message, dtype, channels):
@@ -40,13 +45,13 @@ class Camera:
     """Hold the latest aligned camera messages and listen to TF."""
 
     def __init__(self, node):
-        """Subscribe to simulated camera topics with sensor QoS."""
+        """Request reliable delivery for each component of the simulated RGB-D stream."""
         self.node = node
         self.buffer = Buffer(node=node)
         self.listener = TransformListener(self.buffer, node)
         self.messages = None
         self.subscriptions = [
-            message_filters.Subscriber(node, message_type, name, qos_profile=qos_profile_sensor_data)
+            message_filters.Subscriber(node, message_type, name, qos_profile=simulated_camera_qos())
             for message_type, name in (
                 (Image, "/wrist_camera/color"), (Image, "/wrist_camera/depth"),
                 (CameraInfo, "/wrist_camera/camera_info"),

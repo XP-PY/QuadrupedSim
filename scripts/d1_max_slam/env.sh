@@ -35,6 +35,10 @@ load_d1_max_slam_environment() {
     elif [[ $distro == jazzy && -f $cache/kiss_icp_v1.3.0/install/setup.bash ]]; then
         source "$cache/kiss_icp_v1.3.0/install/setup.bash" || return 1
     fi
+    if [[ -f $D1_SLAM_WS/fast_lio/install/local_setup.bash ]]; then
+        export LD_LIBRARY_PATH="$D1_SLAM_WS/fast_lio/sdk-install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        source "$D1_SLAM_WS/fast_lio/install/local_setup.bash" || return 1
+    fi
     if [[ -f $D1_SLAM_WS/install/setup.bash ]]; then
         source "$D1_SLAM_WS/install/setup.bash" || return 1
     elif [[ $distro == jazzy && -f $cache/ros2_jazzy/install/setup.bash ]]; then

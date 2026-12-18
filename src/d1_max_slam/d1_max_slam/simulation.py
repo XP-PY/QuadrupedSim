@@ -32,6 +32,9 @@ from d1_max_slam.point_cloud import point_cloud
 
 _BASE_BODY = "BASE_LINK"
 _NS_PER_SECOND = 1_000_000_000
+# MuJoCo 3.12 requires an extra output slot even when surface normals are unused.
+_NEW_SENSOR_API = mujoco.mj_version() >= 3012000
+_RAY_NORMALS = (None,) if _NEW_SENSOR_API else ()
 _RAY_GROUPS = np.array([1, 0, 0, 1, 0, 1], dtype=np.uint8)
 
 
@@ -365,7 +368,7 @@ class Simulation(Node):
         ranges = np.empty(len(rays))
         mujoco.mj_multiRay(
             self._model, data, site.xpos, world_rays.reshape(-1),
-            _RAY_GROUPS, 1, -1, hit_geom, ranges, len(rays), self._max_range,
+            _RAY_GROUPS, 1, -1, hit_geom, ranges, *_RAY_NORMALS, len(rays), self._max_range,
         )
         ranges[hit_geom < 0] = -1.0
         return ranges
@@ -422,6 +425,9 @@ class Simulation(Node):
         mujoco.mj_comPos(self._model, self._data)
         mujoco.mj_comVel(self._model, self._data)
         mujoco.mj_sensorVel(self._model, self._data)
+        if _NEW_SENSOR_API:
+            # Refresh body accelerations after directly editing the prescribed state.
+            mujoco.mj_rnePostConstraint(self._model, self._data)
         mujoco.mj_sensorAcc(self._model, self._data)
         for frame, publisher in self._imu_publishers.items():
             sample = Imu(header=Header(frame_id=self._imu_frames[frame], stamp=stamp))

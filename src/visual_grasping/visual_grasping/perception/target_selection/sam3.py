@@ -1,5 +1,7 @@
 """Select one observed instance using the SAM 3 image inference service."""
 
+from dataclasses import replace
+
 import msgpack
 import msgpack_numpy
 import numpy as np
@@ -19,7 +21,7 @@ class Sam3Selector:
             raise ValueError("The SAM 3 confidence threshold must be between 0 and 1.")
 
     def select(self, observation: Observation, query: TargetQuery = TargetQuery()) -> TargetSelected:
-        """Select one instance from a concept phrase or pixel-space cues.
+        """Select the highest-scoring instance that satisfies all supplied cues.
 
         Args:
             observation: Aligned RGB-D frame on which all pixel cues are defined.
@@ -30,7 +32,34 @@ class Sam3Selector:
 
         Raises:
             ValueError: The query is empty or a coordinate is outside the image.
-            RuntimeError: The service fails, or the cues do not identify one instance.
+            RuntimeError: The service fails or no candidate matches the cues.
+        """
+        _, ranked = self.match(observation, query)
+        if not ranked:
+            raise RuntimeError("SAM 3 found no object matching the supplied target cues.")
+        return TargetSelected(image_mask=ranked[0][1])
+
+    def match(self, observation: Observation, query: TargetQuery) -> tuple[str, list[tuple[float, np.ndarray]]]:
+        """Return the last phrase and ranked matches, retrying once only on a valid miss.
+
+        Both requests use the original frame, spatial cues and threshold. A service
+        error propagates immediately. Scores from different phrases are never pooled.
+        """
+        text = (query.text or "").strip()
+        alternate = query.fallback_text
+        if alternate is not None and (not text or not isinstance(alternate, str) or not alternate.strip()):
+            raise ValueError("A fallback phrase requires two nonempty text prompts.")
+        ranked = self._rank(observation, query)
+        if not ranked and alternate and alternate.strip() != text:
+            text = alternate.strip()
+            ranked = self._rank(observation, replace(query, text=text, fallback_text=None))
+        return text, ranked
+
+    def _rank(self, observation: Observation, query: TargetQuery) -> list[tuple[float, np.ndarray]]:
+        """Return valid (score, mask) pairs, best first and in service order for ties.
+
+        Spatial cues constrain eligibility before ranking. An empty list denotes
+        a genuine miss, so evaluation can distinguish misses from service errors.
         """
         height, width = observation.rgb.shape[:2]
         text = query.text.strip() if query.text is not None else ""
@@ -66,11 +95,8 @@ class Sam3Selector:
             centers = (boxes[:, :2] + boxes[:, 2:]) / 2
             matches &= np.all((centers >= box[:2]) & (centers < box[2:]), axis=1)
         indices = np.flatnonzero(matches)
-        if not len(indices):
-            raise RuntimeError("SAM 3 found no object matching the supplied target cues.")
-        if text and len(indices) > 1:
-            raise RuntimeError("SAM 3 found multiple matching objects. Refine the phrase or supply a point or box.")
-        return TargetSelected(image_mask=masks[indices[np.argmax(scores[indices])]])
+        order = indices[np.argsort(-scores[indices], kind="stable")]
+        return [(float(scores[i]), masks[i]) for i in order]
 
     def _predict(self, request):
         """Send one frame to the local process and decode its reply."""

@@ -25,6 +25,8 @@ def load_suite(name):
             raise ValueError(f"Expected distinct supported values for {key}.")
     if spec["camera_model"] not in ("gemini305", "ideal"):
         raise ValueError("Select a specific sensor for paired tests.")
+    if spec.get("cad", "stl") not in ("stl", "texture"):
+        raise ValueError("Select stl or texture for preset registration.")
     if type(spec["seed"]) is not int or spec["seed"] < 0:
         raise ValueError("Expected a nonnegative seed.")
     if not spec["benchmarks"] or any(type(n) is not int or n < 1 for n in spec["benchmarks"].values()):

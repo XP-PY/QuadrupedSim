@@ -20,7 +20,7 @@ from visual_grasping.configuration import (
     CAMERA_MODELS, SCENE_ROOT, STRATEGIES, load_interactive, resolve_camera_model, session_settings,
 )
 from visual_grasping.evaluation.protocol import (
-    bin_boxes, layout_fingerprint, load_protocol, mesh_key, placement_xy, scene_path,
+    apply_prompt_profile, bin_boxes, layout_fingerprint, load_protocol, mesh_key, placement_xy, scene_path,
     session_prompt,
 )
 from visual_grasping.evaluation.pick_place import (
@@ -42,6 +42,22 @@ def dump(path, data):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     tmp.replace(path)
+
+
+def cad_spec(collection, name, variant):
+    """Use a texture only for registration and report objects without explicit UVs."""
+    base = Path("sim/objects") / collection / name
+    mesh = {"path": str(base / "meshes/cad.stl")}
+    if variant == "texture":
+        metadata = json.loads((base / "metadata.json").read_text(encoding="utf-8"))
+        uv = base / "meshes/cad_uv.npz"
+        if "cad_uv" not in metadata or (metadata["cad_uv"] and not uv.is_file()):
+            raise ValueError(f"Missing texture assets for {name}. Run python scripts/objects/prepare.py.")
+        if metadata["cad_uv"]:
+            mesh["uv_path"] = str(uv)
+        else:
+            print(f"{name} has no explicit UV coordinates. Using STL.", flush=True)
+    return mesh
 
 
 def session(spec, layout, names, args, folder):
@@ -66,10 +82,14 @@ def session(spec, layout, names, args, folder):
             target["mesh"] = key
             if "symmetry" in item:
                 pipeline["preset"].setdefault("symmetry", {})[key] = item["symmetry"]
-            cad = Path("sim/objects") / spec["collection"] / name / "meshes/cad.stl"
-            tracking["foundationpose"]["meshes"][key] = {"path": str(cad)}
+            if args.axial_symmetry and name == args.target:
+                # Keep the frozen scene, case ID and scoring convention unchanged.
+                pipeline["preset"].setdefault("symmetry", {})[key] = "axial"
+            tracking["foundationpose"]["meshes"][key] = cad_spec(spec["collection"], name, args.cad)
         targets.append(target)
     pipeline["tracking_config"] = "tracking.yaml"
+    if args.approach_scale is not None:
+        pipeline["staged_closed_loop"]["approach_scale"] = args.approach_scale
     pipeline["pick_place"]["lift_m"] = spec["lift_m"]
     # The benchmark includes objects taller than the stock colored cube.
     workspace = [[0.21, -0.18, 0.004], [0.64, 0.21, 0.18]]
@@ -92,6 +112,8 @@ def session(spec, layout, names, args, folder):
         (folder / f"{filename}.yaml").write_text(yaml.safe_dump(content, sort_keys=False), encoding="utf-8")
     config = (folder / "session.yaml").resolve()
     settings = load_interactive(config)
+    settings["cad"] = {k: "texture" if "uv_path" in v else "stl"
+                       for k, v in tracking["foundationpose"]["meshes"].items()}
     settings["scene_sha256"] = sha256(path.read_bytes()).hexdigest()
     return config, settings, tool_dimensions(root)
 
@@ -144,8 +166,13 @@ def run_episode(evaluation, spec, layout, targets, settings, args, directory, re
         name = target["name"]
         path = directory / f"step_{step:02d}_{name}" if sorting else directory
         case = {"expected": name, "poses": poses, "active_objects": active, "zone": target.get("zone"),
-                "query": {k: target[k] for k in ("text", "pixel_uv", "box_xyxy") if k in target}}
+                "query": {k: target[k] for k in ("text", "fallback_text", "pixel_uv", "box_xyxy") if k in target}}
         info = {**context, "step": step, "target": name}
+        if target.get("mesh"):
+            info["cad"] = settings["cad"][target["mesh"]]
+            info["preset_symmetry"] = pipeline["preset"].get("symmetry", {}).get(target["mesh"])
+        if args.strategy == "staged_closed_loop":
+            info["approach_scale"] = pipeline["staged_closed_loop"].get("approach_scale", pipeline["velocity_scale"])
         info["case_id"] = case_id(args.benchmark, layout, repeat, args.mode, step,
                                   settings["scene_sha256"], settings["camera_model"], case)
         info["directory"] = str(path.relative_to(directory.parents[1 if sorting else 2]))
@@ -295,16 +322,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("benchmark", help="Name under config/benchmarks, without .yaml.")
     parser.add_argument("--route", choices=("point2pose", "preset"), default="point2pose")
+    parser.add_argument("--cad", choices=("stl", "texture"), default="stl",
+                        help="Preset registration mesh. Use STL for objects without UVs.")
     parser.add_argument("--camera-model", choices=CAMERA_MODELS, default="auto")
     parser.add_argument("--strategy", choices=STRATEGIES, default="staged_closed_loop")
     parser.add_argument("--layout", action="append", help="Use a named layout. Repeat for multiple layouts.")
     parser.add_argument("--target", help="Limit the requested object in single or targeted mode.")
+    parser.add_argument("--axial-symmetry", action="store_true",
+                        help="Treat rotations about the selected preset target's CAD Z axis as equivalent.")
+    parser.add_argument("--approach-scale", type=float,
+                        help="Override MoveIt velocity and acceleration scaling only for monitored pregrasp travel.")
     parser.add_argument("--mode", choices=MODES, default="targeted",
                         help="Select one of four, isolate a specified or random class, or sort all four.")
     parser.add_argument("--sampling", choices=SAMPLING,
                         help="Placement only. Default: jitter for targeted, random otherwise.")
     parser.add_argument("--seed", type=int, help="Nonnegative seed shared across routes.")
     parser.add_argument("--fixtures", help="Frozen targeted benchmark poses, with matching seed and repetitions.")
+    prompts = parser.add_mutually_exclusive_group()
+    prompts.add_argument("--prompt-profile", help="Text overrides under config/benchmarks/prompts, without .yaml.")
+    prompts.add_argument("--prompt-fallback", help="Use the named profile only on an original prompt miss.")
     parser.add_argument("--max-attempts", type=int, help="Sort budget including retries. Default: four.")
     parser.add_argument("--repetitions", type=int,
                         help="Total rounds for random_single and sort, otherwise rounds per selected target.")
@@ -312,6 +348,12 @@ def main():
     parser.add_argument("--interactive", action="store_true", help="Open one layout in MuJoCo and RViz.")
     parser.add_argument("--list", action="store_true", help="Show the selected layouts without starting ROS.")
     args = parser.parse_args()
+    if args.cad == "texture" and args.route != "preset":
+        parser.error("--cad texture requires --route preset.")
+    if args.axial_symmetry and (args.route != "preset" or not args.target or args.mode not in ("targeted", "single")):
+        parser.error("--axial-symmetry requires --route preset with one --target in targeted or single mode.")
+    if args.approach_scale is not None and (args.strategy != "staged_closed_loop" or not 0 < args.approach_scale <= 1):
+        parser.error("--approach-scale requires staged_closed_loop and a value in (0, 1].")
     try:
         spec = load_protocol(args.benchmark)
         if args.interactive and (args.mode != "targeted" or args.sampling not in (None, "fixed")
@@ -335,11 +377,13 @@ def main():
         args.repetitions = spec["evaluation"]["repetitions"]
     if args.repetitions < 1:
         parser.error("Expected a positive --repetitions value.")
-    if args.fixtures:
-        try:
+    try:
+        if args.fixtures:
             spec["fixtures"] = read_cases(args.fixtures, spec, args.repetitions)
-        except (OSError, KeyError, TypeError, ValueError) as error:
-            parser.error(str(error))
+        if args.prompt_profile or args.prompt_fallback:
+            apply_prompt_profile(spec, args.prompt_profile or args.prompt_fallback, fallback=bool(args.prompt_fallback))
+    except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as error:
+        parser.error(str(error))
     schedules = {}
     if args.mode == "random_single":
         schedules = {layout: random_single_targets(spec, layout, args.repetitions) for layout in groups}

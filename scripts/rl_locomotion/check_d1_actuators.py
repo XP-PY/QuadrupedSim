@@ -2,20 +2,14 @@
 
 import argparse
 import sys
-from itertools import pairwise
 from pathlib import Path
 
 import mujoco
 import numpy as np
-from rosbags.rosbag2 import Reader
-from rosbags.typesys import Stores, get_typestore
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 from rl_locomotion.actuators import ROBOT_DIR, D1MaxActuators
-
-ECHO = "/joint_shm_controller/joint_cmd_echo"
-STATE = "/joint_shm_controller/joint_states"
-MAX_INTERVAL_NS = 7_500_000  # 1.5 periods at the recorded 200 Hz.
+from rl_locomotion.recordings import MAX_INTERVAL_NS, Recording, read_recording
 
 
 def bench_spec() -> mujoco.MjSpec:
@@ -126,79 +120,52 @@ def rollout(drives: D1MaxActuators) -> np.ndarray:
     return np.asarray(trace)
 
 
-def read_joint_data(bag: Path, names: tuple[str, ...]) -> tuple[dict, dict]:
-    """Read only command and feedback topics, keyed by ROS header nanoseconds."""
-    store = get_typestore(Stores.ROS2_HUMBLE)
-    records = {ECHO: {}, STATE: {}}
-    with Reader(bag) as reader:
-        selected = [c for c in reader.connections if c.topic in records]
-        for conn, _, raw in reader.messages(connections=selected):
-            msg = store.deserialize_cdr(raw, conn.msgtype)
-            stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
-            topic = records[conn.topic]
-            if stamp in topic:
-                raise ValueError(f"Duplicate timestamp {stamp} on {conn.topic}.")
-            if len(msg.name) != len(names) or set(msg.name) != set(names):
-                raise ValueError(f"Unexpected joint names on {conn.topic} at {stamp}.")
-            values = np.array([msg.position, msg.velocity, msg.effort])
-            if values.shape != (3, len(names)) or not np.isfinite(values).all():
-                raise ValueError(f"Invalid joint data on {conn.topic} at {stamp}.")
-            topic[stamp] = values[:, [msg.name.index(name) for name in names]]
-    return records[ECHO], records[STATE]
+def predict_effort(
+    drives: D1MaxActuators, recording: Recording, indices: np.ndarray, *, previous: bool
+) -> np.ndarray:
+    """Evaluate the configured kernels at measured states, resetting after every gap.
 
-
-def recorded_mode(drives: D1MaxActuators, echo: np.ndarray) -> str:
-    """Identify the shared gain set using only the wheel commands in the echo."""
-    velocity, feedforward = echo[1:, drives.wheels]
-    matches = [
-        name
-        for name, gains in drives.wheel_modes.items()
-        if np.max(np.abs(velocity * gains["ff_per_rad_s"] - feedforward)) < 1e-6
-    ]
-    if len(matches) != 1:
-        raise ValueError("Wheel feedforward does not identify a unique gain set.")
-    return matches[0]
+    Indices must be an ordered subset of recording.pairs. The echo alignment
+    describes logging only. Hardware coordinates never enter the MuJoCo model.
+    """
+    predictions = np.empty((len(indices), 16))
+    last = -1
+    for row, now in enumerate(indices):
+        if now - 1 != last:
+            drives.reset()
+        last = now
+        idx = now - 1 if previous else now
+        q, dq, _ = recording.state[now]
+        target, speed, ff = recording.cmd[idx]
+        predictions[row] = drives.step(
+            q,
+            dq,
+            target,
+            speed,
+            (recording.stamps[now] - recording.stamps[now - 1]) * 1e-9,
+            wheel_mode=recording.wheel[idx],
+            motion=recording.motion[idx],
+            feedforward=ff,
+        )
+    return predictions
 
 
 def replay(drives: D1MaxActuators, bag: Path) -> None:
-    """Compare same-frame and previous-frame echoes against reported effort.
-
-    Both runs condition on measured positions and velocities in the hardware
-    frame. The echo offset describes logging alignment only. No hardware
-    positions are sent to the MuJoCo model.
-    """
-    commands, states = read_joint_data(bag, drives.hardware_names)
-    times = sorted(commands.keys() & states.keys())
-    pairs = [(prev, now) for prev, now in pairwise(times) if now - prev <= MAX_INTERVAL_NS]
-    if not pairs:
-        raise ValueError(f"No consecutive command and state pairs in {bag}.")
+    """Compare same-frame and previous-frame echoes against reported effort."""
+    rec = read_recording(bag, drives)
+    pairs = rec.pairs
+    if not len(pairs):
+        raise ValueError(f"No usable consecutive command and state pairs in {bag}.")
     print(
-        f"{bag.parent.name}  matched={len(times)}  evaluated={len(pairs)}  "
-        f"unmatched={len(commands) + len(states) - 2 * len(times)}  "
-        f"gaps={len(times) - 1 - len(pairs)}"
+        f"{bag.parent.name}  matched={len(rec.stamps)}  evaluated={len(pairs)}  "
+        f"unmatched={rec.unmatched}  gaps={np.sum(np.diff(rec.stamps) > MAX_INTERVAL_NS)}  "
+        f"ambiguous_wheel={np.sum(rec.wheel == '')}  excluded_motion={np.sum(rec.motion == '')}"
     )
-    actual = np.array([states[now][2] for _, now in pairs])
+    if not rec.has_motion:
+        print("No MC stream. Assuming sport for this recording.")
+    actual = rec.state[pairs, 2]
     for alignment in ("same", "previous"):
-        predictions = []
-        last = None
-        for prev, now in pairs:
-            if prev != last:
-                drives.reset()
-            last = now
-            echo = commands[prev if alignment == "previous" else now]
-            q, dq, _ = states[now]
-            predictions.append(
-                drives.step(
-                    q,
-                    dq,
-                    echo[0],
-                    echo[1],
-                    (now - prev) * 1e-9,
-                    wheel_mode=recorded_mode(drives, echo),
-                    feedforward=echo[2],
-                )
-            )
-        errors = np.asarray(predictions) - actual
+        errors = predict_effort(drives, rec, pairs, previous=alignment == "previous") - actual
         if not np.isfinite(errors).all():
             raise AssertionError(f"Non-finite replay error in {bag}.")
         for label, ids in (("legs", drives.legs), ("wheels", drives.wheels)):

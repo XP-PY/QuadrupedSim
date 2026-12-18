@@ -36,7 +36,8 @@ python scripts/nova5_tabletop/build_scene.py --target multi_object
 sudo apt install ros-humble-gripper-controllers ros-humble-mujoco-ros2-control-plugins \
   ros-humble-moveit-servo \
   ros-humble-message-filters ros-humble-tf2-ros ros-humble-rviz2 \
-  python3-scipy python3-zmq python3-msgpack python3-xlib python3-pil fonts-dejavu-core
+  python3-scipy python3-zmq python3-msgpack python3-xlib python3-pil fonts-dejavu-core \
+  mesa-utils xvfb xauth
 source /opt/ros/humble/setup.bash
 export SHARED_ROOT="${SHARED_ROOT:-$(dirname "$PWD")}"
 ROS_BUILD_DIR="$SHARED_ROOT/.cache/quadrupedsim/ros2_humble"
@@ -52,7 +53,7 @@ source "$ROS_BUILD_DIR/install/setup.bash"
 export ROS_DOMAIN_ID=101 ROS_LOCALHOST_ONLY=1
 ```
 
-`ros-humble-moveit-servo` 用于近距离视觉伺服。`trimesh` 与 `python-fcl` 用于预设抓法局部搜索和 CAD 接触检查。可在已加载工作区的系统 Python 中运行 `python3 -m pytest -q src/visual_grasping/test` 检查控制策略和几何运算，测试需要 `python3-pytest`。
+`ros-humble-moveit-servo` 用于近距离视觉伺服。`trimesh` 与 `python-fcl` 用于预设抓法局部搜索和 CAD 接触检查。`mesa-utils` 提供 `glxinfo`，供[批量评测选择显示环境](benchmarks/paired.md#批量渲染)使用。无可用硬件显示时可通过 `xvfb` 与 `xauth` 启动虚拟显示。可在已加载工作区的系统 Python 中运行 `python3 -m pytest -q src/visual_grasping/test` 检查控制策略和几何运算，测试需要 `python3-pytest`。
 
 ## 准备推理进程
 
@@ -62,7 +63,7 @@ export ROS_DOMAIN_ID=101 ROS_LOCALHOST_ONLY=1
 
 | `grasp_generator` | 输入 | 依赖 |
 | --- | --- | --- |
-| `preset` | 已选抓法 YAML 和物体位姿 | [Grasp Editor](../grasp_editor/README.md) 生成库，在线使用 FoundationPose |
+| `preset` | 已选抓法 YAML 和物体位姿 | [从 CAD 批量生成](guides/cad_presets.md)或用 [Grasp Editor](../grasp_editor/README.md) 手动建库，在线使用 FoundationPose |
 | `graspgenx`（默认） | 目标点云和夹爪扫掠体 | GraspGen-X 推理服务 |
 | `anygrasp` | 相机坐标系下的场景点云和逐点目标掩码 | [已授权的 AnyGrasp 检测服务](guides/anygrasp.md) |
 

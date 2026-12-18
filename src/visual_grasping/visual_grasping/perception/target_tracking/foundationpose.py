@@ -9,6 +9,18 @@ import trimesh
 from visual_grasping.perception.target_tracking import PoseStream, TrackingStatus, depth_image, seed_mask
 
 
+def uv_mesh(asset, *, flat=False):
+    """Use identical vertices, normals and UV seams for both texture treatments."""
+    from PIL import Image
+
+    with np.load(asset) as data:
+        pixels = data["rgb"]
+        if flat:
+            pixels[:] = data["gray"]
+        visual = trimesh.visual.TextureVisuals(uv=data["uv"], image=Image.fromarray(pixels))
+        return trimesh.Trimesh(data["vertices"], data["faces"], visual=visual, process=False)
+
+
 def load_mesh(spec, scene):
     """Load a metric CAD mesh or export the stock MJCF primitives in body coordinates.
 
@@ -48,6 +60,26 @@ def load_mesh(spec, scene):
     return trimesh.util.concatenate(parts)
 
 
+def mesh_surface_mask(mesh, points_m, tolerance_m):
+    """Label observed XYZ points within a metric distance of the original mesh.
+
+    Both inputs use the uncentered CAD frame. The bounding box only accelerates
+    the query. Unsigned triangle distances also work for open or concave scans.
+    """
+    import open3d as o3d
+
+    lower, upper = mesh.bounds
+    near = np.all((points_m >= lower - tolerance_m) & (points_m <= upper + tolerance_m), axis=1)
+    mask = np.zeros(len(points_m), dtype=bool)
+    if near.any():
+        scene = o3d.t.geometry.RaycastingScene()
+        scene.add_triangles(np.asarray(mesh.vertices, dtype=np.float32),
+                            np.asarray(mesh.faces, dtype=np.uint32))
+        distances = scene.compute_distance(np.asarray(points_m[near], dtype=np.float32)).numpy()
+        mask[near] = distances <= tolerance_m
+    return mask
+
+
 class FoundationPoseTracker(PoseStream):
     """Estimate the mesh pose with the official registration and refinement models."""
 
@@ -57,6 +89,8 @@ class FoundationPoseTracker(PoseStream):
         from estimater import FoundationPose, PoseRefinePredictor, ScorePredictor
 
         super().__init__("mesh")
+        # Keep the original CAD frame. The estimator uses a centered copy internally.
+        self.registration_mesh = mesh
         self.register_steps = int(config["register_iterations"])
         self.track_steps = int(config["track_iterations"])
         self.estimator = FoundationPose(

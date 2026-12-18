@@ -1,0 +1,10 @@
+robosuite_pick_place:
+  bread: small brown block
+  cereal: red rectangle
+gso_tabletop:
+  train: small dark green toy train
+  figure: round orange object
+  pot: green bowl
+  sugar: bottle with white cap
+  clock: silver oval object
+  racer: small toy car

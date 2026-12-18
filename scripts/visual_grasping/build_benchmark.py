@@ -9,7 +9,7 @@ from scripts.nova5_tabletop.build_scene import SCENE_DIR, add_box, build_scene
 from scripts.objects.library import add_instance
 from scripts.robosuite_pick_place.build_scene import add_arena
 from src.visual_grasping.visual_grasping.evaluation.protocol import (
-    layout_fingerprint, load_protocol, placement_xy, scene_path,
+    BENCHMARK_CONTACT_OPTIONS, layout_fingerprint, load_protocol, placement_xy, scene_path,
 )
 
 
@@ -22,13 +22,13 @@ def build_layout(spec, layout):
     if arena is None and spec["scene"] != "nova5_tabletop":
         raise ValueError(f"Unsupported workbench: {spec['scene']}.")
     config["tool"] = "ctag2f120d"
-    config["observation_joints_rad"]["ctag2f120d"] = (
-        arena["observe_rad"] if arena else config["benchmark_observe_rad"]
-    )
+    reference = arena["observe_rad"] if arena else config["benchmark_observe_rad"]
+    config["observation_joints_rad"]["ctag2f120d"] = spec.get("observation_joints_rad", reference)
 
     def populate(root, destination):
-        """Add known fixtures first, followed by independent movable bodies."""
+        """Apply benchmark contact settings and add fixtures before movable bodies."""
         root.set("model", layout_fingerprint(spec, layout))
+        root.find("option").attrib.update(BENCHMARK_CONTACT_OPTIONS)
         world = root.find("worldbody")
         if arena:
             add_arena(root, destination, arena, spec["assets"])

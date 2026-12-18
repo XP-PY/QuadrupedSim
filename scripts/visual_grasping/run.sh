@@ -8,12 +8,16 @@ if [[ ${1:-} == --help || ${1:-} == -h ]]; then
     echo "       bash scripts/visual_grasping/run.sh --compare [--route NAME] [--scene NAME] [--output DIR]"
     echo "       bash scripts/visual_grasping/run.sh --benchmark robosuite_pick_place|gso_tabletop [--target NAME] [--interactive]"
     echo "       bash scripts/visual_grasping/run.sh --suite NAME [--plan-only|--selection-only|--modules-only|--report-only] [--videos] [--output DIR]"
-    echo "Suites: paired_v1, pick_place_open_v1, variation_v1. Use --suite NAME --help for details."
+    echo "Suites: paired_v1, preset_texture_v1, pick_place_open_v1, variation_v1. Use --suite NAME --help for details."
+    echo "Benchmark and suite prompts: --prompt-fallback wrist_v1 or --prompt-profile wrist_v1 (default: original)"
+    echo "Preset benchmark CAD: --route preset --cad stl|texture (default: stl)"
+    echo "Staged benchmark travel: --approach-scale FACTOR. Use --axial-symmetry for one eligible preset --target."
     echo "PickPlace batch: --mode single|random_single|targeted|sort [--sampling fixed|jitter|random] [--seed N] [--repetitions N]"
     echo "PickPlaceSingle: --mode random_single draws one class per reset. Preview the sequence with --list."
     echo "Continuous sorting: --mode sort [--max-attempts N] (at least four attempts)"
     echo "Use --strategy open_loop|staged_closed_loop|visual_servoing or configure strategies in the suite YAML."
     echo "Select the wrist sensor with --camera-model auto|ideal|gemini305"
+    echo "Batch GLFW display: VISUAL_GRASPING_RENDERER=auto|hardware|xvfb (default: auto)"
     echo "For --compare --strategy visual_servoing, add --shift-on-servo to delay target motion."
     exit 0
 fi
@@ -73,17 +77,14 @@ if [[ -n ${GRASPGENX_DRIVER_LIBS:-} && -d "$cache/sam3/driver-libs" ]]; then
 fi
 if [[ ${1:-} == --benchmark ]]; then
     shift
-    if [[ -z ${DISPLAY:-} && " $* " != *" --interactive "* && " $* " != *" --list "* ]]; then
-        exec xvfb-run -a python3 scripts/visual_grasping/benchmark.py "$@"
+    if [[ " $* " != *" --interactive "* && " $* " != *" --list "* && " $* " != *" --help "* ]]; then
+        exec bash scripts/visual_grasping/batch_display.sh python3 scripts/visual_grasping/benchmark.py "$@"
     fi
     exec python3 scripts/visual_grasping/benchmark.py "$@"
 fi
 if [[ ${1:-} == --compare ]]; then
     shift
-    if [[ -z ${DISPLAY:-} ]]; then
-        exec xvfb-run -a python3 scripts/visual_grasping/compare.py "$@"
-    fi
-    exec python3 scripts/visual_grasping/compare.py "$@"
+    exec bash scripts/visual_grasping/batch_display.sh python3 scripts/visual_grasping/compare.py "$@"
 fi
 echo "Interactive visual grasping | ROS domain $ROS_DOMAIN_ID | $config"
 exec ros2 launch visual_grasping interactive.launch.py config:="$config" "${overrides[@]}"

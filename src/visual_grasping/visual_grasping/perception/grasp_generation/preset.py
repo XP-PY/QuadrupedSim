@@ -45,7 +45,7 @@ def validate_library(data, object_id, tool):
 
 
 class Preset:
-    """Load a manually reviewed library for one registered CAD model."""
+    """Load an offline-tested or manually reviewed library for one registered CAD model."""
 
     def __init__(self, config, tool):
         """Bind the instance to the same original mesh frame used by FoundationPose."""

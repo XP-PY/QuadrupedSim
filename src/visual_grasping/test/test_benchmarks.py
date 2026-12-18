@@ -7,9 +7,10 @@ import xml.etree.ElementTree as ET
 import numpy as np
 import pytest
 
+from visual_grasping.evaluation.fixtures import signature as fixture_signature
 from visual_grasping.evaluation.protocol import (
-    bin_boxes, identifier, layout_fingerprint, load_protocol, mesh_key, placement_xy, poses_for,
-    session_prompt,
+    BENCHMARK_CONTACT_OPTIONS, bin_boxes, identifier, layout_fingerprint, load_protocol, mesh_key,
+    placement_xy, poses_for, session_prompt,
 )
 from visual_grasping.evaluation.scoring import aggregate, score_paths
 from visual_grasping.interfaces import GraspCandidate
@@ -72,6 +73,26 @@ def test_layout_identity():
     assert mesh_key("google_scanned_objects", "dog") == "gso_dog"
     with pytest.raises(ValueError):
         identifier("../other")
+
+
+def test_contact_options_invalidate_layout(monkeypatch):
+    """Require a rebuild when the benchmark friction settings change."""
+    spec = load_protocol("gso_tabletop")
+    signature = layout_fingerprint(spec, "group_1")
+    monkeypatch.setitem(BENCHMARK_CONTACT_OPTIONS, "impratio", "1")
+    assert layout_fingerprint(spec, "group_1") != signature
+
+
+@pytest.mark.parametrize("name", ["robosuite_pick_place", "gso_tabletop"])
+def test_observation_pose_preserves_frozen_objects(name):
+    """Rebuild the observation keyframe without changing any sampled placements."""
+    spec = load_protocol(name)
+    layout = next(iter(spec["layouts"]))
+    original = layout_fingerprint(spec, layout)
+    frozen = fixture_signature(spec)
+    spec["observation_joints_rad"] = [0.1] * 6
+    assert fixture_signature(spec) == frozen
+    assert layout_fingerprint(spec, layout) != original
 
 
 def test_placement_zone_zero():

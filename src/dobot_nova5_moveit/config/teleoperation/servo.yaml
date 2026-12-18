@@ -1,0 +1,33 @@
+# Each command names base_link or Link6. Humble Servo resolves both vectors in dummy_link.
+move_group_name: nova5_group
+planning_frame: dummy_link
+robot_link_command_frame: Link6
+ee_frame_name: Link6
+joint_topic: /joint_states
+command_in_type: speed_units
+cartesian_command_in_topic: ~/delta_twist_cmds
+joint_command_in_topic: ~/delta_joint_cmds
+status_topic: ~/status
+command_out_type: trajectory_msgs/JointTrajectory
+command_out_topic: /nova5_group_controller/joint_trajectory
+publish_joint_positions: true
+# Position-only interpolation avoids imposing unfiltered terminal velocities.
+publish_joint_velocities: false
+publish_joint_accelerations: false
+# The simulated position actuators need a finite look-ahead to track joint increments.
+publish_period: 0.025
+incoming_command_timeout: 0.14
+num_outgoing_halt_msgs_to_publish: 4
+smoothing_filter_plugin_name: "online_signal_smoothing::ButterworthFilterPlugin"
+# Servo owns the planning scene in the standalone teleoperation launch.
+is_primary_planning_scene_monitor: true
+check_collisions: true
+collision_check_rate: 40.0
+self_collision_proximity_threshold: 0.010
+scene_collision_proximity_threshold: 0.010
+lower_singularity_threshold: 17.0
+hard_stop_singularity_threshold: 30.0
+# Pin the Humble default so that the start check uses Servo's retreat limit.
+leaving_singularity_threshold_multiplier: 2.0
+# Use the URDF position bounds without an additional inward offset.
+joint_limit_margin: 0.0

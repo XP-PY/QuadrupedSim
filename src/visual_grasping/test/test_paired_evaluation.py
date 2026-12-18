@@ -1,6 +1,7 @@
 """Regression tests for repeatable trials, evidence and paired reports."""
 
 from copy import deepcopy
+import csv
 import json
 from pathlib import Path
 
@@ -11,7 +12,7 @@ from scipy.spatial.transform import Rotation
 from visual_grasping.evaluation.fixtures import SUITES, case_id, load_suite, read_cases
 from visual_grasping.evaluation.metrics import diagnostics, mask_metrics, pose_error, wilson
 from visual_grasping.evaluation.pick_place import configure, reset_poses
-from visual_grasping.evaluation.protocol import load_protocol
+from visual_grasping.evaluation.protocol import apply_prompt_profile, load_protocol, session_prompt
 from visual_grasping.evaluation.reporting import module_dashboard, paired, publish
 
 
@@ -39,6 +40,31 @@ def test_fixtures(name, count):
         with pytest.raises(ValueError, match="matching"):
             read_cases(path, spec, repetitions)
     assert total == count
+
+
+def test_prompt_profile_preserves_frozen_poses_and_other_cues():
+    """Apply text overrides only after validating the unmodified scene definition."""
+    suite = load_suite("variation_v1")
+    name = "robosuite_pick_place"
+    spec = load_protocol(name)
+    configure(spec, "targeted", "random", suite["seed"])
+    placements = read_cases(SUITES / suite["fixtures"], spec, suite["benchmarks"][name])
+    spec["layouts"]["sorting"]["bread"]["query"]["pixel_uv"] = [30, 40]
+    original = deepcopy(spec)
+    apply_prompt_profile(spec, "wrist_v1")
+    for key, item in spec["layouts"]["sorting"].items():
+        assert item["pose"] == original["layouts"]["sorting"][key]["pose"]
+    assert spec["layouts"]["sorting"]["bread"]["query"] == {"text": "small brown block", "pixel_uv": [30, 40]}
+    assert spec["layouts"]["sorting"]["can"] == original["layouts"]["sorting"]["can"]
+    assert len(placements["sorting"]) == 10
+    apply_prompt_profile(original, "wrist_v1", fallback=True)
+    prompt = session_prompt(original["layouts"]["sorting"]["bread"]["query"])
+    assert prompt["gemini305"] == {"text": "brown double block", "fallback_text": "small brown block",
+                                   "pixel_uv": [30, 40]}
+    with pytest.raises(ValueError, match="Invalid text override"):
+        apply_prompt_profile(spec, "candidates")
+    with pytest.raises(ValueError, match="Invalid benchmark identifier"):
+        apply_prompt_profile(spec, "../wrist_v1")
 
 
 def test_tabletop_sampling(tmp_path, monkeypatch):
@@ -115,7 +141,18 @@ def test_paired_report(tmp_path):
                        wrong_picks=0, disturbances=0, error="<failure>")
             rows.append(row)
     rows[-1].update(status="unavailable", outcome="execution_error")
+    rows[0]["directory"] = "planned"
+    (tmp_path / "planned").mkdir()
+    request = {"segment": "pregrasp", "success": False, "start": {"contacts": [["Link6", "bin"]]}}
+    task = {"planning": [request, {"segment": "transfer", "success": True}], "path_mode": "hybrid"}
+    (tmp_path / "planned/evaluation.json").write_text(json.dumps({"task": task}))
     result = publish(tmp_path, "example", rows)
+    assert result["planning_requests"] == 2
+    assert "planning.csv" in (tmp_path / "index.html").read_text()
+    with (tmp_path / "planning.csv").open() as stream:
+        first, second = csv.DictReader(stream)
+    assert json.loads(first["start"]) == request["start"]
+    assert second["case_id"] == rows[0]["case_id"] and second["order"] == "2"
     assert result["jobs"]["point2pose"]["attempted"] == 1
     assert result["jobs"]["point2pose"]["coverage"] == 0.5
     assert result["pairs"]["scene / open_loop"] == {"preset_only": 1, "unpaired": 1}

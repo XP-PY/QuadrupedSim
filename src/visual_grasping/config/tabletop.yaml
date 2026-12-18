@@ -9,6 +9,8 @@ planner: moveit
 executor: ros_actions
 
 staged_closed_loop:
+  # Limit wrist motion between observations during monitored pregrasp travel.
+  approach_scale: 0.11
   # Stop the active trajectory early for large target shifts.
   interrupt_translation_m: 0.012
   interrupt_rotation_deg: 10.0
@@ -46,6 +48,10 @@ scene_obstacles:
 
 preset:
   directory: results/grasp_editor/libraries
+  # Reclassify observed points by distance to the registered CAD surface.
+  surface_tolerance_m: 0.004
+  # Share this limit across recoverable pre-descent failures.
+  max_reselections: 5
   # Enable only for uniform CAD objects with symmetry about the mesh origin.
   symmetry: {cube: cube, bottle: axial}
 
@@ -79,6 +85,8 @@ candidate_checks:
   maximum_centering_adjustment_m: 0.025
 
 moveit:
+  # Use OMPL for pregrasp travel and transfer. Keep contact motions straight.
+  path_mode: hybrid
   velocity_scale: 0.22
 
 pick_place:

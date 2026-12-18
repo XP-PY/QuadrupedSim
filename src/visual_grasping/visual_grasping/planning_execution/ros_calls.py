@@ -21,11 +21,13 @@ def service(node, client, request, seconds=8.0):
     return wait(node, client.call_async(request), seconds)
 
 
-def action(node, client, goal, seconds=30.0, *, monitor=None):
+def action(node, client, goal, seconds=30.0, *, monitor=None, planning_only=False):
     """Wait for a goal while optionally servicing a camera monitor.
 
     The monitor must spin the task node while waiting for its next frame.
-    If it raises, wait for a terminal action state before allowing a replan."""
+    If it raises, wait for a terminal action state before allowing a replan.
+    A plan-only MoveGroup abort can carry a specific MoveIt error code.
+    """
     if not client.wait_for_server(timeout_sec=8.0):
         raise RuntimeError("The required action server is unavailable.")
     pending = client.send_goal_async(goal)
@@ -61,6 +63,9 @@ def action(node, client, goal, seconds=30.0, *, monitor=None):
         if terminal.status not in (GoalStatus.STATUS_CANCELED, GoalStatus.STATUS_SUCCEEDED):
             raise RuntimeError(f"Could not stop the action cleanly (status {terminal.status}).")
         raise
+    if (planning_only and response.status == GoalStatus.STATUS_ABORTED
+            and response.result.error_code.val < 0):
+        return response.result
     if response.status != GoalStatus.STATUS_SUCCEEDED:
         result = response.result
         code = getattr(result, "error_code", "")

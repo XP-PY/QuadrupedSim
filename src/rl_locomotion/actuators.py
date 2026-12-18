@@ -7,7 +7,8 @@ import mujoco
 import numpy as np
 import yaml
 from numpy.typing import ArrayLike
-from sim.layered import ActuatorKernel, ActuatorSpec, Controller, Friction
+
+from ._sim2motor.layered import ActuatorKernel, ActuatorSpec, Controller, Friction
 
 ROBOT_DIR = Path(__file__).resolve().parents[2] / "sim/robots/d1_max"
 
@@ -36,7 +37,9 @@ class D1MaxActuators:
         """Resolve joint and actuator addresses and initialize output-side drives."""
         self.model = model
         config = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
+        self._flat_ground = config.get("flat_ground")
         stems, self.hardware_names, groups = zip(*config["axes"], strict=True)
+        self.groups = np.asarray(groups)
         self.wheels = np.flatnonzero(np.equal(groups, "wheel"))
         self.legs = np.flatnonzero(np.not_equal(groups, "wheel"))
         if (
@@ -65,6 +68,22 @@ class D1MaxActuators:
         self.dof_ids = np.array([j.dofadr[0] for j in joints])
         self.ctrl_ids = np.array([a.id for a in motors])
 
+        self.leg_gains = config["leg_gains"]
+        self.motion_gains = {}
+        for motion, changes in config.get("motion_overrides", {"sport": {}}).items():
+            if changes.keys() - self.leg_gains.keys():
+                raise ValueError(f"Unknown leg group in {motion!r}.")
+            gains = {}
+            for name, base in self.leg_gains.items():
+                pair = {**base, **changes.get(name, {})}
+                if set(pair) != {"kp", "kd"} or not all(
+                    np.isfinite(value) and value >= 0 for value in pair.values()
+                ):
+                    raise ValueError(f"Invalid {name} gains for {motion!r}.")
+                gains[name] = pair
+            self.motion_gains[motion] = gains
+        if "sport" not in self.motion_gains:
+            raise ValueError("The default sport gains are required.")
         self.wheel_modes = config["wheel_modes"]
         for mode in self.wheel_modes.values():
             if not np.isfinite([mode["kd"], mode["ff_per_rad_s"]]).all() or mode["kd"] < 0:
@@ -76,7 +95,7 @@ class D1MaxActuators:
                 gains = {"kp": 0.0, "kd": self.wheel_modes["drive"]["kd"]}
             else:
                 drive = config["leg"]
-                gains = config["leg_gains"][group]
+                gains = self.leg_gains[group]
             controller = Controller(
                 domain="torque",
                 mode="position",
@@ -90,10 +109,45 @@ class D1MaxActuators:
         self.limits = np.array([k.spec.controller.effort_limit for k in self._kernels])
         # Sim2Motor delays targets and feedforward. Keep the selected gain in sync.
         self._mode_history = deque(maxlen=config["wheel"]["delay_steps"] + 1)
+        self._motion_history = deque(maxlen=config["leg"]["delay_steps"] + 1)
+        self._active_motion = None
+
+    def wheel_contact_ids(self) -> list[int]:
+        """Resolve the four tire geoms and floor of the D1 Max flat scene."""
+        stems = [
+            self.model.actuator(i).name.removesuffix("_MOTOR") for i in self.ctrl_ids[self.wheels]
+        ]
+        return [self.model.geom(name + "_LINK_collision").id for name in stems] + [
+            self.model.geom("ground").id
+        ]
+
+    def apply_flat_ground(self) -> None:
+        """Replace wheel losses and tire/floor friction on the bound flat model.
+
+        This changes every simulation using the same model, including after
+        reset. Use an independent scene model for each comparison.
+        """
+        cfg = self._flat_ground
+        if not cfg:
+            raise ValueError("Missing flat_ground wheel calibration.")
+        friction = np.asarray(cfg["friction"], dtype=float)
+        loss = np.array([cfg["damping"], cfg["frictionloss"]], dtype=float)
+        if friction.shape != (3,) or loss.shape != (2,):
+            raise ValueError("Expected three contact coefficients and two wheel losses.")
+        values = np.concatenate((friction, loss))
+        if not np.isfinite(values).all() or np.any(values < 0):
+            raise ValueError("Wheel calibration must be finite and nonnegative.")
+        geoms = self.wheel_contact_ids()
+        dofs = self.dof_ids[self.wheels]
+        self.model.dof_damping[dofs] = loss[0]
+        self.model.dof_frictionloss[dofs] = loss[1]
+        self.model.geom_friction[geoms] = friction
 
     def reset(self) -> None:
         """Clear all drive states so the next command primes the delay history."""
         self._mode_history.clear()
+        self._motion_history.clear()
+        self._active_motion = None
         for kernel in self._kernels:
             kernel.reset()
 
@@ -106,6 +160,7 @@ class D1MaxActuators:
         dt: float,
         *,
         wheel_mode: str,
+        motion: str = "sport",
         feedforward: ArrayLike | None = None,
     ) -> np.ndarray:
         """Advance the drives once without advancing MuJoCo.
@@ -117,6 +172,8 @@ class D1MaxActuators:
             target_velocity: Target angular velocities in rad/s, shape (16,).
             dt: Step duration in seconds.
             wheel_mode: Shared wheel gain set, either "hold" or "drive".
+            motion: Leg gain profile for the incoming targets, independent of wheel_mode.
+                It follows the configured leg delay and does not select a posture.
             feedforward: Complete feedforward torque in N m, shape (16,).
                 If omitted, use zero on legs and the configured wheel speed term.
 
@@ -127,6 +184,8 @@ class D1MaxActuators:
             raise ValueError("Step duration must be finite and positive.")
         if wheel_mode not in self.wheel_modes:
             raise ValueError(f"Unknown wheel mode {wheel_mode!r}.")
+        if motion not in self.motion_gains:
+            raise ValueError(f"Unknown leg motion {motion!r}.")
         q = _vector(position, 16, "position")
         dq = _vector(velocity, 16, "velocity")
         q_ref = _vector(target_position, 16, "target_position")
@@ -138,6 +197,15 @@ class D1MaxActuators:
             )
         ff = _vector(feedforward, 16, "feedforward")
 
+        self._motion_history.append(motion)
+        delayed = self._motion_history[0]
+        if delayed != self._active_motion:
+            for index in self.legs:
+                pair = self.motion_gains[delayed][self.groups[index]]
+                params = self._kernels[index].parameters
+                params["controller.kp"] = pair["kp"]
+                params["controller.kd"] = pair["kd"]
+            self._active_motion = delayed
         self._mode_history.append(wheel_mode)
         kd = self.wheel_modes[self._mode_history[0]]["kd"]
         for index in self.wheels:
@@ -155,6 +223,7 @@ class D1MaxActuators:
         wheel_velocities: ArrayLike,
         *,
         wheel_mode: str = "drive",
+        motion: str = "sport",
     ) -> np.ndarray:
         """Write 16 torques to data.ctrl immediately before one mj_step.
 
@@ -163,6 +232,7 @@ class D1MaxActuators:
             leg_positions: Twelve absolute MJCF angles in rad in leg axis order.
             wheel_velocities: Four MJCF speeds in rad/s in wheel axis order.
             wheel_mode: Shared wheel gain set for this command.
+            motion: Leg gain profile for the commanded positions.
 
         Returns:
             Applied torque commands in YAML axis order, in N m.
@@ -179,6 +249,7 @@ class D1MaxActuators:
             dq_ref,
             self.model.opt.timestep,
             wheel_mode=wheel_mode,
+            motion=motion,
         )
         data.ctrl[self.ctrl_ids] = effort
         return effort

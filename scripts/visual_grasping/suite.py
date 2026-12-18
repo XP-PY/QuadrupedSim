@@ -15,6 +15,7 @@ from importlib.metadata import version
 
 from visual_grasping.evaluation.fixtures import SUITES, freeze_cases, load_suite
 from visual_grasping.evaluation.matrix import collect, datasets, schedule
+from visual_grasping.evaluation.protocol import PROMPTS
 from visual_grasping.evaluation.reporting import group, module_dashboard, publish, write_json, write_rows
 
 
@@ -48,6 +49,8 @@ def checkpoint_hashes():
 def record_plan(root, suite, plan, *, include_weights=True):
     """Persist the full denominator and configuration hashes before execution."""
     files = [SUITES / suite["fixtures"]]
+    if suite.get("prompt_profile"):
+        files.append(PROMPTS / (suite["prompt_profile"] + ".yaml"))
     base = SUITES.parent.parent
     files.extend(base / filename for filename in (
         "tabletop.yaml", "interactive.yaml", "wrist_tracking.yaml", "gemini305.yaml"))
@@ -78,6 +81,11 @@ def launch_jobs(output, suite, plan):
                "--sampling", "random", "--fixtures", str(SUITES / suite["fixtures"]), "--seed", str(suite["seed"]),
                "--repetitions", str(suite["benchmarks"][row["scene"]]), "--camera-model", row["camera_model"],
                "--strategy", row["strategy"], "--route", row["route"], "--output", str(output / job)]
+        if row["route"] == "preset":
+            cmd.extend(["--cad", suite.get("cad", "stl")])
+        if suite.get("prompt_profile"):
+            option = "--prompt-fallback" if suite.get("prompt_fallback") else "--prompt-profile"
+            cmd.extend([option, suite["prompt_profile"]])
         print(f"Running {job} ({len(trials)} trials)", flush=True)
         codes[job] = subprocess.run(cmd, env=env, check=False).returncode
         write_json(output / "exit_codes.json", codes)
@@ -121,6 +129,9 @@ def main():
     """Validate CLI options, prepare immutable inputs and select one evaluation phase."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", help="YAML stem under config/benchmarks/suites.")
+    prompts = parser.add_mutually_exclusive_group()
+    prompts.add_argument("--prompt-profile", help="Text overrides under config/benchmarks/prompts, without .yaml.")
+    prompts.add_argument("--prompt-fallback", help="Use the named profile only on an original prompt miss.")
     parser.add_argument("--output", type=Path, help="New directory or an existing suite for --report-only.")
     parser.add_argument("--videos", action="store_true", help="Render measured failure replays with ffmpeg.")
     mode = parser.add_mutually_exclusive_group()
@@ -136,6 +147,11 @@ def main():
         parser.error("Install ffmpeg before requesting videos.")
     try:
         suite = load_suite(args.suite)
+        if args.prompt_profile or args.prompt_fallback:
+            if args.freeze:
+                parser.error("Choose prompts when running a suite, after freezing the original inputs.")
+            suite["prompt_profile"] = args.prompt_profile or args.prompt_fallback
+            suite["prompt_fallback"] = bool(args.prompt_fallback)
         if args.freeze:
             if args.output:
                 parser.error("Choose the fixture filename in the suite YAML.")
@@ -156,7 +172,10 @@ def main():
                 parser.error("Pass an existing physical suite directory with --output.")
             if (root / "plan.json").is_file():
                 recorded = json.loads((root / "plan.json").read_text(encoding="utf-8"))
-                if recorded["trials"] != plan:
+                if (recorded["trials"] != plan or
+                        recorded["suite"].get("prompt_profile") != suite.get("prompt_profile") or
+                        recorded["suite"].get("prompt_fallback", False) != suite.get("prompt_fallback", False) or
+                        recorded["suite"].get("cad", "stl") != suite.get("cad", "stl")):
                     parser.error("Current fixtures or scene differ from the recorded plan.")
         else:
             root.mkdir(parents=True, exist_ok=False)

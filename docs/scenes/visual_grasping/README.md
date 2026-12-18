@@ -7,9 +7,9 @@
 | 场景 | 场景配置 | 任务或演示 |
 | --- | --- | --- |
 | [固定底座桌面](nova5_tabletop.md) | [nova5_tabletop/config.yaml](../../../sim/scenes/visual_grasping/nova5_tabletop/config.yaml) 控制工具、观察姿态、桌面与基础物体布局 | [交互配置](../../../src/visual_grasping/config/interactive.yaml)选择路线、场景和目标提示 |
-| [GSO 扫描物体](nova5_tabletop.md#扫描物体评测) | 沿用固定底座桌面，使用 `benchmark_observe_rad` 观察姿态 | [gso_tabletop.yaml](../../../src/visual_grasping/config/benchmarks/gso_tabletop.yaml)设置五组物体的摆放和提示 |
+| [GSO 扫描物体](nova5_tabletop.md#扫描物体评测) | 沿用固定底座桌面，保留 `benchmark_observe_rad` 作为原始观察姿态 | [gso_tabletop.yaml](../../../src/visual_grasping/config/benchmarks/gso_tabletop.yaml) 设置 30° 观察关节角、五组物体的摆放和提示 |
 | [狗背机械臂桌面](d1_max_nova5_tabletop.md) | [d1_max_nova5_tabletop/config.yaml](../../../sim/scenes/visual_grasping/d1_max_nova5_tabletop/config.yaml) 控制桌高、方块和放置区位置 | 同一文件的 `arm_poses` 为每种夹爪保存独立的演示关节姿态 |
-| [robosuite 双料箱](robosuite_pick_place.md) | [robosuite_pick_place/config.yaml](../../../sim/scenes/visual_grasping/robosuite_pick_place/config.yaml) 控制机械臂安装位置和观察姿态 | [robosuite_pick_place.yaml](../../../src/visual_grasping/config/benchmarks/robosuite_pick_place.yaml)设置物体、分区、目标提示和采样参数 |
+| [robosuite 双料箱](robosuite_pick_place.md) | [robosuite_pick_place/config.yaml](../../../sim/scenes/visual_grasping/robosuite_pick_place/config.yaml) 保留底座位置和原始观察姿态 | [robosuite_pick_place.yaml](../../../src/visual_grasping/config/benchmarks/robosuite_pick_place.yaml) 设置当前观察关节角、物体、分区、目标提示和采样参数 |
 
 ## 更换夹爪或相机
 

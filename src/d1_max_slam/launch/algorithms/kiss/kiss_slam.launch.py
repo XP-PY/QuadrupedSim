@@ -1,7 +1,8 @@
 """Run upstream KISS-SLAM from the selected D1 Max point cloud."""
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, Shutdown
+from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
@@ -20,6 +21,7 @@ def generate_launch_description():
         DeclareLaunchArgument("map_publish_period_s", default_value="10.0"),
         Node(
             package="d1_max_slam", executable="kiss_slam", output="screen",
+            on_exit=Shutdown(condition=IfCondition(LaunchConfiguration("dashboard_topics", default="false"))),
             remappings=[("scan", LaunchConfiguration("input_topic"))],
             parameters=[{
                 "config_file": LaunchConfiguration("algorithm_config"),

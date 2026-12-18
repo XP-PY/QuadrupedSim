@@ -1,6 +1,3 @@
-# Install in a separate Python 3.12 environment for the scalar Sim2Motor backend.
-sim2motor @ git+https://github.com/ra1mj/Sim2Motor.git@41607bea4a45e204308dfb11e02eef8b4e7fea5c
-mujoco==3.3.7
-numpy==1.26.4
-PyYAML==6.0.3
+# The standalone Sim2Motor kernel is bundled in _sim2motor for Python 3.10.
+-r ../../requirements.txt
 rosbags==0.10.11

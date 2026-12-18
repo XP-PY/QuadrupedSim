@@ -11,7 +11,8 @@
 ```bash
 sudo apt update
 sudo apt install python3-colcon-common-extensions python3-yaml \
-  ros-humble-ament-cmake ros-humble-robot-state-publisher ros-humble-rviz2 \
+  ros-humble-ament-cmake ros-humble-ament-cmake-python ros-humble-ament-cmake-pytest \
+  ros-humble-robot-state-publisher ros-humble-rviz2 ros-humble-diagnostic-msgs \
   ros-humble-moveit-ros-move-group ros-humble-moveit-kinematics \
   ros-humble-moveit-planners-ompl ros-humble-moveit-simple-controller-manager \
   ros-humble-moveit-ros-visualization ros-humble-mujoco-ros2-control \
@@ -19,6 +20,8 @@ sudo apt install python3-colcon-common-extensions python3-yaml \
 ```
 
 ## 构建和启动
+
+在仓库根目录构建 ROS 包。
 
 ```bash
 source /opt/ros/humble/setup.bash
@@ -30,7 +33,11 @@ colcon --log-base "$ROS_BUILD_DIR/log" build \
   --install-base "$ROS_BUILD_DIR/install" \
   --packages-select dobot_nova5_moveit
 source "$ROS_BUILD_DIR/install/setup.bash"
+```
 
+使用 RViz 做轨迹规划时，在同一终端继续执行以下命令。
+
+```bash
 export ROS_DOMAIN_ID=93
 export ROS_LOCALHOST_ONLY=1
 ros2 launch dobot_nova5_moveit simulation.launch.py rviz:=true
@@ -41,6 +48,10 @@ ros2 launch dobot_nova5_moveit simulation.launch.py rviz:=true
 在有桌面的设备上，RViz 的 **MotionPlanning** 面板选择 `nova5_group`，拖动末端交互标记或选择 **Goal State**，然后点 **Plan & Execute**。加上 `headless:=false` 可以同时查看 MuJoCo 窗口。只用 ROS action 实验时可以去掉 `rviz:=true`，在无桌面环境里运行。
 
 MoveIt 2.5.10 的验证中，`move_group` 在 Ctrl+C 退出时出现过段错误，规划和执行已在退出前成功完成。 [MoveIt 上游退出问题](https://github.com/moveit/moveit2/issues/1597)
+
+[手柄仿真](../../tasks/teleoperation/README.md)复用本页的模型和仿真驱动。它传入 `move_group:=false` 让 MoveIt Servo 管理碰撞场景，并用 `joint_speed_cap` 将六轴规划速度上限收紧到约 1.745 rad/s。上面的常规启动命令默认运行 `move_group`，沿用原关节速度配置。
+
+[实机遥操作](../../tasks/teleoperation/hardware.md)默认只读预检，使用越疆 V4 SDK 的 `ServoP` 跟随法兰位姿，不启动 MoveIt Servo。显式[选择 ServoJ](../../tasks/teleoperation/hardware.md#选择跟随接口)时才由 MoveIt Servo 生成关节候选点。两者均由独立控制节点核对实测反馈和手柄授权，不经下文的仿真轨迹 action。
 
 ## 规划和执行接口
 

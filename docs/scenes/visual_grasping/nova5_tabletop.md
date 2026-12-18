@@ -48,7 +48,7 @@ MUJOCO_GL=glfw python scripts/nova5_tabletop/view_scene.py \
 
 | 末端配置 | 最大开口 | 法兰至 TCP | 腕部相机 |
 | --- | --- | --- | --- |
-| `ctag2f120d` | 120 mm | 295 mm | Gemini 305，按 STEP 支架安装，倾角 20° |
+| `ctag2f120d` | 120 mm | 295 mm | Gemini 305，[支架安装角 0°](../../robots/gemini305/simulation.md#安装与坐标系) |
 | `simple` | 74 mm | 111 mm | 简化相机，倾角约 19° |
 
 [场景配置](../../../sim/scenes/visual_grasping/nova5_tabletop/config.yaml)中的 `tool: auto` 优先使用已生成的总成，`observation_joints_rad` 按末端选择观察姿态。`gripper` 和 `camera` 小节仅用于简化夹爪。
@@ -57,9 +57,11 @@ MUJOCO_GL=glfw python scripts/nova5_tabletop/view_scene.py \
 
 ## 扫描物体评测
 
-[扫描物体配置](../../../src/visual_grasping/config/benchmarks/gso_tabletop.yaml)将 20 个 Google Scanned Objects 模型分为五组。每次在同一张 900 × 700 mm 的桌面摆放四件物品，保留另外三件作为干扰物，放置区中心为 (415, −254) mm。评测布局移除原有黄色障碍物，使用独立的 `benchmark_observe_rad` 观察姿态。原有单物体和双物体 XML 保持独立。
+[扫描物体配置](../../../src/visual_grasping/config/benchmarks/gso_tabletop.yaml)将 20 个 Google Scanned Objects 模型分为五组。每次在同一张 900 × 700 mm 的桌面摆放四件物品，保留另外三件作为干扰物，放置区中心为 (415, −254) mm。评测布局移除原有黄色障碍物。原有单物体和双物体 XML 保持独立。
 
-![GSO 第一组腕部图，玩具狗、火车、玩偶和维生素瓶](../../tasks/visual_grasping/images/group_1_000.png)
+`observation_joints_rad` 设置 Nova 5 复位时的六轴关节角。使用 0° 支架时，相机到采样区中心 (425, 25, 0) mm 的视线与竖直向下成 30°。删除该字段并[重建评测场景](../../tasks/visual_grasping/benchmarks/README.md#1-准备仿真和物体)可恢复桌面配置中 `benchmark_observe_rad` 对应的 6.71° 视角。
+
+![GSO 第一组 30° 腕部图，玩具狗、火车、玩偶和维生素瓶](../../tasks/visual_grasping/images/group_1_raised_wrist.png)
 
 | 布局 | 目标标识 |
 | --- | --- |

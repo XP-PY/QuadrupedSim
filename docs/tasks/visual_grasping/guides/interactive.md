@@ -55,9 +55,11 @@ bash scripts/visual_grasping/run.sh --route preset --scene stock --strategy stag
 bash scripts/visual_grasping/run.sh --route preset --scene stock --strategy visual_servoing
 ```
 
-两个闭环策略均以腕部图像时间戳计算物体相对首帧的运动，跟踪失效时暂停，超时或修正超限则结束任务。到达交接位置后重新检查净空、下降及搬运路径，再采一帧确认对准。最后一段下降和合爪沿用复核后的计划。非目标障碍物仍使用首帧观测。
+两个闭环策略均以腕部图像时间戳计算物体相对首帧的运动。跟踪失效时暂停，恢复超时则结束任务。到达交接位置后重新检查净空、下降及搬运路径，再采一帧确认对准。最后一段下降和合爪沿用复核后的计划。非目标障碍物仍使用首帧观测。
 
-[tabletop.yaml](../../../../src/visual_grasping/config/tabletop.yaml) 中 `staged_closed_loop` 设置提前中断阈值，`visual_servoing` 设置速度环频率、增益、速度上限、交接距离及超时。两个策略共用 [wrist_tracking.yaml](../../../../src/visual_grasping/config/wrist_tracking.yaml) 中的 `approach` 运动上限、容差、重试和观测有效期。Servo 的 ROS 话题、碰撞和奇异位形处理见 [servo.yaml](../../../../src/visual_grasping/config/servo.yaml)。厂商总成请求 30 Hz 腕部图像，简化夹爪默认请求 10 Hz。控制定时器 40 Hz，Servo 的关节轨迹输出周期 50 ms。实际频率还取决于推理耗时和仿真实时率。
+在 `result.json` 的 `tracking.samples` 中，每个有效跟踪帧都记录当前抓法相对首帧的 TCP 位移 `translation_m` 和转角 `rotation_deg`。超过 [wrist_tracking.yaml](../../../../src/visual_grasping/config/wrist_tracking.yaml) 中的 `approach.max_translation_m`（0.05 m）或 `approach.max_rotation_deg`（30°）时，`over_limit` 为 `true`。该标记只用于诊断，控制器仍使用完整的修正位姿。两个策略共用 `approach` 中的对准容差、重试次数和观测有效期。
+
+[tabletop.yaml](../../../../src/visual_grasping/config/tabletop.yaml) 中 `staged_closed_loop` 设置相对当前进近轨迹的重规划阈值，`visual_servoing` 设置速度环频率、增益、速度上限、交接距离及超时。Servo 的 ROS 话题、碰撞和奇异位形处理见 [servo.yaml](../../../../src/visual_grasping/config/servo.yaml)。厂商总成请求 30 Hz 腕部图像，简化夹爪默认请求 10 Hz。控制定时器 40 Hz，Servo 的关节轨迹输出周期 50 ms。实际频率还取决于推理耗时和仿真实时率。
 
 ## 运行已知物体的预设抓法
 

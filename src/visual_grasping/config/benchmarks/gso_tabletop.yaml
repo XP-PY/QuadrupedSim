@@ -4,6 +4,8 @@ scene: nova5_tabletop
 collection: google_scanned_objects
 # Keep a common transport height above the tallest 162 mm scans.
 lift_m: 0.18
+# Preserve the 30-degree workspace view with the Gemini 305 mounted at 0 degrees.
+observation_joints_rad: [-0.1951561847, -0.0340405931, -1.5799315019, -0.1494478649, 2.3065437519, -1.8412666931]
 evaluation:
   repetitions: 1
   seed: 42

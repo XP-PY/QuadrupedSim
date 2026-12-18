@@ -1,0 +1,10 @@
+# Repeat only the preset route on the original paired fixtures.
+seed: 20261216
+camera_model: gemini305
+routes: [preset]
+cad: texture
+strategies: [staged_closed_loop]
+benchmarks:
+  robosuite_pick_place: 2
+  gso_tabletop: 1
+fixtures: paired_v1.json

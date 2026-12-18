@@ -76,6 +76,41 @@ def vertices(model, data, geom):
     return points @ data.geom_xmat[geom].reshape(3, 3).T + data.geom_xpos[geom]
 
 
+def prepare_uv(path, destination):
+    """Extract the visual mesh in body coordinates and verify it against every STL triangle.
+
+    MuJoCo stores top-origin texture coordinates. FoundationPose expects OBJ
+    coordinates and flips V during upload. Keep independent UV seam vertices
+    in both treatments, including the uniform gray control.
+    """
+    model = mujoco.MjModel.from_xml_path(str(path / "model.xml"))
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    mesh = model.geom_dataid[0]
+    if model.mesh_texcoordnum[mesh] == 0:
+        return False
+    if model.ntex != 1 or model.tex_nchannel[0] != 3:
+        raise ValueError(f"Expected one RGB texture for {path}.")
+    start = model.mesh_faceadr[mesh]
+    faces = slice(start, start + model.mesh_facenum[mesh])
+    vi, ti = model.mesh_face[faces], model.mesh_facetexcoord[faces]
+    if np.any(ti < 0):
+        raise ValueError(f"Incomplete UV map for {path}.")
+    # Pair each position with its texture index, including split OBJ seams.
+    pairs, indices = np.unique(np.c_[vi.ravel(), ti.ravel()], axis=0, return_inverse=True)
+    xyz = model.mesh_vert[model.mesh_vertadr[mesh] + pairs[:, 0]]
+    vertices = xyz @ data.geom_xmat[0].reshape(3, 3).T + data.geom_xpos[0] - data.xpos[model.geom_bodyid[0]]
+    indices = indices.reshape(vi.shape)
+    stl = trimesh.load(path / "meshes/cad.stl", force="mesh")
+    np.testing.assert_allclose(vertices[indices], stl.triangles, atol=1e-7, rtol=0)
+    uv = model.mesh_texcoord[model.mesh_texcoordadr[mesh] + pairs[:, 1]].copy()
+    uv[:, 1] = 1.0 - uv[:, 1]
+    rgb = model.tex_data.reshape(model.tex_height[0], model.tex_width[0], 3)
+    np.savez_compressed(destination, vertices=vertices, faces=indices, uv=uv, rgb=rgb,
+             gray=stl.visual.vertex_colors[0, :3])
+    return True
+
+
 def convert(path, xml, dst, key, spec):
     """Center one object and retain the upstream visual geometry and convex pieces."""
     model = mujoco.MjModel.from_xml_path(str(path))
@@ -123,7 +158,8 @@ def convert(path, xml, dst, key, spec):
     compiled = mujoco.MjModel.from_xml_path(str(dst / "model.xml"))
     if compiled.njnt != 1 or compiled.body_mass[1] <= 0:
         raise ValueError(f"Invalid free body for {key}.")
-    metadata = {"key": key, "sha256": spec["sha256"], "size_m": np.ptp(visual, axis=0).tolist(),
+    has_uv = prepare_uv(dst, dst / "meshes/cad_uv.npz")
+    metadata = {"cad_uv": has_uv, "key": key, "sha256": spec["sha256"], "size_m": np.ptp(visual, axis=0).tolist(),
                 "mass_kg": float(compiled.body_mass[1]), "support_height_m": height}
     (dst / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
     print(f"Validated {key} ({compiled.nmesh} meshes, {compiled.body_mass[1]:.3f} kg)", flush=True)

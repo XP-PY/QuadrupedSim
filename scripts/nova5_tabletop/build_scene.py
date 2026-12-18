@@ -170,6 +170,36 @@ def import_component(root, path, destination):
     return model
 
 
+def adjust_bracket(flange, mount):
+    """Rotate the 418-02 bracket and lens about the fastener axis in Link6.
+
+    The freshly imported visual mesh and collision box are already at the CAD
+    angle. Apply only the change in pitch to their poses and the lens position.
+    The sensor body itself uses the absolute pitch in the flange frame.
+
+    Returns:
+        The adjusted optical center in meters, or the configured fixed position
+        for an installation without a pivot.
+    """
+    if "pivot_m" not in mount:
+        return mount["position_m"]
+
+    pivot = np.asarray(mount["pivot_m"])
+    delta = np.deg2rad(mount["tilt_deg"] - mount["cad_tilt_deg"])
+    c, s = np.cos(delta), np.sin(delta)
+    rotation = np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
+    for name in ("ctek_bracket", "camera_bracket"):
+        geom = flange.find(f"body[@name='gripper_mount']/geom[@name='{name}']")
+        if geom is None:
+            raise ValueError(f"Missing {name}. Rebuild the CTAG2F120D tool from STEP.")
+        pos = np.fromstring(geom.get("pos", "0 0 0"), sep=" ")
+        angles = np.fromstring(geom.get("euler", "0 0 0"), sep=" ")
+        angles[0] += delta
+        geom.set("pos", vector(pivot + rotation @ (pos - pivot)))
+        geom.set("euler", vector(angles))
+    return pivot + rotation @ (mount["cad_position_m"] - pivot)
+
+
 def mount_sensor(root, flange, mount, destination):
     """Place the optical-frame model on Link6 and assign the wrist stream names."""
     sensor = mount["sensor"]
@@ -178,7 +208,7 @@ def mount_sensor(root, flange, mount, destination):
     if body is None or body.find("camera") is None:
         raise ValueError(f"Expected a sensor body with a camera in {sensor}/camera.xml.")
     body.set("name", "wrist_camera_mount")
-    body.set("pos", vector(mount["position_m"]))
+    body.set("pos", vector(adjust_bracket(flange, mount)))
     body.set("euler", vector((np.deg2rad(mount["tilt_deg"]), 0, 0)))
     body.find("camera").set("name", "wrist_camera")
     flange.append(body)

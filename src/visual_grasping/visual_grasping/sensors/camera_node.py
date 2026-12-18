@@ -4,17 +4,17 @@
 from collections import deque
 from pathlib import Path
 import sys
+import time
 
 import message_filters
 import numpy as np
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image
 import yaml
 
-from visual_grasping.perception.rgbd import image_array
+from visual_grasping.perception.rgbd import image_array, simulated_camera_qos
 from visual_grasping.sensors.gemini305 import Gemini305
 
 
@@ -30,17 +30,20 @@ class WristCamera(Node):
         length = int(config["publish_rate_hz"] * self.sensor.latency_ns / 1e9) + 5
         self.pending = deque(maxlen=length)
         self.last_stamp = None
+        self.rate_start = None
+        self.published = 0
+        qos = simulated_camera_qos()
         self.streams = []
         self.outputs = []
         for name, kind in (("color", Image), ("depth", Image), ("camera_info", CameraInfo)):
             self.streams.append(message_filters.Subscriber(
-                self, kind, f"/wrist_camera/raw/{name}", qos_profile=qos_profile_sensor_data))
-            self.outputs.append(self.create_publisher(kind, f"/wrist_camera/{name}", qos_profile_sensor_data))
+                self, kind, f"/wrist_camera/raw/{name}", qos_profile=qos))
+            self.outputs.append(self.create_publisher(kind, f"/wrist_camera/{name}", qos))
         # One MuJoCo rendering produces all three messages with identical stamps.
         self.sync = message_filters.TimeSynchronizer(self.streams, 5)
         self.sync.registerCallback(self.receive)
         self.create_timer(0.002, self.flush)
-        self.get_logger().info("Gemini 305 aligned RGB-D enabled (16UC1, millimeters).")
+        self.get_logger().info("Gemini 305 aligned RGB-D enabled (16UC1, millimeters, reliable).")
 
     def receive(self, color, depth, info):
         """Process a registered triplet and discard queued frames on a simulation reset."""
@@ -68,6 +71,23 @@ class WristCamera(Node):
             _, messages = self.pending.popleft()
             for publisher, message in zip(self.outputs, messages):
                 publisher.publish(message)
+            self._record_publication()
+
+    def _record_publication(self):
+        """Report the complete triplet rate in wall time across simulation resets."""
+        now = time.monotonic()
+        if self.rate_start is None:
+            self.rate_start = now
+            return
+        self.published += 1
+        elapsed = now - self.rate_start
+        if elapsed >= 5.0:
+            self.get_logger().info(
+                f"Gemini 305 RGB-D rate {self.published / elapsed:.2f} Hz "
+                f"({self.published} frame intervals in {elapsed:.3f} wall seconds)."
+            )
+            self.rate_start = now
+            self.published = 0
 
 
 def main():

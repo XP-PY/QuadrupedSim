@@ -8,23 +8,23 @@ from launch.substitutions import LaunchConfiguration
 
 
 def generate_launch_description() -> LaunchDescription:
-    """Run the viewer in its own Python environment and exit when its window closes."""
+    """Run the viewer in the project environment and exit when its window closes."""
     root = Path(__file__).resolve().parents[3]
-    python = root.parent / ".cache/quadrupedsim/rl_locomotion/venv/bin/python"
+    python = root / ".venv/bin/python"
     script = root / "scripts/rl_locomotion/manual_drive.py"
     return LaunchDescription(
         [
             DeclareLaunchArgument(
                 "python",
                 default_value=str(python),
-                description="Python with the RL replay dependencies.",
+                description="Python with the manual drive dependencies (default: project .venv).",
             ),
             ExecuteProcess(
                 cmd=[LaunchConfiguration("python"), "-u", str(script)],
                 cwd=str(root),
                 name="d1_manual_drive",
                 output="screen",
-                # The ROS distro may use a different Python ABI from Sim2Motor.
+                # Keep ROS package overlays out of the standalone viewer.
                 additional_env={"PYTHONPATH": "", "MUJOCO_GL": "glfw"},
                 on_exit=[Shutdown(reason="Manual drive viewer closed")],
             ),

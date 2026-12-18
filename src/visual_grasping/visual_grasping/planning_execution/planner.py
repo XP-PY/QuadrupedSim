@@ -12,7 +12,9 @@ from moveit_msgs.msg import (
     Constraints, JointConstraint, MoveItErrorCodes, OrientationConstraint, PlanningScene,
     PlanningSceneComponents, PositionConstraint, RobotState,
 )
-from moveit_msgs.srv import ApplyPlanningScene, GetCartesianPath, GetPlanningScene
+from moveit_msgs.srv import (
+    ApplyPlanningScene, GetCartesianPath, GetPlanningScene, GetPositionIK, GetStateValidity,
+)
 from rclpy.action import ActionClient
 from scipy.spatial.transform import Rotation
 from sensor_msgs.msg import JointState
@@ -28,14 +30,41 @@ FINGERS = ("left_finger", "right_finger")
 TARGET = "visual_grasp_target"
 OBSTACLE_PREFIX = "visual_grasp_obstacle_"
 FLANGE = "Link6"
+GEOMETRY_ERRORS = {
+    MoveItErrorCodes.PLANNING_FAILED, MoveItErrorCodes.INVALID_MOTION_PLAN,
+    MoveItErrorCodes.START_STATE_IN_COLLISION, MoveItErrorCodes.START_STATE_VIOLATES_PATH_CONSTRAINTS,
+    MoveItErrorCodes.GOAL_IN_COLLISION, MoveItErrorCodes.GOAL_VIOLATES_PATH_CONSTRAINTS,
+    MoveItErrorCodes.GOAL_CONSTRAINTS_VIOLATED, MoveItErrorCodes.NO_IK_SOLUTION,
+}
 
 
 class NoPlan(RuntimeError):
     """A candidate is unreachable or the requested path is not valid."""
 
+    def __init__(self, message, reason="no_path", **details):
+        """Retain machine-readable rejection details for diagnostics and reselection."""
+        super().__init__(message)
+        self.reason = reason
+        self.details = details
+
+
+def check_result(code, message, **details):
+    """Only allow candidate retries for geometric failures, never service failures."""
+    if code == MoveItErrorCodes.SUCCESS:
+        return
+    if code in GEOMETRY_ERRORS:
+        raise NoPlan(message, "moveit", code=code, **details)
+    raise RuntimeError(message)
+
+
+def validity_record(reply):
+    """Keep the reported contact pairs without attributing a cause to an empty list."""
+    pairs = {(c.contact_body_1, c.contact_body_2) for c in reply.contacts}
+    return {"valid": reply.valid, "contacts": sorted(pairs)}
+
 
 def check_cartesian_sweep(trajectory, start):
-    """Reject joint windings on short tabletop Cartesian segments.
+    """Reject joint windings on tabletop segments, including free-space plans.
 
     Retiming can interpolate an IK branch change into many small steps. Check
     the full commanded excursion without wrapping the bounded revolute joints.
@@ -43,8 +72,15 @@ def check_cartesian_sweep(trajectory, start):
     positions = dict(zip(start.joint_state.name, start.joint_state.position))
     initial = [positions[name] for name in trajectory.joint_names]
     path = np.asarray([initial, *(point.positions for point in trajectory.points)])
-    if not np.isfinite(path).all() or np.any(np.ptp(path, axis=0) > math.pi):
-        raise NoPlan("Cartesian path has invalid angles or a joint sweep above 180 degrees.")
+    if not np.isfinite(path).all():
+        raise NoPlan("Joint sweep contains non-finite angles.", "invalid_angles")
+    spans = np.ptp(path, axis=0)
+    index = int(np.argmax(spans))
+    if spans[index] > math.pi:
+        joint = trajectory.joint_names[index]
+        degrees = math.degrees(spans[index])
+        raise NoPlan(f"{joint} sweep {degrees:.1f} exceeds 180 degrees.", "joint_sweep",
+                     joint=joint, sweep_deg=degrees)
 
 
 def ros_pose(matrix):
@@ -91,9 +127,13 @@ def allow_pairs(matrix, pairs, allowed):
 class MoveItPlanner:
     """Plan arm trajectories against the shared Nova 5 MoveIt instance."""
 
-    def __init__(self, node, config, tool):
+    def __init__(self, node, config, tool, report=None):
         """Connect planning services and establish the flange-to-TCP transform."""
         self.node = node
+        self.report = report if report is not None else {}
+        self.mode = config.get("moveit", {}).get("path_mode", "legacy")
+        self.report["path_mode"] = self.mode
+        self.candidate = {}
         self.frame = config["planning_frame"]
         self.scale = float(config["velocity_scale"])
         self.flange_from_tcp = translated(tool["flange_to_tcp_m"])
@@ -101,6 +141,8 @@ class MoveItPlanner:
         self.cartesian = node.create_client(GetCartesianPath, "/compute_cartesian_path")
         self.apply_service = node.create_client(ApplyPlanningScene, "/apply_planning_scene")
         self.get_service = node.create_client(GetPlanningScene, "/get_planning_scene")
+        self.validity = node.create_client(GetStateValidity, "/check_state_validity")
+        self.ik = node.create_client(GetPositionIK, "/compute_ik")
         self.joints = None
         self.joint_subscription = node.create_subscription(JointState, "/joint_states", self._state, 10)
         self.collision_defaults = None
@@ -136,6 +178,90 @@ class MoveItPlanner:
         values = [command if name in ("left_finger_joint", "right_finger_joint") else position
                   for name, position in zip(names, state.joint_state.position)]
         return RobotState(is_diff=True, joint_state=JointState(name=names, position=values))
+
+    def check_opening_change(self, start, initial_m, requested_m, tool):
+        """Check the full robot at gap intervals of at most 2 mm before changing grasp."""
+        steps = max(1, math.ceil(abs(requested_m - initial_m) / 0.002))
+        for gap in np.linspace(initial_m, requested_m, steps + 1):
+            state = self.with_opening(start, gap, tool)
+            reply = service(self.node, self.validity, GetStateValidity.Request(robot_state=state))
+            if not reply.valid:
+                self._record("opening", "validity", True).update(
+                    success=False, reason="opening", gap_m=float(gap), state=validity_record(reply)
+                )
+                raise NoPlan(f"Changing jaw opening is invalid at {gap * 1000:.1f} mm.", "opening")
+
+    def mark_candidate(self, index, change):
+        """Identify a library row and its optional local adjustment in later plans."""
+        self.candidate = {"index": index, "adjustment": change}
+
+    def _record(self, name, engine, preflight):
+        """Start a record in the attempt report before calling MoveIt."""
+        row = dict(self.candidate, segment=name, planner=engine, stage=self.report.get("stage"),
+                   preflight=preflight, attempt=self.report.get("planning_attempts"))
+        self.report.setdefault("planning", []).append(row)
+        return row
+
+    def _goal_ik(self, tcp, start, *, avoid_collisions):
+        """Seed the flange IK request from this segment's measured or predicted state."""
+        request = GetPositionIK.Request()
+        goal = request.ik_request
+        goal.group_name = "nova5_group"
+        goal.ik_link_name = FLANGE
+        goal.robot_state = start
+        goal.pose_stamped.header.frame_id = self.frame
+        goal.pose_stamped.pose = ros_pose(self.flange_pose(tcp))
+        goal.timeout.nanosec = 100_000_000
+        goal.avoid_collisions = avoid_collisions
+        return service(self.node, self.ik, request, 1.0)
+
+    def _diagnose(self, row, tcp, start):
+        """Probe the start and one goal IK branch in the still-active planning scene.
+
+        Unfiltered IK is solely a diagnostic query. No solution from this method
+        is returned to a planner or executor. Endpoint contacts cannot prove which
+        state blocked an intermediate waypoint.
+        """
+        try:
+            if not self.validity.service_is_ready():
+                return
+            row["start"] = validity_record(service(
+                self.node, self.validity, GetStateValidity.Request(robot_state=start), 1.0
+            ))
+            if not self.ik.service_is_ready():
+                return
+            result = self._goal_ik(tcp, start, avoid_collisions=False)
+            row["goal_ik_code"] = result.error_code.val
+            if result.error_code.val == MoveItErrorCodes.SUCCESS:
+                state = RobotState(joint_state=result.solution.joint_state, is_diff=True)
+                row["goal_probe"] = validity_record(service(
+                    self.node, self.validity, GetStateValidity.Request(robot_state=state), 1.0
+                ))
+        except RuntimeError as error:
+            row["diagnostic_error"] = str(error)
+
+    def segment(self, name, tcp, start, *, scale=None, tracked=True, preflight=False):
+        """Use the same planner policy for candidate screening and live motion."""
+        free = (self.mode == "hybrid" and name in ("pregrasp", "transfer")
+                or name == "pregrasp" and not tracked)
+        row = self._record(name, "ompl" if free else "cartesian", preflight)
+        began = time.monotonic()
+        try:
+            plan = self.pose_to if free else self.straight_to
+            trajectory = plan(tcp, start, scale=scale)
+            check_cartesian_sweep(trajectory, start)
+            row.update(success=True, points=len(trajectory.points))
+            return trajectory
+        except NoPlan as error:
+            row.update(success=False, reason=error.reason, message=str(error), **error.details)
+            if error.reason in ("moveit", "partial", "no_path"):
+                self._diagnose(row, tcp, start)
+            raise
+        except RuntimeError as error:
+            row.update(success=False, reason="planning_error", message=str(error))
+            raise
+        finally:
+            row["elapsed_s"] = round(time.monotonic() - began, 4)
 
     def apply(self, *, objects=(), attached=(), matrix=None):
         """Apply a scene diff for static, world, attached, or allowed collision geometry."""
@@ -187,13 +313,21 @@ class MoveItPlanner:
         allow_pairs(self.collision_defaults, [(finger, TARGET) for finger in FINGERS], allowed)
         self.apply(matrix=self.collision_defaults)
 
-    def attach(self, world_from_flange, *, center_m, size_m):
-        """Attach the target box, given its center and extents in the planning frame."""
-        dimensions = size_m.copy()
-        # A small inset lets the estimated proxy touch its support at pickup.
-        dimensions[2] = max(0.004, dimensions[2] - 0.004)
-        flange_from_object = np.linalg.inv(world_from_flange) @ translated(center_m)
-        object_geometry = collision_box(TARGET, FLANGE, dimensions, flange_from_object)
+    def attach(self, world_from_flange, *, center_m, size_m, mesh=None):
+        """Attach registered CAD or a depth box using the flange at grasp time.
+
+        Only the two finger links may touch the payload. The palm, camera
+        and moving linkage remain collision checked during transport.
+        """
+        flange_from_world = np.linalg.inv(world_from_flange)
+        if mesh is not None:
+            object_geometry = mesh.world_object(FLANGE)
+            object_geometry.pose = ros_pose(flange_from_world @ mesh.supported_pose())
+        else:
+            dimensions = size_m.copy()
+            # A small inset lets the estimated proxy touch its support at pickup.
+            dimensions[2] = max(0.004, dimensions[2] - 0.004)
+            object_geometry = collision_box(TARGET, FLANGE, dimensions, flange_from_world @ translated(center_m))
         attached = AttachedCollisionObject(link_name=FLANGE, object=object_geometry,
                                            touch_links=list(FINGERS))
         self.apply(attached=[attached])
@@ -219,26 +353,29 @@ class MoveItPlanner:
         """Convert a TCP target pose into the flange pose used by the stock SRDF."""
         return tcp @ np.linalg.inv(self.flange_from_tcp)
 
-    def _motion(self, constraints, start):
+    def _motion(self, constraints, start, *, scale=None):
         """Request an OMPL trajectory without starting its execution."""
         goal = MoveGroup.Goal()
+        goal.request.pipeline_id = "ompl"
         goal.request.group_name = "nova5_group"
         goal.request.start_state = start
         goal.request.goal_constraints = [constraints]
         goal.request.allowed_planning_time = 2.0
         goal.request.num_planning_attempts = 2
-        goal.request.max_velocity_scaling_factor = self.scale
-        goal.request.max_acceleration_scaling_factor = self.scale
+        factor = self.scale if scale is None else float(scale)
+        if not 0 < factor <= 1:
+            raise ValueError("OMPL motion scaling must be in (0, 1].")
+        goal.request.max_velocity_scaling_factor = factor
+        goal.request.max_acceleration_scaling_factor = factor
         goal.planning_options.plan_only = True
         goal.planning_options.planning_scene_diff.is_diff = True
         goal.planning_options.planning_scene_diff.robot_state.is_diff = True
-        try:
-            response = action(self.node, self.move_group, goal, 14.0)
-        except RuntimeError as error:
-            raise NoPlan(str(error)) from error
+        response = action(self.node, self.move_group, goal, 14.0, planning_only=True)
         trajectory = response.planned_trajectory.joint_trajectory
-        if response.error_code.val != MoveItErrorCodes.SUCCESS or not trajectory.points:
-            raise NoPlan(f"MoveIt pose planning returned {response.error_code.val}.")
+        code = response.error_code.val
+        check_result(code, f"MoveIt pose planning returned {code}.")
+        if not trajectory.points:
+            raise NoPlan("OMPL returned an empty path.", code=code)
         return trajectory
 
     def joints_to(self, target, start):
@@ -249,8 +386,22 @@ class MoveItPlanner:
             for name, value in zip(JOINTS, target)
         ]), start)
 
-    def pose_to(self, tcp, start):
-        """Plan a collision-checked motion to a TCP target."""
+    def pose_to(self, tcp, start, *, scale=None):
+        """Plan a collision-checked motion to a TCP target on a nearby IK branch."""
+        if self.mode == "hybrid":
+            # A pose-only OMPL goal can sample a different wrist winding on every
+            # retry. Resolve the branch before planning and bound the final error.
+            result = self._goal_ik(tcp, start, avoid_collisions=True)
+            code = result.error_code.val
+            check_result(code, f"Collision-checked goal IK returned {code}.", query="ik")
+            joints = result.solution.joint_state
+            positions = dict(zip(joints.name, joints.position))
+            return self._motion(Constraints(joint_constraints=[
+                JointConstraint(joint_name=name, position=positions[name],
+                                tolerance_above=0.0002, tolerance_below=0.0002, weight=1.0)
+                for name in JOINTS
+            ]), start, scale=scale)
+
         pose = ros_pose(self.flange_pose(tcp))
         region = BoundingVolume(primitives=[
             SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[0.002])
@@ -264,20 +415,29 @@ class MoveItPlanner:
                 absolute_x_axis_tolerance=tolerance, absolute_y_axis_tolerance=tolerance,
                 absolute_z_axis_tolerance=tolerance, weight=1.0,
             )],
-        ), start)
+        ), start, scale=scale)
 
-    def straight_to(self, tcp, start):
-        """Plan a complete Cartesian path with continuous collision checking."""
+    def straight_to(self, tcp, start, *, scale=None):
+        """Plan one collision-checked Cartesian path with optional per-request scaling.
+
+        The override scales both joint velocity and acceleration limits for this
+        request only. Later insertion and transfer calls retain the planner default.
+        """
+        factor = self.scale if scale is None else float(scale)
+        if not 0 < factor <= 1:
+            raise ValueError("Cartesian motion scaling must be in (0, 1].")
         request = GetCartesianPath.Request(
             header=Header(frame_id=self.frame), group_name="nova5_group", link_name=FLANGE,
             start_state=start, max_step=0.005, avoid_collisions=True,
             revolute_jump_threshold=0.14,
-            max_velocity_scaling_factor=self.scale, max_acceleration_scaling_factor=self.scale,
+            max_velocity_scaling_factor=factor, max_acceleration_scaling_factor=factor,
             waypoints=[ros_pose(self.flange_pose(tcp))],
         )
         response = service(self.node, self.cartesian, request)
         solution = response.solution.joint_trajectory
-        if response.error_code.val != MoveItErrorCodes.SUCCESS or response.fraction < 0.999 or not solution.points:
-            raise NoPlan(f"Cartesian path covered {response.fraction:.1%} (code {response.error_code.val}).")
-        check_cartesian_sweep(solution, start)
+        code = response.error_code.val
+        message = f"Cartesian path covered {response.fraction:.1%} (code {code})."
+        check_result(code, message, fraction=response.fraction)
+        if not 0.999 <= response.fraction <= 1.0 or not solution.points:
+            raise NoPlan(message, "partial", code=code, fraction=response.fraction)
         return solution

@@ -1,3 +1,5 @@
+# Share the engine and model dependencies while keeping the ROS environment separate.
+-r ../../requirements.txt
 mujoco-lidar==0.3.5
 scipy==1.15.3; python_version < "3.11"
 scipy==1.17.1; python_version >= "3.11"

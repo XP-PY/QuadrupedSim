@@ -7,8 +7,7 @@ if ! [[ $# == 1 && ( $1 == start || $1 == save ) ||
     exit 2
 fi
 lidar_mode=${2:-}
-# Honor a dashboard cancellation while a setup command is running. The final
-# exec replaces this shell and lets ros2 launch handle subsequent interrupts.
+# Honor Ctrl+C during setup before handing control to ros2 launch.
 trap 'exit 130' INT
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
@@ -39,29 +38,12 @@ run=$(mktemp -d "$data/maps/$(date +%Y%m%d_%H%M%S)_XXXXXX")
 # Preserve the exact indoor settings with the run and keep simulation defaults intact.
 python3 - "$run" "$lidar_mode" <<'PY'
 from pathlib import Path
-import shutil
 import sys
 
-import yaml
+sys.path.insert(0, "scripts/d1_max_slam")
+from mapping_session import KISS, prepare_run
 
-run = Path(sys.argv[1])
-profile_path = Path("src/d1_max_slam/config/experiments/kiss_slam_robot.yaml")
-profile = yaml.safe_load(profile_path.read_text(encoding="utf-8"))
-if sys.argv[2]:
-    profile["lidar"] = sys.argv[2]
-if "lidar_extrinsics" in profile:
-    # The copied profile must still resolve its relative path after the map is moved.
-    source = profile_path.parent / Path(profile["lidar_extrinsics"]).expanduser()
-    profile["lidar_extrinsics"] = "lidar_extrinsics.yaml"
-    shutil.copyfile(source, run / profile["lidar_extrinsics"])
-(run / "experiment.yaml").write_text(yaml.safe_dump(profile, sort_keys=False), encoding="utf-8")
-
-source = Path("src/d1_max_slam/config/algorithms/kiss.yaml")
-settings = yaml.safe_load(source.read_text(encoding="utf-8"))["kiss_slam"]
-odometry = settings["ros__parameters"]["odometry"]
-odometry["preprocessing"].update(max_range=30.0, deskew=False)
-odometry["mapping"]["voxel_size"] = None
-(run / "kiss.yaml").write_text(yaml.safe_dump({"kiss_slam": settings}, sort_keys=False), encoding="utf-8")
+prepare_run(Path(sys.argv[1]), KISS, sys.argv[2])
 PY
 
 echo "Map directory: $run"

@@ -158,7 +158,7 @@ class TaskManager:
             self.node.get_logger().info(f"Output: {output}")
         target = self.target
         query = TargetQuery(text=target.get("text"), pixel_uv=target.get("pixel_uv"),
-                            box_xyxy=target.get("box_xyxy"))
+                            box_xyxy=target.get("box_xyxy"), fallback_text=target.get("fallback_text"))
         args = SimpleNamespace(infer_only=command == "preview", plan_only=False,
                                observation=None, candidates=None, output=output,
                                scene=self.settings["scene"], mesh=target.get("mesh"),

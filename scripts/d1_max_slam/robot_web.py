@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Serve a local phone dashboard for KISS mapping and read-only motor capture."""
+"""Serve a local phone dashboard for robot mapping and read-only motor capture."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
+from functools import partial
 import json
 import math
 import os
@@ -9,23 +12,26 @@ import re
 import secrets
 import signal
 import subprocess
+import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import IPv4Address
 from pathlib import Path
 
-import numpy as np
+from ament_index_python.packages import PackageNotFoundError, get_package_prefix
 import rclpy
 import yaml
+from mapping_session import (CONFIG, FAST, KISS, check_export, prepare_run, preview_points,
+                             preview_pose, read_config, select_algorithms)
 from motor_capture import MotorCapture
 from nav_msgs.msg import Odometry
-from rclpy.qos import DurabilityPolicy, QoSProfile
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from rclpy.signals import SignalHandlerOptions
+from registered_map import RegisteredMap
 from sensor_msgs.msg import PointCloud2
 
 WEB = Path("src/d1_max_slam/web")
-MAPPER = "scripts/d1_max_slam/robot_mapping.sh"
-PROFILE = Path("src/d1_max_slam/config/experiments/kiss_slam_robot.yaml")
 
 
 def load_proxy_access(workspace):
@@ -58,145 +64,344 @@ def load_proxy_access(workspace):
     return str(proxy), ("Bearer " + code).encode()
 
 
-class Mapping:
-    """Control only the dashboard's own foreground mapping child and retain its last preview."""
+class Mapper:
+    """Track one owned ROS launch process, its live preview and its export."""
 
-    def __init__(self, node):
-        """Subscribe to the project odometry and transient preview cloud."""
-        self.lock = threading.RLock()
-        self.phase = "idle"
+    def __init__(self, algorithm, directory, lidar):
+        """Write the exact profile and allocate independent preview state."""
+        self.algorithm = algorithm
+        self.directory = directory
+        self.parameters, self.axes = prepare_run(directory, algorithm, lidar)
+        self.registered = RegisteredMap(directory, self.axes) if algorithm == FAST else None
+        self.phase = "starting"
         self.proc = None
-        self.worker = None
-        self.directory = None
         self.points = b""
         self.version = 0
         self.path = []
-        self.distance = 0
-        self.heading = 0
-        self.default_lidar = yaml.safe_load(PROFILE.read_text(encoding="utf-8"))["lidar"]
-        self.lidar = self.default_lidar
-        self.node = node
-        node.create_subscription(Odometry, "/kiss_slam/odometry", self.odometry, 10)
-        qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        node.create_subscription(PointCloud2, "/kiss_slam/map", self.preview, qos)
+        self.distance = 0.0
+        self.heading = 0.0
+        self.samples = 0
+        self.saved_samples = None
+        self.trajectory = None
+        self.trajectory_incomplete = False
+
+    def launch(self, lock_fd, logs):
+        """Start the selected adapter and keep the cross-process session lock alive."""
+        command = [
+            "ros2", "launch", "d1_max_slam", "experiment.launch.py",
+            f"experiment_config:={self.directory / 'experiment.yaml'}",
+            f"algorithm_config:={self.parameters}", f"slam_output:={self.directory}",
+            "dashboard_topics:=true",
+        ]
+        if self.algorithm == FAST:
+            # FAST-LIO has no TUM export. Keep every delivered pose in its native
+            # IMU frame, independent of the decimated display path and browser.
+            self.trajectory = (self.directory / "odometry.tum").open("x", buffering=1, encoding="ascii")
+        log = logs / f"{self.directory.parent.name}_{self.directory.name}.log"
+        with log.open("ab") as output:
+            self.proc = subprocess.Popen(
+                command, start_new_session=True, pass_fds=(lock_fd,), stdin=subprocess.DEVNULL,
+                stdout=output, stderr=subprocess.STDOUT, env={**os.environ, "ROS_LOG_DIR": str(logs)},
+            )
 
     def odometry(self, message):
-        """Record a display trail without changing the stored high-rate trajectory."""
-        with self.lock:
-            if self.phase not in ("starting", "running", "saving", "save_error"):
-                return
-            if self.phase == "starting":
-                self.phase = "running"
-            p = message.pose.pose.position
-            q = message.pose.pose.orientation
-            xyz = [p.x, p.y, p.z]
-            self.heading = math.atan2(2 * (q.w*q.z + q.x*q.y), 1 - 2 * (q.y*q.y + q.z*q.z))
-            if not self.path or math.dist(xyz, self.path[-1]) > 0.08:
-                if self.path:
-                    self.distance += math.dist(xyz, self.path[-1])
-                self.path.append(xyz)
-                if len(self.path) > 1500:
-                    self.path = self.path[::2]
-
-    def preview(self, message):
-        """Bound browser traffic by sampling the packed XYZ preview only."""
-        if message.point_step != 12 or message.height != 1 or message.is_bigendian:
+        """Append a raw IMU pose and update a compact, forward-facing browser trail."""
+        p, q = message.pose.pose.position, message.pose.pose.orientation
+        position, quaternion = [p.x, p.y, p.z], [q.x, q.y, q.z, q.w]
+        if not all(map(math.isfinite, position + quaternion)) or not any(quaternion):
             return
-        cloud = np.frombuffer(message.data, dtype="<f4").reshape(-1, 3)
-        with self.lock:
-            self.points = cloud[::max(1, math.ceil(len(cloud) / 100000))].tobytes()
-            self.version += 1
+        if self.trajectory:
+            stamp = message.header.stamp
+            values = " ".join(f"{v:.12g}" for v in position + quaternion)
+            try:
+                self.trajectory.write(f"{stamp.sec}.{stamp.nanosec:09d} {values}\n")
+            except OSError as error:
+                if not self.trajectory_incomplete:
+                    print(f"Cannot write {self.algorithm} trajectory: {error}")
+                # Keep the map available for export after a disk write failure.
+                self.trajectory_incomplete = True
+        self.samples += 1
+        xyz, self.heading = preview_pose(position, quaternion, self.axes)
+        if not self.path or math.dist(xyz, self.path[-1]) > 0.08:
+            if self.path:
+                self.distance += math.dist(xyz, self.path[-1])
+            self.path.append(xyz)
+            if len(self.path) > 1500:
+                self.path = self.path[::2]
+        self.update_ready()
 
-    def start(self, lidar):
-        """Launch one session with the selected sensors and the shared indoor settings."""
-        if lidar not in ("front", "dual"):
-            raise ValueError("Select front or dual LiDAR for mapping.")
-        with self.lock:
-            if self.proc is not None or self.node.count_publishers("/kiss_slam/odometry"):
-                raise ValueError("Mapping is already active.")
-            # Noninteractive ros2 launch forwards SIGINT to its own nodes. Signal only
-            # the launcher so a second interrupt cannot break node cleanup.
-            self.proc = subprocess.Popen([MAPPER, "start", lidar], stdin=subprocess.DEVNULL,
-                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                         text=True, start_new_session=True)
-            self.lidar = lidar
-            self.path = []
-            self.points = b""
-            self.version += 1
-            self.directory = None
-            self.distance = 0
-            self.heading = 0
-            self.phase = "starting"
-            threading.Thread(target=self.read_log, args=(self.proc,), daemon=True).start()
+    def update_ready(self):
+        """Wait for odometry even if the first scan arrived before its pose."""
+        if not self.samples:
+            return
+        if self.registered and self.registered.pending is not None:
+            self.phase = "save_error"
+        elif self.phase == "starting" and (self.algorithm == KISS or self.points):
+            self.phase = "running"
 
-    def read_log(self, proc):
-        """Track the output path and surface unexpected termination in the dashboard."""
-        for line in proc.stdout:
-            print(line.rstrip())
-            if line.startswith("Map directory: "):
-                with self.lock:
-                    self.directory = Path(line.strip()).name
-        proc.wait()
-        with self.lock:
-            if self.proc is proc and self.phase != "saving":
-                self.phase = "idle" if self.phase == "cancelling" else "error"
-                self.proc = None
-
-    def cancel(self):
-        """Allow a different input if a missing scanner prevents the first pose."""
-        with self.lock:
-            if self.phase != "starting":
-                raise ValueError("Mapping is no longer waiting for the first pose.")
-            self.proc.send_signal(signal.SIGINT)
-            self.phase = "cancelling"
-
-    def finish(self):
-        """Save before shutdown and allow retries if the save service fails."""
-        with self.lock:
-            if self.phase not in ("running", "save_error"):
-                raise ValueError("Mapping has not received a scan yet.")
-            self.phase = "saving"
-            self.worker = threading.Thread(target=self.save, name="save-mapping")
-            self.worker.start()
-
-    def save(self):
-        """Ask the launcher to stop its nodes only after a confirmed successful export."""
-        proc = self.proc
-        try:
-            result = subprocess.run([MAPPER, "save"], text=True, capture_output=True, timeout=180, check=False)
+    def export(self):
+        """Commit the frozen registered scans or request the KISS snapshot."""
+        if self.registered:
+            self.registered.save()
+        else:
+            result = subprocess.run(
+                ["ros2", "service", "call", "/kiss_slam/save_map", "std_srvs/srv/Trigger", "{}"],
+                text=True, capture_output=True, timeout=180, check=False,
+            )
             print(result.stdout, result.stderr)
             if result.returncode or "success=True" not in result.stdout:
-                raise RuntimeError("Save was not confirmed.")
-            if proc.poll() is None:
-                proc.send_signal(signal.SIGINT)
-            proc.wait(timeout=20)
-            with self.lock:
-                self.phase = "saved"
-                self.proc = None
-        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
-            print(f"Map export failed: {error}")
-            with self.lock:
-                self.phase = "save_error" if proc.poll() is None else "error"
-                if self.phase == "error":
-                    self.proc = None
+                raise RuntimeError("KISS-SLAM save was not confirmed.")
+        check_export(self.directory, self.algorithm)
 
-    def status(self):
-        """Return a consistent display snapshot with a cache key for the point cloud."""
-        with self.lock:
-            return {"phase": self.phase, "directory": self.directory, "lidar": self.lidar,
-                    "version": self.version, "count": len(self.points) // 12,
-                    "path": self.path.copy(), "heading": self.heading,
-                    "distance": round(self.distance, 2)}
+    def stop(self):
+        """Stop only the foreground launcher. It forwards SIGINT to its own nodes."""
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGINT)
+            self.proc.wait(timeout=20)
 
     def close(self):
-        """Export an ongoing session at shutdown, leaving a failed export available for recovery."""
+        """Close the trajectory and count the samples in the final snapshot."""
+        if self.trajectory:
+            try:
+                self.trajectory.close()
+            except OSError as error:
+                print(f"Cannot close {self.algorithm} trajectory: {error}")
+                self.trajectory_incomplete = True
+            self.trajectory = None
+        if self.phase == "cancelled" and self.registered:
+            self.registered.discard()
+            self.points = b""
+            self.version += 1
+        if self.phase == "saved":
+            # KISS can publish more poses while the frozen snapshot is being written.
+            try:
+                with (self.directory / "odometry.tum").open("rb") as trajectory:
+                    self.saved_samples = sum(1 for _ in trajectory)
+            except OSError as error:
+                print(f"Cannot count {self.algorithm} saved poses: {error}")
+                self.trajectory_incomplete = True
+
+    def status(self):
+        """Return a preview snapshot without transferring the map itself."""
+        return {"phase": self.phase, "version": self.version, "count": len(self.points) // 12,
+                "map_scans": self.registered.frames if self.registered else None,
+                "map_points": self.registered.count if self.registered else None,
+                "samples": self.samples, "saved_samples": self.saved_samples,
+                "path": self.path.copy(), "heading": self.heading,
+                "distance": round(self.distance, 2), "trajectory_incomplete": self.trajectory_incomplete}
+
+
+class Mapping:
+    """Own a single robot mapping session with one or two independent estimators."""
+
+    def __init__(self, node):
+        """Receive KISS snapshots and independent FAST-LIO registered scans."""
+        self.node = node
+        self.lock = threading.RLock()
+        self.worker = self.guard = self.directory = None
+        self.runs = {}
+        self.algorithm = KISS
+        self.default_lidar = read_config(CONFIG / "experiments/kiss_slam_robot.yaml")["lidar"]
+        self.lidar = self.default_lidar
+        self.root = Path(os.environ.get("D1_SLAM_DATA", Path(os.environ["SHARED_ROOT"]) / "d1_max_slam"))
+        self.workspace = Path(os.environ["D1_SLAM_WS"])
+        self.fast_available = self.fast_installed()
+        for name in (KISS, FAST):
+            node.create_subscription(Odometry, f"/{name}/odometry", partial(self.odometry, name), 100)
+        qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        node.create_subscription(PointCloud2, "/kiss_slam/map", partial(self.preview, KISS), qos)
+        node.create_subscription(PointCloud2, "/fast_lio/cloud_registered", partial(self.preview, FAST),
+                                 qos_profile_sensor_data)
+
+    @staticmethod
+    def fast_installed():
+        """Check both optional executables without importing the FAST-LIO driver."""
+        try:
+            return all(os.access(Path(get_package_prefix(package)) / "lib" / package / exe, os.X_OK)
+                       for package, exe in (("fast_lio", "fastlio_mapping"), ("d1_max_slam", "fast_lio_input")))
+        except PackageNotFoundError:
+            return False
+
+    def _receiver(self, name):
+        """Select a live mapper under the lock, freezing both FAST-LIO streams at stop."""
+        run = self.runs.get(name)
+        if not self.guard or not run:
+            return None
+        if run.phase in ("starting", "running") or (name == KISS and run.phase in ("saving", "save_error")):
+            return run
+        return None
+
+    def odometry(self, name, message):
+        """Append the pose only while the corresponding session accepts data."""
         with self.lock:
-            if self.phase in ("running", "save_error"):
-                self.finish()
-            elif self.phase == "starting" and self.proc and self.proc.poll() is None:
-                self.cancel()
+            run = self._receiver(name)
+            if run:
+                run.odometry(message)
+
+    def preview(self, name, message):
+        """Accumulate selected FAST-LIO scans or sample a complete KISS preview."""
+        with self.lock:
+            run = self._receiver(name)
+            if not run:
+                return
+            try:
+                points = run.registered.capture(message) if run.registered else preview_points(message, run.axes)
+            except OSError as error:
+                print(f"Cannot append FAST-LIO scan: {error}")
+                run.update_ready()
+                return
+            except (ValueError, TypeError) as error:
+                self.node.get_logger().warning(f"Skipping {name} point cloud: {error}", throttle_duration_sec=5.0)
+                return
+            if points:
+                run.points = points
+                run.version += 1
+                run.update_ready()
+
+    def cloud(self, name):
+        """Return the selected preview, defaulting to the first active estimator."""
+        with self.lock:
+            run = self.runs.get(name) if name else next(iter(self.runs.values()), None)
+            return run.points if run else b""
+
+    def start(self, lidar, algorithm=KISS):
+        """Validate a complete selection and launch both readers under one robot lock."""
+        names = select_algorithms(algorithm, lidar)
+        with self.lock:
+            self._reap()
+            topics = [f"/{name}/odometry" for name in names]
+            if FAST in names:
+                topics.append("/fast_lio/cloud_registered")
+            if self.guard or any(self.node.count_publishers(topic) for topic in topics):
+                raise ValueError("Mapping is already active.")
+            if FAST in names and not self.fast_available:
+                raise ValueError("FAST-LIO is not installed on this robot.")
+            guard = (self.workspace / "robot_mapping.lock").open("a")
+            runs = {}
+            try:
+                try:
+                    fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as error:
+                    raise ValueError("Mapping is already active.") from error
+                maps, logs = self.root / "maps", self.root / "logs"
+                maps.mkdir(parents=True, exist_ok=True)
+                logs.mkdir(parents=True, exist_ok=True)
+                directory = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d_%H%M%S_"), dir=maps))
+                runs = {name: Mapper(name, directory / name if len(names) > 1 else directory, lidar)
+                        for name in names}
+                for run in runs.values():
+                    run.launch(guard.fileno(), logs)
+            except Exception:
+                guard.close()
+                for run in runs.values():
+                    try:
+                        run.stop()
+                    finally:
+                        run.close()
+                raise
+            self.guard, self.directory, self.runs = guard, directory, runs
+            self.algorithm, self.lidar = algorithm, lidar
+
+    def _reap(self):
+        """Mark early exits and release the session lock once all children have exited."""
+        if not self.guard:
+            return
+        for run in self.runs.values():
+            if run.phase not in ("saving", "cancelling", "saved", "cancelled", "error") and run.proc.poll() is not None:
+                run.phase = "error"
+                run.close()
+        if all(run.phase in ("saved", "cancelled", "error") for run in self.runs.values()):
+            self.guard.close()
+            self.guard = None
+
+    def _phase(self):
+        """Summarize partial readiness and distinguish partial exports from success."""
+        states = {run.phase for run in self.runs.values()}
+        for phase in ("saving", "cancelling", "save_error", "running", "starting"):
+            if phase in states:
+                return phase
+        if "saved" in states:
+            return "saved" if len(states) == 1 else "partial"
+        return "error" if "error" in states else "idle"
+
+    def finish(self, cancel=False):
+        """Export each ready mapper once, or cancel only while no mapper is ready."""
+        with self.lock:
+            self._reap()
+            phase = self._phase()
+            if cancel and phase != "starting":
+                raise ValueError("Mapping is no longer waiting for the first pose.")
+            if not cancel and phase not in ("running", "save_error"):
+                raise ValueError("Mapping is not ready to save.")
+            targets = []
+            for run in self.runs.values():
+                if run.phase in ("starting", "running", "save_error"):
+                    run.phase = "cancelling" if run.phase == "starting" else "saving"
+                    targets.append(run)
+            self.worker = threading.Thread(target=self._finish_all, args=(targets,), name="save-mapping")
+            self.worker.start()
+
+    def _finish_all(self, targets):
+        """Request exports concurrently so one slow service cannot delay the other."""
+        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+            list(pool.map(self._finish_one, targets))
+
+    def _finish_one(self, run):
+        """Keep a failed mapper alive for retry without exporting its sibling twice."""
+        saving = run.phase == "saving"
+        try:
+            if saving:
+                run.export()
+            run.stop()
+            outcome = "saved" if saving else "cancelled"
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            print(f"{run.algorithm} export failed: {error}")
+            outcome = "save_error" if run.proc.poll() is None else "error"
+        with self.lock:
+            run.phase = outcome
+            if run.registered and outcome == "saved":
+                run.points = run.registered.preview.tobytes()
+                run.version += 1
+            if outcome != "save_error":
+                run.close()
+            self._reap()
+
+    def status(self):
+        """Publish one consistent session and separate preview metadata per algorithm."""
+        with self.lock:
+            self._reap()
+            return {"phase": self._phase(), "directory": self.directory.name if self.directory else None,
+                    "algorithm": self.algorithm, "lidar": self.lidar, "fast_available": self.fast_available,
+                    "outputs": {name: run.status() for name, run in self.runs.items()}}
+
+    def recording_context(self):
+        """Identify the map associated with the start of an independent sensor recording."""
+        with self.lock:
+            self._reap()
+            if self.guard:
+                return {"directory": self.directory.name, "algorithm": self.algorithm, "lidar": self.lidar}
+            return None
+
+    def close(self):
+        """Flush active sessions and release failed jobs when the server exits."""
+        with self.lock:
+            self._reap()
+            phase = self._phase()
+            if phase in ("running", "starting", "save_error"):
+                self.finish(cancel=phase == "starting")
         if self.worker:
             self.worker.join()
+        # A failed export normally stays live for a retry. Once the HTTP server
+        # has shut down there is no client left to control that process.
+        for run in self.runs.values():
+            if run.phase == "save_error":
+                try:
+                    run.stop()
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    print(f"Cannot stop {run.algorithm} on shutdown: {error}")
+                run.close()
+                run.phase = "error"
+        self._reap()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -240,8 +445,8 @@ class Handler(BaseHTTPRequestHandler):
         elif self.authorized():
             if self.path == "/status":
                 self.send_body({"motor": self.server.motor.status(), "map": self.server.mapping.status()})
-            elif self.path == "/cloud":
-                self.send_body(self.server.mapping.points, "application/octet-stream")
+            elif self.path in ("/cloud", "/cloud/kiss_slam", "/cloud/fast_lio"):
+                self.send_body(self.server.mapping.cloud(self.path[7:]), "application/octet-stream")
             else:
                 self.send_error(404)
 
@@ -258,15 +463,16 @@ class Handler(BaseHTTPRequestHandler):
                 raise TypeError("Expected a JSON object.")
             motor, mapping = self.server.motor, self.server.mapping
             if self.path == "/motor/start":
-                motor.start(form)
+                motor.start(form, mapping.recording_context())
             elif self.path == "/motor/mark":
                 motor.mark(form)
             elif self.path == "/motor/stop":
                 motor.stop()
             elif self.path == "/map/start":
-                mapping.start(form.get("lidar", mapping.default_lidar))
+                mode = form.get("algorithm", KISS)
+                mapping.start(form.get("lidar", mapping.default_lidar if mode == KISS else "front"), mode)
             elif self.path == "/map/cancel":
-                mapping.cancel()
+                mapping.finish(cancel=True)
             elif self.path == "/map/finish":
                 mapping.finish()
             else:

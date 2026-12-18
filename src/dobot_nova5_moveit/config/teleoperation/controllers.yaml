@@ -1,0 +1,4 @@
+nova5_group_controller:
+  ros__parameters:
+    # After resetting the simulator, resume from the new measured pose.
+    set_last_command_interface_value_as_state_on_activation: false

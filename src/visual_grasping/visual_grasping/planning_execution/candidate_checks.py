@@ -69,7 +69,7 @@ def grasp_options(candidates, target_center_m, observation, tool, config, *, rea
         pose = candidate.pose
         approach_axis = pose[:3, 2]
         if candidate.source == "preset":
-            # The human reviewed this exact object-relative TCP and approach.
+            # Preserve the object-relative TCP and approach selected during library creation.
             if candidate.approach_m is None or not 0.005 <= candidate.approach_m <= 0.3:
                 raise ValueError("The preset candidate lacks a valid approach distance.")
             if config.get("preset_symmetry") == "axial":

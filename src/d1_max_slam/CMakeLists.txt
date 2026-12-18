@@ -9,5 +9,6 @@ install(PROGRAMS d1_max_slam/simulation.py DESTINATION lib/${PROJECT_NAME} RENAM
 install(PROGRAMS d1_max_slam/lidar_fusion.py DESTINATION lib/${PROJECT_NAME} RENAME lidar_fusion)
 install(PROGRAMS d1_max_slam/static_lidar_tf.py DESTINATION lib/${PROJECT_NAME} RENAME static_lidar_tf)
 install(PROGRAMS d1_max_slam/algorithms/kiss/slam_node.py DESTINATION lib/${PROJECT_NAME} RENAME kiss_slam)
+install(PROGRAMS d1_max_slam/algorithms/fast_lio/input_node.py DESTINATION lib/${PROJECT_NAME} RENAME fast_lio_input)
 install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
 ament_package()

@@ -110,14 +110,38 @@ aside section + section { border-top: 1px solid var(--line); }
 .row { justify-content: space-between; }
 h2 { font-size: 14px; font-weight: 650; margin: 0; min-height: 24px; }
 h2 svg { color: #536681; }
-.badge {
-  background: #edf1f7;
-  color: #5d708a;
-  padding: 2px 7px;
-  font-size: 11px;
-  font-weight: 550;
-  border-radius: 6px;
+#algorithm {
+  display: grid;
+  grid-template-columns: 1.08fr .94fr 1fr;
+  border-radius: 10px;
+  background: #edf2f8;
+  padding: 4px;
+  gap: 2px;
+  margin: 12px 0 0;
 }
+#algorithm legend { position: absolute; clip-path: inset(50%); }
+#algorithm label { margin: 0; }
+#algorithm span {
+  display: grid;
+  place-items: center;
+  min-height: 36px;
+  border-radius: 7px;
+  color: #536681;
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+}
+#algorithm input:checked + span {
+  color: var(--blue);
+  background: white;
+  box-shadow: 0 1px 4px #183d7221;
+}
+#algorithm input:disabled + span, #lidar input:disabled + .mode { cursor: default; }
+#algorithm input:disabled:not(:checked) + span { opacity: .5; }
+#algorithm input:focus-visible + span { outline: 2px solid #699ef9; }
+#algorithmNote { line-height: 1.55; }
+#mapNote { white-space: pre-line; }
 fieldset {
   min-width: 0;
   margin: 16px 0 18px;
@@ -234,6 +258,13 @@ canvas:active { cursor: grabbing; }
 }
 .full { --safe-top: env(safe-area-inset-top); --safe-bottom: env(safe-area-inset-bottom); }
 .segments { left: 18px; }
+#previewChoice {
+  top: auto;
+  bottom: calc(42px + var(--safe-bottom, 0px));
+  left: 50%;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
 .tools { right: 18px; }
 .segments button, .tools button {
   padding: 0 12px;
@@ -351,6 +382,10 @@ input[type=checkbox] { width: 17px; height: 17px; margin: 0; }
   .statusbar span { gap: 5px; }
   .height { margin: 0; }
   .segments, .tools { padding: 3px; top: calc(12px + var(--safe-top, 0px)); }
+  #algorithm { margin-top: 8px; }
+  #algorithm span { min-height: 38px; }
+  #previewChoice { bottom: calc(34px + var(--safe-bottom, 0px)); }
+  #previewChoice button { padding-inline: 9px; }
   .segments { left: 12px; }
   .tools { right: 12px; }
   .zoom { top: auto; bottom: calc(35px + var(--safe-bottom, 0px)); }

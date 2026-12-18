@@ -1,20 +1,25 @@
 # 环境配置
 
-以下步骤适用于 Ubuntu 22.04 和 Python 3.10。安装 Python venv、离屏渲染和图形窗口所需的系统库。
+主环境在 Ubuntu 22.04、Python 3.10.12 和 MuJoCo 3.12.0 下验证。使用 ROS 2 Humble 时，用系统 Python 创建虚拟环境，以匹配预编译的 ROS 扩展。安装 Python venv、离屏渲染和图形窗口所需的系统库。
 
 ```bash
 sudo apt update
 sudo apt install python3-venv libegl1 libegl-mesa0 libgl1 libgl1-mesa-dri libglfw3
 ```
 
-在仓库根目录创建并加载 venv，然后安装 Python 依赖。
+在仓库根目录运行。已有主环境可跳过创建步骤，重新安装根依赖即可升级。已启动的 Python 进程在下次启动时加载新库。
 
 ```bash
-python3 -m venv .venv
+/usr/bin/python3 -m venv .venv
 source scripts/env.sh
 python -m pip install -r requirements.txt
 python -m pip check
+python -c 'import sys, mujoco as mj; print(sys.version.split()[0], mj.__version__, mj.mj_versionString())'
 ```
+
+最后两项分别是 Python 包和底层引擎的版本，均应为 `3.12.0`。使用 ROS 2 进行抓取时，按[配对评测说明](tasks/visual_grasping/benchmarks/paired.md#1-准备与核对清单)核对 ROS 插件实际加载的引擎。
+
+[轮足运动控制](tasks/rl_locomotion/README.md#第一次运行)共用根目录 `.venv`，在该环境中补装执行器和回放依赖。[双雷达 SLAM](tasks/d1_max_slam/simulation.md#准备模型和-python-环境)使用独立的 ROS 虚拟环境。两个模块都从[根依赖清单](../requirements.txt)读取 MuJoCo 版本。
 
 ## 生成与检查设备模型
 

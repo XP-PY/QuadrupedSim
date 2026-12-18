@@ -58,7 +58,7 @@ function draw() {
     ctx.fillStyle = colors[clamp(Math.floor((z+1)*2), 0, colors.length-1)];
     ctx.fillRect(x, y, size, size);
   }
-  const path = data?.map.path || [];
+  const path = preview()?.path || [];
   if (path.length) {
     ctx.beginPath();
     for (const p of path) ctx.lineTo(...project(...p));
@@ -69,7 +69,7 @@ function draw() {
     ctx.strokeStyle = '#ef6633';
     ctx.lineWidth = 2.5;
     ctx.stroke();
-    const [x,y] = project(...path.at(-1)), a = data.map.heading + yaw;
+    const [x,y] = project(...path.at(-1)), a = preview().heading + yaw;
     ctx.save();
     ctx.translate(x, y);
     ctx.rotate(-Math.atan2(Math.sin(a)*tilt, Math.cos(a)));
@@ -127,7 +127,7 @@ function fit() {
     top=Math.max(top,v);
   }
   for (let i=0; i<cloud.length; i+=3) include(cloud[i],cloud[i+1],cloud[i+2]);
-  for (const p of data?.map.path || []) include(...p);
+  for (const p of preview()?.path || []) include(...p);
   if (Number.isFinite(left)) {
     const u = (left+right)/2, v = (bottom+top)/(2*tilt);
     center = [cs*u + sn*v, cs*v - sn*u];
@@ -214,7 +214,7 @@ async function api(path, payload) {
   finally { clearTimeout(timer); }
   if (response.status === 401) throw Error('请打开包含 # 和有效访问凭证的完整链接');
   if (!response.ok) throw Error((await response.json()).error || '请求失败');
-  return path === 'cloud' ? new Float32Array(await response.arrayBuffer()) : response.json();
+  return path.startsWith('cloud/') ? new Float32Array(await response.arrayBuffer()) : response.json();
 }
 const clock = seconds => String(Math.floor(seconds/60)).padStart(2,'0')+':'+String(seconds%60).padStart(2,'0');
 function button(id, label, stop, disabled) {
@@ -223,40 +223,101 @@ function button(id, label, stop, disabled) {
   b.querySelector('span').textContent = label;
   b.disabled = disabled || busy || !online;
 }
+const algorithms = {kiss_slam:'KISS-SLAM', fast_lio:'FAST-LIO', compare:'双算法对比'};
+const states = {
+  idle:'待开始', starting:'等待首帧', cancelling:'正在取消', running:'建图中', saving:'保存中',
+  saved:'地图已保存', error:'建图异常', save_error:'保存失败', partial:'部分已保存', cancelled:'已取消'
+};
+let view = 'kiss_slam', kissLidar;
+const choice = id => $(id).querySelector(':checked')?.value;
+const preview = () => data?.map.outputs[view];
+function select(id, value) {
+  for (const input of $(id).elements) input.checked = input.value === value;
+}
+$('algorithm').onchange = () => {
+  select('lidar', choice('algorithm') === 'kiss_slam' ? kissLidar : 'front');
+  render();
+};
+$('lidar').onchange = () => {kissLidar = choice('lidar');};
+for (const b of $('previewChoice').querySelectorAll('button')) {
+  b.onclick = () => {
+    if (view === b.dataset.view) return;
+    view = b.dataset.view;
+    cloud = new Float32Array();
+    version = -1;
+    // Preserve manual zoom and pan when switching between the two maps.
+    if (autoFit) fit();
+    render();
+    refresh();
+  };
+}
 function renderMapping(map) {
   const running = ['running','save_error'].includes(map.phase);
   const starting = map.phase === 'starting';
   const pending = ['cancelling','saving'].includes(map.phase);
   const locked = running || starting || pending;
   const names = {front:'前置雷达', dual:'前后双雷达'};
-  const modes = $('lidar');
-  // Keep an unsubmitted choice through polling, but mirror any session started on another phone.
-  if (locked || !modes.querySelector(':checked')) {
-    for (const input of modes.elements) input.checked = input.value === map.lidar;
+  const outputs = Object.entries(map.outputs);
+  // Mirror a running session on every phone, preserving unsubmitted choices otherwise.
+  if (locked || !choice('algorithm')) {
+    select('algorithm', map.algorithm);
+    select('lidar', map.lidar);
+    if (!kissLidar || map.algorithm === 'kiss_slam') kissLidar = map.lidar;
   }
-  modes.disabled = locked || busy || !online;
-  $('source').textContent = locked || map.phase === 'saved' ? names[map.lidar] : '';
-  $('mapState').className = {
+  $('algorithm').disabled = locked || busy || !online;
+  for (const option of $('algorithm').elements) {
+    option.disabled = option.value !== 'kiss_slam' && !map.fast_available;
+  }
+  const mode = choice('algorithm'), frontOnly = mode !== 'kiss_slam';
+  $('lidar').disabled = locked || busy || !online || frontOnly;
+  $('frontDetail').textContent = frontOnly ? '前置 AIRY 与内置 IMU' : '仅使用前置 AIRY';
+  $('algorithmNote').textContent = !map.fast_available ? '板端未安装 FAST-LIO，当前可使用 KISS-SLAM。' :
+    mode === 'compare' ? '两套算法共用前置雷达，分别保存地图和轨迹。请静止等待 IMU 初始化。' :
+    mode === 'fast_lio' ? '使用前置雷达与内置 IMU，初始化时请保持静止。' : '';
+  $('algorithmNote').hidden = !$('algorithmNote').textContent;
+  $('previewChoice').hidden = outputs.length < 2 || map.phase === 'idle';
+  for (const b of $('previewChoice').querySelectorAll('button')) {
+    b.setAttribute('aria-pressed', b.dataset.view === view);
+  }
+  const selected = preview();
+  $('source').textContent = selected && map.phase !== 'idle' ? algorithms[view]+' · '+names[map.lidar] : '';
+  const waiting = outputs.some(([,out]) => out.phase === 'starting');
+  const failed = outputs.some(([,out]) => out.phase === 'error');
+  $('mapState').className = failed ? 'error' : waiting ? 'wait' : {
     starting:'wait', cancelling:'wait', running:'live', saving:'wait',
-    saved:'live', error:'error', save_error:'error'
+    saved:'live', error:'error', save_error:'error', partial:'error'
   }[map.phase] || '';
-  $('mapState').textContent = {
-    idle:'待开始', starting:'等待首帧', cancelling:'正在取消', running:'建图中', saving:'保存中',
-    saved:'地图已保存', error:'建图异常', save_error:'保存失败，仍在建图'
-  }[map.phase];
-  $('points').textContent = map.count ? map.count.toLocaleString() : '—';
-  $('length').textContent = map.path.length ? map.distance.toFixed(2)+' m' : '—';
-  $('mapNote').hidden = map.phase !== 'saved' || !map.directory;
-  $('mapNote').textContent = 'maps/' + map.directory;
+  $('mapState').textContent = running && waiting ? '部分就绪' :
+    running && failed ? '部分异常' : states[map.phase];
+  $('points').textContent = selected?.count ? selected.count.toLocaleString() : '—';
+  $('length').textContent = selected?.path.length ? selected.distance.toFixed(2)+' m' : '—';
+  const notes = [];
+  if (outputs.length > 1 && map.phase !== 'idle') {
+    for (const [name,out] of outputs) {
+      const frames = out.saved_samples == null ? '收到 '+out.samples : '已写入 '+out.saved_samples;
+      notes.push(algorithms[name]+' · '+states[out.phase]+' · '+frames+' 帧里程计');
+    }
+  }
+  if (failed) notes.push('建图进程异常，请检查板端日志。');
+  for (const [name,out] of outputs) {
+    if (out.map_scans) notes.push('FAST-LIO 地图 · '+out.map_scans+' 帧 · '+out.map_points.toLocaleString()+' 点');
+    if (out.trajectory_incomplete) notes.push(algorithms[name]+' 轨迹文件异常，请检查存储空间。');
+  }
+  if (map.phase === 'save_error') notes.push('请检查存储空间后重试。已保存的地图不会重复写入。');
+  if (outputs.some(([,out]) => out.phase === 'saved')) notes.push('maps/'+map.directory);
+  $('mapNote').hidden = !notes.length;
+  $('mapNote').textContent = notes.join('\n');
   const gesture = pressed('top') ? '拖动平移' : '拖动旋转';
   const zoomHint = matchMedia('(pointer: coarse)').matches ? '双指缩放' : '滚轮缩放';
   $('hint').textContent = cloud.length ? gesture+' · '+zoomHint :
-    starting ? (map.lidar === 'dual' ? '等待前后雷达配对' : '等待前置雷达点云') : '等待地图点云';
+    selected?.phase === 'starting' ? (view === 'fast_lio' ? '等待前置雷达与 IMU 初始化' :
+      map.lidar === 'dual' ? '等待前后雷达配对' : '等待前置雷达点云') : '等待地图点云';
   const label = {
-    starting:'取消等待', cancelling:'正在取消…', running:'停止并保存地图',
+    starting:'取消等待', cancelling:'正在取消…', running: waiting || failed ? '停止并保存就绪地图' :
+      outputs.length > 1 ? '停止并保存两张地图' : '停止并保存地图',
     saving:'正在保存…', save_error:'重新保存并停止'
-  }[map.phase] || '开始建图';
-  button('mapping', label, running || starting, pending || !modes.querySelector(':checked'));
+  }[map.phase] || (mode === 'compare' ? '开始双算法建图' : '开始建图');
+  button('mapping', label, running || starting, pending || !choice('lidar') || (!map.fast_available && frontOnly));
 }
 function render() {
   $('link').classList.toggle('live',online);
@@ -298,13 +359,20 @@ async function refresh() {
     const next=await api('status');
     if (id!==pollId) return;
     online=true;
+    if (data?.map.directory !== next.map.directory || !next.map.outputs[view]) {
+      view = Object.keys(next.map.outputs)[0] || 'kiss_slam';
+      cloud = new Float32Array();
+      autoFit = true;
+    }
     data=next;
     render();
-    if (data.map.version !== version) {
-      const points=data.map.count ? await api('cloud') : new Float32Array();
+    const current = preview();
+    const revision = [data.map.directory, view, current?.version].join('/');
+    if (revision !== version) {
+      const points=current?.count ? await api('cloud/'+view) : new Float32Array();
       if (id!==pollId) return;
       cloud=points;
-      version=data.map.version;
+      version=revision;
       if (!cloud.length || autoFit) fit();
     }
   } catch (error) {
@@ -327,7 +395,7 @@ $('mapping').onclick = () => {
   const phase = data.map.phase;
   if (phase === 'starting') return act('map/cancel');
   if (phase === 'running' || phase === 'save_error') return act('map/finish');
-  act('map/start', {lidar:$('lidar').querySelector(':checked').value});
+  act('map/start', {algorithm:choice('algorithm'), lidar:choice('lidar')});
 };
 $('motor').onclick = () => {
   if (data.motor.phase==='recording') return act('motor/stop');
@@ -352,10 +420,19 @@ for (const action of ['静止','起步','直行','左转','右转','减速','停
 $('review').onclick = () => {
   const m=data.motor, r=m.result, q=r.quality;
   const line = s => s.count+' 帧 · '+(s.hz ?? '—')+' Hz · 最大间隔 '+(s.max_gap_ms?.toFixed(1) ?? '—')+' ms';
+  const mapping = r.mapping_at_start, counts = r.topic_counts;
+  const slam = mapping ? [algorithms[mapping.algorithm]+' · maps/'+mapping.directory] : [];
+  for (const name of ['kiss_slam','fast_lio']) {
+    const samples = counts['/'+name+'/odometry'];
+    if (samples || mapping?.algorithm === name || mapping?.algorithm === 'compare') {
+      slam.push(algorithms[name]+' 里程计  '+(samples || 0)+' 帧');
+    }
+  }
   const outcome={no_feedback:'无反馈，需排查',feedback_only:'仅反馈，不能拟合目标响应',
     partial:'轴或字段不完整',review_motion:'需结合运动片段复核目标与反馈'}[q.usable_for];
   $('summary').textContent = [
-    m.trial, '合包 · '+r.duration_s.toFixed(2)+' 秒', '目标  '+line(r.echo_stats), '反馈  '+line(r.state_stats),
+    m.trial, '合包 · '+r.duration_s.toFixed(2)+' 秒', ...slam,
+    '目标  '+line(r.echo_stats), '反馈  '+line(r.state_stats),
     q.axes_match_16?'16 轴名称匹配':'关节名称或数量异常',
     '共同覆盖  '+(q.overlap_s ? q.overlap_s.map(x=>x.toFixed(2)).join(' – ')+' 秒' : '无'),
     '缺失话题  '+(r.missing_topics.join('、') || '无'),

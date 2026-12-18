@@ -1,33 +1,42 @@
 # D1 Max 双雷达仿真
 
-`d1_max_slam` 发布与实机同名的前后 Airy 点云和 IMU 测量。MuJoCo-LiDAR 提供 96 × 900 条射线的方向，MuJoCo 3.3.7 计算交点。每颗雷达默认以 10 Hz 输出带逐点时间的 XYZ，扫描期间机身的平移和旋转会改变回波。两颗 IMU 以 200 Hz 输出角速度和比力，与点云使用同一个仿真时钟。噪声和时序参数是教学实验的假设值，尚未用实机录包标定。[场景说明](../../scenes/d1_max_slam/README.md) · [Airy-96 扫描模板](https://github.com/discoverse-dev/MuJoCo-LiDAR/blob/v0.3.5/src/mujoco_lidar/scan_gen.py#L267-L278)
+`d1_max_slam` 发布与实机同名的前后 Airy 点云和 IMU 测量。MuJoCo-LiDAR 提供 96 × 900 条射线的方向，MuJoCo 3.12.0 计算交点。每颗雷达默认以 10 Hz 输出带逐点时间的 XYZ，扫描期间机身的平移和旋转会改变回波。两颗 IMU 以 200 Hz 输出角速度和比力，与点云使用同一个仿真时钟。噪声和时序参数是教学实验的假设值，尚未用实机录包标定。[场景说明](../../scenes/d1_max_slam/README.md) · [Airy-96 扫描模板](https://github.com/discoverse-dev/MuJoCo-LiDAR/blob/v0.3.5/src/mujoco_lidar/scan_gen.py#L267-L278)
 
 ## 准备模型和 Python 环境
 
-从仓库根目录运行。使用与 ROS 2 匹配的系统 Python。两套环境使用相同的 Airy 模型和上游 KISS 算法。
+[SLAM 依赖](../../../src/d1_max_slam/requirements.txt)引用[根依赖](../../../requirements.txt)，与主项目共用 MuJoCo 3.12.0 和模型构建依赖。SLAM 继续使用独立虚拟环境，以便加载系统 ROS 2 包和对应的算法依赖。
+
+从仓库根目录运行。使用与 ROS 2 匹配的系统 Python。两套环境使用相同的 Airy 模型和上游 KISS 算法。[FAST-LIO](fast_lio/README.md) 的构建和回放在 Humble 上验证。
 
 | 系统 | ROS 2 | Python | SciPy |
 | --- | --- | --- | --- |
 | Ubuntu 22.04 | Humble | 3.10 | 1.15.3 |
 | Ubuntu 24.04 | Jazzy | 3.12 | 1.17.1 |
 
-先在新终端加载对应版本的 ROS 2。下例使用 Humble，Jazzy 使用 `source /opt/ros/jazzy/setup.bash`。首次安装时为 SLAM 创建独立虚拟环境，已有的视觉抓取环境可以保留。
+先在新终端加载对应版本的 ROS 2。下例使用 Humble，Jazzy 使用 `source /opt/ros/jazzy/setup.bash`。已有 SLAM 环境可跳过创建虚拟环境的命令。升级时先停止旧仿真，重新安装依赖并[重新构建 ROS 2 包](#构建和运行)，让启动入口使用更新后的雷达和 IMU 代码。
 
 ```bash
 source /opt/ros/humble/setup.bash
 export SHARED_ROOT="${SHARED_ROOT:-$(dirname "$PWD")}"
 /usr/bin/python3 -m venv --system-site-packages "$SHARED_ROOT/.cache/quadrupedsim/d1_max_slam/$ROS_DISTRO/venv"
 source scripts/d1_max_slam/env.sh --local
-python -m pip install -r requirements.txt -r src/d1_max_slam/requirements.txt
+"$D1_SLAM_WS/venv/bin/python" -m pip install -r src/d1_max_slam/requirements.txt
+python -m pip check
+python -c 'import mujoco as mj; print(mj.__version__, mj.mj_versionString()); assert mj.__version__ == mj.mj_versionString() == "3.12.0"'
+```
+
+已生成带 `F_AIRY_LINK` 和 `R_AIRY_LINK` 的 29 连杆模型时，可直接复用。若 `sim/robots/d1_max/manifest.json` 中的 `link_count` 为 17，或尚未生成模型，请执行以下步骤。
+
+```bash
 python scripts/d1_max/download_urdf.py
 python scripts/d1_max/build_d1_model.py
 ```
 
-后续每个仿真终端运行 `source scripts/d1_max_slam/env.sh --local`。脚本沿用已加载的 ROS 2 版本，未指定时优先查找 Jazzy，再查找 Humble。`D1_SLAM_WS` 指向按发行版区分的缓存目录。脚本自动加载其中的虚拟环境、KISS-ICP 和 SLAM 构建结果，兼容早期项目的 `.venv` 和 Jazzy 安装目录。
+后续每个仿真终端运行 `source scripts/d1_max_slam/env.sh --local`。脚本沿用已加载的 ROS 2 版本，未指定时优先查找 Jazzy，再查找 Humble。`D1_SLAM_WS` 指向按发行版区分的缓存目录。脚本自动加载其中的虚拟环境、已安装的 KISS-ICP、FAST-LIO 和 SLAM 构建结果，兼容早期项目的 `.venv` 和 Jazzy 安装目录。
 
 `--local` 在 Humble 下设置 `ROS_LOCALHOST_ONLY=1`，在 Jazzy 下设置 `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`。连接实机或使用自定义发现设置时在新终端省略 `--local`，按实机设置网络和通信域。
 
-检查 `sim/robots/d1_max/manifest.json` 中的 `link_count`。已生成带 `F_AIRY_LINK` 和 `R_AIRY_LINK` 的 29 连杆模型时可跳过下载和构建模型两步。
+对比历史实验时记录 MuJoCo 版本。同一轨迹在不同引擎版本下可能出现少量射线命中和量程差异，建议分目录保存新旧评测结果。
 
 手动驾驶和自动回放共用 [d1_max_lidar.yaml](../../../sim/robots/d1_max/d1_max_lidar.yaml) 中的 `scan_hz`。`ray_chunks_per_lidar` 默认将每颗 Airy 的 86,400 条射线分成 4 组并行计算，再按方位列顺序拼回。两颗雷达用同一个消息头时间戳配对。自动回放在创建发布者后预留 0.5 秒给 ROS 2 建立订阅，再按仿真时间依次发布，不改变采样时间戳。录包时仍应先启动录制并在结束后核对帧数。手动驾驶优先响应当前速度指令。
 

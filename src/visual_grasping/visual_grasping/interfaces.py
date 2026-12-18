@@ -67,11 +67,13 @@ class TargetQuery:
         text: Natural-language description of the target, if supplied.
         pixel_uv: Target point as an original image (column, row) pair, if supplied.
         box_xyxy: Target box as (left, top, right, bottom) pixel edges in the source image.
+        fallback_text: Optional alternative phrase for the same instance on a text miss.
     """
 
     text: str | None = None
     pixel_uv: tuple[int, int] | None = None
     box_xyxy: tuple[int, int, int, int] | None = None
+    fallback_text: str | None = None
 
 
 @dataclass(frozen=True)

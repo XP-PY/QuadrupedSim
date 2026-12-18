@@ -47,14 +47,15 @@ class ToolAssembly:
                          "polycoef": coefficients[joint.get("name")].tolist()}
             self.frames.append((name, parent, local, drive))
             for geom in body.findall("geom"):
+                # The adjustable camera bracket moves within the gripper link.
+                frame = np.eye(4)
+                frame[:3, 3] = numbers(geom, "pos", "0 0 0")
+                angles = numbers(geom, "euler", "0 0 0")
+                frame[:3, :3] = Rotation.from_euler("XYZ", angles).as_matrix()
                 if geom.get("type") == "mesh":
-                    self.meshes.append((name, geom.get("name"), assets[geom.get("mesh")],
+                    self.meshes.append((name, geom.get("name"), frame, assets[geom.get("mesh")],
                                         numbers(geom, "rgba", "1 1 1 1").tolist()))
                 elif geom.get("type") == "box":
-                    frame = np.eye(4)
-                    frame[:3, 3] = numbers(geom, "pos", "0 0 0")
-                    angles = numbers(geom, "euler", "0 0 0")
-                    frame[:3, :3] = Rotation.from_euler("XYZ", angles).as_matrix()
                     self.boxes.append((name, frame, 2 * numbers(geom, "size", "")))
             for child in body.findall("body"):
                 add(child, name)
@@ -69,9 +70,9 @@ class ToolAssembly:
         scene = trimesh.Scene()
         for name, parent, local, drive in self.frames:
             scene.graph.update(frame_to=name, frame_from=parent, matrix=local, metadata=drive)
-        for parent, name, path, rgba in self.meshes:
+        for parent, name, frame, path, rgba in self.meshes:
             mesh = trimesh.load_mesh(path).smooth_shaded
-            scene.add_geometry(mesh, node_name=name, geom_name=name, parent_node_name=parent,
+            scene.add_geometry(mesh, node_name=name, geom_name=name, parent_node_name=parent, transform=frame,
                                metadata={"rgba": rgba})
         return scene.export(file_type="glb", include_normals=True)
 

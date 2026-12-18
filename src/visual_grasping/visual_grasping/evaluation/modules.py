@@ -27,24 +27,18 @@ from .replay import comparison, viewer
 CONFIG = Path("src/visual_grasping/config")
 
 
-def selection_probe(selector, observation, text, truth, path):
+def selection_probe(selector, observation, query, truth, path):
     """Score a text-only query without passing the instance mask to the selector."""
     start = monotonic()
-    try:
-        mask = selector.select(observation, TargetQuery(text=text)).image_mask
-        outcome = "unique"
-    except RuntimeError as exc:
-        if str(exc).startswith("SAM 3 found no object"):
-            outcome = "miss"
-        elif str(exc).startswith("SAM 3 found multiple"):
-            outcome = "ambiguous"
-        else:
-            raise
-        mask = np.empty((0, 0), dtype=bool)
+    phrase, ranked = selector.match(observation, query)
+    outcome = "highest_score" if len(ranked) > 1 else "unique" if ranked else "miss"
+    mask = ranked[0][1] if ranked else np.empty((0, 0), dtype=bool)
     elapsed = monotonic() - start
     metrics = mask_metrics(mask, truth)
     comparison(observation.rgb, observation.depth_m, mask, truth, path)
-    return {"selection": outcome, "selection_seconds": elapsed, **metrics}
+    return {"selection": outcome, "selection_seconds": elapsed, "matching_masks": len(ranked),
+            "effective_text": phrase, "retried": phrase != query.text.strip(),
+            "selection_score": ranked[0][0] if ranked else None, **metrics}
 
 
 def geometry_probe(generator, config, tool, observation, truth):
@@ -94,12 +88,12 @@ def probe_layout(spec, layout, placements, camera, routes, directory, selection_
             for name, item in spec["layouts"][layout].items():
                 if "query" not in item:
                     continue
-                text = item["query"]["text"]
+                query = TargetQuery(text=item["query"]["text"], fallback_text=item["query"].get("fallback_text"))
                 image = directory / f"{name}_{repeat:03d}.png"
                 info = {"scene": spec["name"], "layout": layout, "repeat": repeat, "target": name,
-                        "text": text, "drift_mm": drift, "camera_model": camera}
+                        "text": query.text, "drift_mm": drift, "camera_model": camera}
                 try:
-                    info.update(selection_probe(selector, observation, text, masks[name], image))
+                    info.update(selection_probe(selector, observation, query, masks[name], image))
                 except RuntimeError as error:
                     info["selection_error"] = str(error)
                 if not selection_only:

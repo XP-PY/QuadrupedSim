@@ -6,6 +6,8 @@
 
 在已构建 [D1 Max 实机环境](kiss/kiss_slam.md#实机在线建图) 的仓库根目录启动。需要 ROS 2 Humble、`ros2 bag`、SQLite3 存储插件、`rosbag2_py` 和已有的 Python 依赖。用手机所在可信局域网可访问的板载地址替换环境变量 `ROBOT_LAN_IP`。
 
+如需 FAST-LIO 或双算法对比，先[重新构建项目包并安装 FAST-LIO](fast_lio/README.md#安装和构建)，再核对[前置雷达与 IMU 的外参、时钟和 QoS](fast_lio/README.md#实机前置检查)。仓库中的实机 IMU 外参仍是初值。网页启动时检查 FAST-LIO 和输入节点，缺少任一可执行文件时只开放 KISS-SLAM。安装或更新后重启网页服务。
+
 ```bash
 bash scripts/d1_max_slam/robot_web.sh --bind "${ROBOT_LAN_IP:?}" --port 8765
 ```
@@ -40,16 +42,35 @@ ros2 interface show robot_common_interface/msg/ControlServerMcState
 
 ## 手机操作
 
-### 选择雷达并建图
+### 选择算法和雷达
 
-在「三维建图」中选择输入，再点「开始建图」。默认使用[实机配置](../../../src/d1_max_slam/config/experiments/kiss_slam_robot.yaml)中的前后双雷达。选择只写入本次地图目录的 `experiment.yaml`，不改默认配置。
+在「三维建图」中选择算法和输入。首次打开默认使用 KISS-SLAM 和[实机配置](../../../src/d1_max_slam/config/experiments/kiss_slam_robot.yaml)中的前后双雷达。选择只写入本次地图目录，不改默认配置。
 
-| 选项 | 建图输入 |
+| 算法 | 建图输入 |
 | --- | --- |
-| 前置雷达 | 只使用 `/front_lidar`，无需等待后雷达。 |
-| 前后双雷达 | 用[模型外参](kiss/kiss_slam.md#实机雷达静态-tf)把两路点云变换到 `base_link`，按消息头时间在 1 ms 内配对融合。 |
+| KISS-SLAM | 「前置雷达」只使用 `/front_lidar`。「前后双雷达」用[模型外参](kiss/kiss_slam.md#实机雷达静态-tf)把两路点云变换到 `base_link`，按消息头时间在 1 ms 内配对融合。 |
+| FAST-LIO | 固定使用 `/front_lidar` 和 `/front_lidar/imu`，初始化时保持静止。 |
+| 双算法对比 | 两套算法同时订阅同一路前置点云，FAST-LIO 额外使用前置雷达内置 IMU。 |
 
-等待首帧时可点「取消等待」重新选择。开始建图后，预览区显示实际使用的雷达、点云和机身轨迹。切换「三维」和「俯视」只改变显示方式。需要更换雷达时，先点「停止并保存地图」，等「地图已保存」出现后再启动下一次建图。
+点「开始建图」后，算法和雷达选择锁定。等待首帧时可点「取消等待」。更换算法或雷达前，先停止并保存。单算法结果直接写入 `$SHARED_ROOT/d1_max_slam/maps/<会话目录>/`。可用 `D1_SLAM_DATA` 覆盖 `$SHARED_ROOT/d1_max_slam`。
+
+### 双算法对比
+
+1. 保持机身静止，选「双算法对比」，点「开始双算法建图」。等 KISS-SLAM 和 FAST-LIO 都显示「建图中」再出发。「部分就绪」表示仍有一路在初始化。若长期等待，检查前置点云、逐点时间和 IMU。
+2. 如需离线回放，两路就绪后再点「采集电机数据」。采集启动时会查找两路里程计，并把关联的地图目录名、算法和雷达选择写入 `motor_notes.yaml` 的 `mapping_at_start`。仅建图不会自动录制原始消息。
+3. 在点云下方点选 KISS-SLAM 或 FAST-LIO，切换预览、轨迹和统计。切换不影响后台运行。预览最多显示 10 万点，更新周期和采样密度因算法而异。首次在板端测试建议先走一段短路线，观察内存、录包空间和数据间隔。
+4. 停车后保留一段静止数据。如已录包，点「停止采集」，再点「停止并保存两张地图」。确认两路均显示「地图已保存」。只有一路就绪时，可选择「停止并保存就绪地图」，另一路结束等待。保存失败可重试，已保存的一路不会重复写入。
+
+双算法对比时，建图按钮下方显示各算法已收到的里程计帧数，保存后显示各自 `odometry.tum` 的实际帧数。FAST-LIO 单独建图和双算法对比均使用[独立的配准帧写入器](fast_lio/README.md#网页建图与保存)。下方的 FAST-LIO 地图帧数和点数对应实际累计的地图，预览采样不影响导出。「查看采集报告」显示录包中的里程计帧数。建图和录包的起止时间可能不同。
+
+在网页显示的同一会话目录下检查以下两个子目录。每个子目录都包含本次 `experiment.yaml` 和算法参数快照。
+
+| 子目录 | 主要文件 |
+| --- | --- |
+| `kiss_slam/` | `map.ply`、里程计 `odometry.tum`、优化轨迹 `trajectory.tum`、位姿图 `graph.g2o` |
+| `fast_lio/` | 按秒采样的配准点云 `map.pcd`、每帧时间戳和点数 `scans.txt`、原始位姿轨迹 `odometry.tum` |
+
+两套算法初始化时间可能不同。比较前端里程计时，取两个 `odometry.tum` 的共同时间段，并将 KISS 的机身位姿与 FAST-LIO 的 IMU 位姿转换到同一参考点和坐标系。网页只调整 FAST-LIO 的预览朝向，导出文件保持各自的坐标系。
 
 ### 采集电机数据
 
@@ -73,7 +94,7 @@ ros2 interface show robot_common_interface/msg/ControlServerMcState
 | `JointSensor.txt`、`ControlServerMcState.txt` | 可用时保存本机的自定义接口定义。 |
 | `recorder.log` | 录制期间的订阅、存储和异常信息。 |
 
-默认话题包括 `/front_lidar`、`/rear_lidar`、两路雷达 IMU、`/tf`、`/tf_static`、`/joint_shm_controller/{joint_cmd_echo,joint_states,joint_sensor}`、`/imu_shm_publisher/imu_central`、`/robot_control_server/mc_state`、`/odom/mc_odom` 和 `/battery_controller/battery_all`。未发现汇总电池发布者时追加两路电池话题。采集开始时已发布的 `/kiss_slam/odometry` 和 `/d1_max_slam/ground_truth` 也会录制。运控或算法里程计不能当作独立真值。
+默认话题包括 `/front_lidar`、`/rear_lidar`、两路雷达 IMU、`/tf`、`/tf_static`、`/joint_shm_controller/{joint_cmd_echo,joint_states,joint_sensor}`、`/imu_shm_publisher/imu_central`、`/robot_control_server/mc_state`、`/odom/mc_odom` 和 `/battery_controller/battery_all`。未发现汇总电池发布者时追加两路电池话题。采集开始时已发布的 `/kiss_slam/odometry`、`/fast_lio/odometry` 和 `/d1_max_slam/ground_truth` 也会录制。运控或算法里程计不能当作独立真值。
 
 ## 复核与交接
 

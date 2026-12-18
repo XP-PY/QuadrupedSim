@@ -19,6 +19,7 @@ from visual_grasping.perception.target_tracking.symmetry import equivalent_pose
 from visual_grasping.planning_execution.candidate_checks import foreground_clear, lowest_finger_z
 from visual_grasping.planning_execution.executor import RosActions
 from visual_grasping.planning_execution.planner import FLANGE, TARGET, MoveItPlanner, collision_box, translated
+from visual_grasping.planning_execution.target_mesh import TargetMesh
 
 
 @dataclass(frozen=True)
@@ -30,27 +31,52 @@ class Pick:
         pregrasp: 4 x 4 TCP pose at the start of Cartesian insertion.
         center_m: XYZ center of the observed target box in meters.
         size_m: Axis-aligned box lengths along XYZ in meters.
+        mesh: Registered CAD geometry, or None for a depth-only target.
     """
 
     candidate: GraspCandidate
     pregrasp: np.ndarray
     center_m: np.ndarray
     size_m: np.ndarray
+    mesh: TargetMesh | None = None
 
     def moved(self, delta, stamp_ns):
         """Apply motion relative to the original observation exactly once."""
         grasp = replace(self.candidate, pose=delta @ self.candidate.pose, stamp_ns=stamp_ns)
         return Pick(grasp, delta @ self.pregrasp,
                     delta[:3, :3] @ self.center_m + delta[:3, 3],
-                    np.abs(delta[:3, :3]) @ self.size_m)
+                    np.abs(delta[:3, :3]) @ self.size_m,
+                    self.mesh.moved(delta) if self.mesh is not None else None)
 
     def world_object(self, frame):
-        """Return an updated collision box for the target."""
+        """Return the tracked mesh or the estimated box in the planning frame."""
+        if self.mesh is not None:
+            return self.mesh.world_object(frame)
         return collision_box(TARGET, frame, self.size_m, translated(self.center_m))
 
 
 class PauseApproach(RuntimeError):
     """Interrupt the current arm action until observations are usable again."""
+
+
+class RejectedPick(RuntimeError):
+    """Carry an accepted tracking estimate and the reason the current grasp failed."""
+
+    def __init__(self, pick, reason, message):
+        """Keep the latest corrected pose, distinct from the unchanged library seed."""
+        super().__init__(message)
+        self.pick = pick
+        self.reason = reason
+
+
+class ClearanceError(RejectedPick):
+    """Reject a tracked pick before descent without treating tracking loss as a retry."""
+
+    def __init__(self, pick, height):
+        """Retain the rejected pick and its minimum estimated finger height in meters."""
+        super().__init__(pick, "support" if height < .002 else "foreground",
+                         "Corrected grasp lacks support or foreground clearance.")
+        self.height = float(height)
 
 
 def pose_error(first, second):
@@ -79,7 +105,11 @@ class Feedback:
         log["initial_status"] = asdict(tracker.last_status)
 
     def sample(self, phase):
-        """Consume one new RGB-D frame and refuse untrusted or excessive corrections."""
+        """Apply a fresh estimate and log the TCP correction relative to the seed.
+
+        A large finite correction is diagnostic only. The active controller
+        checks the corrected goal against its current trajectory and tolerances.
+        """
         clock = self.camera.node.get_clock()
         # Reserve the previous inference time for the next update. A fixed queue
         # cutoff can starve the controller when the viewer delays camera delivery.
@@ -129,9 +159,10 @@ class Feedback:
         record["motion_from_seed"] = delta.tolist()
         corrected = self.pick.moved(delta, self.stamp)
         distance, angle = pose_error(self.pick.candidate.pose, corrected.candidate.pose)
-        record.update(translation_m=distance, rotation_deg=angle, center_m=corrected.center_m.tolist())
-        if distance > self.limits["max_translation_m"] or angle > self.limits["max_rotation_deg"]:
-            raise RuntimeError(f"Grasp motion exceeds limits ({distance:.4f} m, {angle:.1f} deg).")
+        record.update(
+            translation_m=distance, rotation_deg=angle, center_m=corrected.center_m.tolist(),
+            over_limit=distance > self.limits["max_translation_m"] or angle > self.limits["max_rotation_deg"],
+        )
         return corrected
 
     def stationary(self, phase):
@@ -172,6 +203,7 @@ class Approach:
         report: Mutable diagnostics for this attempt.
         stage: Callback to record a state transition.
         finish: Plan insertion and transfer from a fresh measured state.
+        reselect: Optional live CAD fallback called after the controller has stopped.
     """
 
     planner: MoveItPlanner
@@ -186,6 +218,7 @@ class Approach:
     report: dict
     stage: Callable
     finish: Callable
+    reselect: Callable | None = None
 
     def measured_tcp(self):
         """Return the most recent measured TCP transform in the planning frame."""
@@ -196,17 +229,18 @@ class Approach:
         """Reject a corrected pick that would hit the table or observed background."""
         pose = current.candidate.pose
         support = self.config["support_z_m"]
-        if (lowest_finger_z(pose, self.opening, self.tool) < support + 0.002 or
+        height = lowest_finger_z(pose, self.opening, self.tool) - support
+        if (height < 0.002 or
                 not foreground_clear(self.background, pose, current.pregrasp,
                                      self.tool, support, self.opening)):
-            raise RuntimeError("Corrected grasp lacks support or foreground clearance.")
+            raise ClearanceError(current, height)
 
     def complete(self, feedback, current):
         """Revalidate the remaining path and execute it, or return None on target drift."""
         self.check_clearance(current)
-        box = current.world_object(self.planner.frame)
-        self.planner.apply(objects=[box])
-        descend, carry = self.finish(current, box)
+        target = current.world_object(self.planner.frame)
+        self.planner.apply(objects=[target])
+        descend, carry = self.finish(current, target)
         final = feedback.stationary("verify")
         if not feedback.aligned(current.candidate.pose, final.candidate.pose):
             return None
@@ -221,7 +255,7 @@ class Approach:
 
 @contextmanager
 def tracking(ctx, observation, target, scene, mesh, registration):
-    """Keep one tracker alive for all corrections to the original grasp."""
+    """Keep one tracker and one registration alive across corrections and grasp changes."""
     config, pick, planner = ctx.config, ctx.pick, ctx.planner
     ctx.stage("tracking")
     try:

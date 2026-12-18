@@ -14,6 +14,7 @@ from launch.actions import (
     IncludeLaunchDescription,
     OpaqueFunction,
     SetEnvironmentVariable,
+    Shutdown,
 )
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
@@ -40,7 +41,7 @@ def read_mapping(path):
     return document
 
 
-def play_bag(profile, profile_path, input_topics):
+def play_bag(profile, profile_path, input_topics, imu_topic=None):
     """Replay sensor inputs and choose a single ROS clock for the recording."""
     bag_path = profile.get("bag_path")
     if not isinstance(bag_path, str) or not bag_path.strip():
@@ -50,11 +51,16 @@ def play_bag(profile, profile_path, input_topics):
         raise ValueError(f"ROS bag not found: {bag}")
 
     clock = profile.get("bag_clock", "recorded")
-    topics = [
-        *input_topics, "/front_lidar/imu", "/rear_lidar/imu", "/tf", "/tf_static",
-        "/d1_max_slam/ground_truth",
-    ]
+    topics = list(input_topics)
     command = ["ros2", "bag", "play", str(bag), "--delay", "1", "--disable-keyboard-controls"]
+    if imu_topic:
+        topics.append(imu_topic)
+        if profile["bag_sensor"] == "robot":
+            package = Path(get_package_share_directory("d1_max_slam"))
+            command.extend(["--qos-profile-overrides-path", str(package / "config/fast_lio_bag_qos.yaml")])
+    else:
+        topics.extend(["/front_lidar/imu", "/rear_lidar/imu", "/tf", "/tf_static",
+                       "/d1_max_slam/ground_truth"])
     if clock == "recorded":
         topics.append("/clock")
     elif clock == "generated":
@@ -94,8 +100,11 @@ def setup(context):
     lidar = profile.get("lidar")
     if lidar not in ("front", "rear", "dual"):
         raise ValueError("lidar must be front, rear or dual.")
+    if algorithm == "fast_lio" and lidar != "front":
+        raise ValueError("FAST-LIO requires lidar: front with its own IMU and timed points.")
 
     actions = []
+    dashboard = LaunchConfiguration("dashboard_topics").perform(context) == "true"
     sides = tuple(LIDAR_FRAMES) if lidar == "dual" else (lidar,)
     topics = {side: f"/{side}_lidar" for side in sides}
     base_frame = "base_link"
@@ -115,6 +124,7 @@ def setup(context):
         load_extrinsics(path, base_frame)
         actions.append(Node(
             package="d1_max_slam", executable="static_lidar_tf", output="screen",
+            on_exit=Shutdown() if dashboard else None,
             parameters=[{"base_frame": base_frame, "extrinsics_file": str(path),
                          "frames": [LIDAR_FRAMES[side] for side in sides]}],
         ))
@@ -128,6 +138,24 @@ def setup(context):
             raise ValueError(f"The simulation LiDAR configuration must define {lidar} and base_frame.") from error
         if any(not isinstance(value, str) or not value for value in (base_frame, *topics.values())):
             raise ValueError("Set nonempty strings for base_frame and the selected LiDAR topics.")
+    adapter_args = {}
+    if algorithm == "fast_lio":
+        if simulated_topics:
+            sensor = "simulation"
+            front = config["lidars"][LIDAR_FRAMES["front"]]
+            imu_topic = (front.get("imu") or {}).get("topic")
+            acquisition = LaunchConfiguration("acquisition_profile").perform(context)
+            if (acquisition not in ("default", "timing", "motion")
+                    or not config.get("acquisition", {}).get("sweep_duration_s")):
+                raise ValueError("FAST-LIO requires timed scans. Use default, timing or motion.")
+        else:
+            sensor = "robot" if source == "robot" else profile.get("bag_sensor")
+            if sensor not in ("robot", "simulation"):
+                raise ValueError("Set bag_sensor to robot or simulation for FAST-LIO timing and extrinsics.")
+            imu_topic = read_mapping(parameters)["/**"]["ros__parameters"]["common"]["imu_topic"]
+        if not isinstance(imu_topic, str) or not imu_topic.strip():
+            raise ValueError("FAST-LIO requires the front Airy IMU topic.")
+        adapter_args = {"sensor": sensor, "imu_topic": imu_topic}
     if lidar == "dual":
         if topics["front"] == topics["rear"]:
             raise ValueError("Dual LiDAR fusion requires two distinct input topics.")
@@ -137,6 +165,7 @@ def setup(context):
         topic = "/d1_max_slam/fused_lidar"
         actions.append(Node(
             package="d1_max_slam", executable="lidar_fusion", output="screen",
+            on_exit=Shutdown() if dashboard else None,
             parameters=[{"base_frame": base_frame, "use_sim_time": source != "robot",
                          "pair_tolerance_ms": float(tolerance)}],
             remappings=[*topics.items(), ("points", topic)],
@@ -150,11 +179,13 @@ def setup(context):
             launch_arguments=simulation_args.items(),
         ))
     elif source == "bag":
-        actions.append(play_bag(profile, profile_path, topics.values()))
+        actions.append(play_bag(profile, profile_path, topics.values(), adapter_args.get("imu_topic")))
 
     estimator = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(str(adapter)),
         launch_arguments={
+            **adapter_args,
+            "slam_output": LaunchConfiguration("slam_output").perform(context) or f"results/d1_max_slam/{algorithm}",
             "input_topic": topic,
             "base_frame": base_frame,
             "map_frame": map_frame,
@@ -187,8 +218,12 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument("algorithm_config", default_value="", description="Override the algorithm YAML."),
         DeclareLaunchArgument(
-            "slam_output", default_value="results/d1_max_slam/kiss_slam",
-            description="Output directory for KISS-SLAM map and graph exports.",
+            "dashboard_topics", default_value="false", choices=["true", "false"],
+            description="Isolate FAST-LIO topics and stop the dashboard job if any required node exits.",
+        ),
+        DeclareLaunchArgument(
+            "slam_output", default_value="",
+            description="Map output directory, defaulting to results/d1_max_slam/<algorithm>.",
         ),
         DeclareLaunchArgument(
             "map_publish_period_s", default_value="10.0",

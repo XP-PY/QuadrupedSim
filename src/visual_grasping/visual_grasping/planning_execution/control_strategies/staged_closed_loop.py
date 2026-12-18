@@ -1,5 +1,6 @@
 """Monitor each MoveIt segment and replan from a measured stop."""
 
+from ..planner import NoPlan
 from .feedback import PauseApproach, pose_error
 
 
@@ -20,7 +21,8 @@ def execute(ctx, feedback):
         ctx.planner.apply(objects=[current.world_object(ctx.planner.frame)])
         start = ctx.planner.state()
         if not feedback.aligned(ctx.measured_tcp(), current.pregrasp):
-            travel = ctx.planner.straight_to(current.pregrasp, start)
+            travel = ctx.planner.segment("pregrasp", current.pregrasp, start,
+                                         scale=limits.get("approach_scale"))
 
             def monitor():
                 """Cancel a stale segment via the executor's monitored action interface."""
@@ -36,6 +38,8 @@ def execute(ctx, feedback):
                 continue
             except PauseApproach:
                 log["pauses"] += 1
+                if retry == limits["max_replans"]:
+                    raise RuntimeError("Tracking did not recover within the approach retry limit.")
                 continue
         current = feedback.stationary("pregrasp")
         if not feedback.aligned(ctx.measured_tcp(), current.pregrasp):
@@ -43,4 +47,4 @@ def execute(ctx, feedback):
         result = ctx.complete(feedback, current)
         if result:
             return result
-    raise RuntimeError("Pregrasp did not converge within the replan limit.")
+    raise NoPlan("Pregrasp did not converge within the replan limit.", "alignment")

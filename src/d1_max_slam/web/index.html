@@ -30,8 +30,14 @@
       <section>
         <div class="row">
           <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3zM9 3v15m6-12v15"/></svg>三维建图</h2>
-          <span class="badge">KISS-SLAM</span>
         </div>
+        <fieldset id="algorithm" disabled>
+          <legend>SLAM 算法</legend>
+          <label><input type="radio" name="algorithm" value="kiss_slam"><span>KISS-SLAM</span></label>
+          <label><input type="radio" name="algorithm" value="fast_lio"><span>FAST-LIO</span></label>
+          <label><input type="radio" name="algorithm" value="compare"><span>双算法对比</span></label>
+        </fieldset>
+        <p id="algorithmNote" hidden></p>
         <fieldset id="lidar" disabled>
           <legend>雷达输入</legend>
           <label>
@@ -43,7 +49,7 @@
                 <rect x="13" y="19" width="14" height="15" rx="4"/>
                 <path d="M10 21v3m20-3v3m-20 5v3m20-3v3M18 23h4"/>
               </svg>
-              <span>前置雷达<small>仅使用前置 AIRY</small></span>
+              <span>前置雷达<small id="frontDetail">仅使用前置 AIRY</small></span>
             </span>
           </label>
           <label>
@@ -86,7 +92,11 @@
         <span id="mapState" role="status">待开始</span>
       </div>
       <div id="viewport">
-        <canvas id="scene" aria-label="按高度着色的点云与机身轨迹"></canvas>
+        <canvas id="scene" aria-label="按高度着色的点云与定位轨迹"></canvas>
+        <div id="previewChoice" class="segments" role="group" aria-label="预览算法" hidden>
+          <button data-view="kiss_slam" aria-pressed="true">KISS-SLAM</button>
+          <button data-view="fast_lio" aria-pressed="false">FAST-LIO</button>
+        </div>
         <div class="segments" role="group" aria-label="视角">
           <button id="orbit" aria-pressed="true">三维</button>
           <button id="top" aria-pressed="false">俯视</button>

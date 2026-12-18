@@ -1,0 +1,4 @@
+# Check the LiDAR-to-IMU extrinsics in fast_lio.yaml before field use.
+algorithm: fast_lio
+source: robot
+lidar: front

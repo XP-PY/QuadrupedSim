@@ -2,13 +2,14 @@
 
 仿真实验先按[双雷达仿真](simulation.md)准备模型和 ROS 2 环境，再选择算法并安装对应依赖。手动驾驶见[手动遥控建图](manual_mapping.md)。连接实机前请核对[传感器和录包](#实机接入清单)，已部署的板载环境可直接使用 [KISS-SLAM 实机入口](kiss/kiss_slam.md#实机在线建图)。
 
-使用手机操作时见[手机建图与电机数据采集](motor_capture.md)。网页可分别启停 KISS-SLAM 和双雷达、关节目标及反馈的合包录制。
+使用手机操作时见[手机建图与电机数据采集](motor_capture.md)。网页可单独运行 KISS-SLAM 或 FAST-LIO，也可让两者共用前置雷达[同时建图](motor_capture.md#双算法对比)。原始传感器和关节消息的合包录制可独立启停。
 
 ## 选择算法
 
 | 算法系列 | 安装与运行 | 参数与实验记录 |
 | --- | --- | --- |
 | KISS | [KISS-ICP 里程计](kiss/kiss_icp.md) · [KISS-SLAM 建图](kiss/kiss_slam.md) | [参数与论文对照](kiss/kiss_parameters.md) · [历史实验记录](kiss/kiss_slam_optimization.md) |
+| FAST-LIO | [前置 Airy 与 IMU 建图](fast_lio/README.md) | [输入与参数](fast_lio/README.md#输入与参数) · [实机前置检查](fast_lio/README.md#实机前置检查) |
 
 ## 运行默认实验
 
@@ -29,6 +30,8 @@ ros2 launch d1_max_slam experiment.launch.py
 | --- | --- |
 | [`config/experiments/kiss_icp.yaml`](../../../src/d1_max_slam/config/experiments/kiss_icp.yaml) | 默认实验，同时启动 MuJoCo 和 KISS-ICP，使用前 Airy。 |
 | [`config/experiments/kiss_slam.yaml`](../../../src/d1_max_slam/config/experiments/kiss_slam.yaml) | 同时启动 MuJoCo、双 Airy 点云融合和 KISS-SLAM。 |
+| [`config/experiments/fast_lio.yaml`](../../../src/d1_max_slam/config/experiments/fast_lio.yaml) | 启动 MuJoCo、前雷达格式转换和官方 FAST-LIO。 |
+| [`config/experiments/fast_lio_robot.yaml`](../../../src/d1_max_slam/config/experiments/fast_lio_robot.yaml) | 订阅实机前雷达和自带 IMU。先检查雷达到 IMU 的外参。 |
 | [`config/experiments/kiss_slam_robot.yaml`](../../../src/d1_max_slam/config/experiments/kiss_slam_robot.yaml) | 使用 URDF 模型外参融合前后 AIRY，跟踪 `base_link`。使用[建图脚本](kiss/kiss_slam.md#实机在线建图)保存参数和外参快照。 |
 | [`config/experiments/manual_mapping.yaml`](../../../src/d1_max_slam/config/experiments/manual_mapping.yaml) | `manual_mapping.launch.py` 启动 MuJoCo 和 RViz，按 `M` 后启动所选算法。直接交给 `experiment.launch.py` 时只启动算法。 |
 
@@ -42,13 +45,14 @@ ros2 launch d1_max_slam experiment.launch.py \
 | 字段 | 取值 |
 | --- | --- |
 | `scene` | 手动建图入口读取的场景 YAML，路径相对仓库根目录。 |
-| `algorithm` | `kiss_icp` 或 `kiss_slam`。入口按名称查找 `<算法>.launch.py`，再按所在家族目录加载 `config/algorithms/<家族>.yaml`。 |
-| `lidar` | `front`、`rear` 分别使用单颗雷达。`dual` 按采集时间配对，合并机身坐标系下的点云。 |
+| `algorithm` | `kiss_icp`、`kiss_slam` 或 `fast_lio`。入口按名称查找 `<算法>.launch.py`，再按所在家族目录加载 `config/algorithms/<家族>.yaml`。 |
+| `lidar` | `front`、`rear` 分别使用单颗雷达。`dual` 按采集时间配对，合并机身坐标系下的点云。FAST-LIO 只支持 `front`。 |
 | `pair_tolerance_ms` | 双雷达允许的最大消息头时间差，单位为毫秒，默认 `1.0`。设为 `0` 时只接受完全相同的时间戳。 |
 | `source` | `simulation` 启动 MuJoCo，`running_simulation` 连接已运行的 MuJoCo 和 `/clock`，`bag` 回放录包，`robot` 订阅已发布的实机话题。 |
 | `base_frame`、`map_frame` | 实机跟踪坐标系和 KISS-SLAM 地图坐标系，默认为 `base_link`、`map`。单雷达可以直接跟踪点云帧。 |
 | `lidar_extrinsics` | 仅用于 `source: robot`。路径相对实验 YAML，指定时为选中的雷达发布静态 TF。已有雷达 TF 时删除此项，避免重复发布。 |
 | `bag_path` | 录包路径，仅在 `source: bag` 时需要。相对路径以实验 YAML 所在目录为准。 |
+| `bag_sensor` | [FAST-LIO 回放](fast_lio/README.md#回放实机录包)必填。用 `simulation` 或 `robot` 指定点云时间格式和雷达到 IMU 的外参。 |
 | `bag_clock` | `recorded` 回放录包中的 `/clock`，适用于包含仿真时钟的录包。默认取此值。录包中无 `/clock` 时使用 `generated`，由播放器按录制时间发布时钟。 |
 
 实验入口沿用独立仿真的 `model:=...`、`lidar_config:=...` 和 `scene_config:=...` 参数。用 [`acquisition_profile:=motion`](simulation.md#噪声与扫描时序) 单独观察运动畸变。用 `algorithm_config:=...` 传入本地算法 YAML 副本，免去修改安装目录或重新构建。使用录包或实机时，提供选中的点云话题。点云帧与跟踪坐标系不同时还需要两者之间的 TF。实机模式使用系统时间并沿用当前 ROS 2 网络设置。

@@ -6,7 +6,7 @@
 
 ![同一采集时刻的彩色图、MuJoCo 深度和 Gemini 305 模拟深度](images/gemini305_depth.png)
 
-两张深度图共用 0.04–0.60 m 色标，超过色标上限的有效深度显示为黄色。右图黑色区域代表无效深度，包括视场边缘、超出量程的背景、物体轮廓和随机缺测。颜色仍然可见的位置也可能没有深度。
+上图使用原始 20° 支架。两张深度图共用 0.04–0.60 m 色标，超过色标上限的有效深度显示为黄色。右图黑色区域代表无效深度，包括视场边缘、超出量程的背景、物体轮廓和随机缺测。颜色仍然可见的位置也可能没有深度。
 
 ## 生成模型
 
@@ -16,7 +16,7 @@
 
 ## 查看与验证
 
-在 MuJoCo 中[预览腕部视角](../../scenes/visual_grasping/nova5_tabletop.md#查看与验证)可检查安装方向和遮挡。画面上部能看到夹爪本体，选择像素提示时以当前图像为准。深度误差和延迟由 ROS 2 节点模拟。
+在 MuJoCo 中[预览腕部视角](../../scenes/visual_grasping/nova5_tabletop.md#查看与验证)可检查安装方向和遮挡。默认观察姿态下，画面上方能看到两侧指尖和部分连杆，选择像素提示时以当前图像为准。深度误差和延迟由 ROS 2 节点模拟。
 
 ### 检查 ROS 2 输出
 
@@ -30,10 +30,14 @@ ros2 launch visual_grasping tabletop.launch.py \
 在同一 ROS 域的另一个终端检查输出。测频时按 `Ctrl+C` 结束。
 
 ```bash
-ros2 topic echo /wrist_camera/camera_info --once --qos-reliability best_effort
-ros2 topic echo /wrist_camera/depth --once --field encoding --qos-reliability best_effort
+ros2 topic echo /wrist_camera/camera_info --once --qos-reliability reliable
+ros2 topic echo /wrist_camera/depth --once --field encoding --qos-reliability reliable
+ros2 topic info /wrist_camera/raw/depth --verbose
+ros2 topic info /wrist_camera/depth --verbose
 ros2 topic hz /wrist_camera/depth
 ```
+
+仿真中从 MuJoCo 到 Gemini 305 节点、从该节点到抓取节点的彩色图、深度图和内参均使用 `RELIABLE`。项目端保留最近 5 条消息。Gemini 305 节点每约 5 秒按实际经过的时间输出一次完整帧发布速率。订阅端能否及时配齐三路消息，需结合[取帧记录](../../tasks/visual_grasping/experiments/rgbd_timing.md#复查方法)判断。接入其他相机时先确认上游提供的 QoS。
 
 ### 对照理想深度
 
@@ -71,7 +75,10 @@ flowchart LR
 ## 安装与坐标系
 
 - 相机用双镜头前缘中点近似光心，局部坐标为 X 向右、Y 向下、Z 向前。
-- [场景配置](../../../sim/scenes/visual_grasping/nova5_tabletop/config.yaml)中的 `wrist_mount` 指定型号和相对 `Link6` 的安装位姿。默认光心位于 `(0, 110.53, 21.46) mm`，相机和光轴一起绕法兰 X 轴旋转 20°，光轴从 `+Z` 向 `-Y` 倾斜。只调整安装位姿时重新生成场景即可。
+- [场景配置](../../../sim/scenes/visual_grasping/nova5_tabletop/config.yaml)中的 `wrist_mount.tilt_deg` 是相机相对 `Link6` 的安装角。默认值为 **0°**，光轴与法兰的正 Z 轴平行。支架相对 STEP 中的 20° 抬高了 20°，光心从 `(0, 110.53, 21.46) mm` 移到约 `(0, 112.11, 5.48) mm`。
+- 机械臂的观察姿态决定相机在工作区中的位置和朝向。PickPlace 和 GSO 的默认观察姿态均使光心到取料区中心的视线与竖直向下成 **30°**。
+- [场景生成器](../../../scripts/nova5_tabletop/build_scene.py)以安装孔中心估算转轴，经过 `pivot_m` 指定的 `(0, 66, 9) mm`，平行于法兰 X 轴。相机、支架网格和碰撞盒一起旋转。调整角度时保留 `cad_position_m` 和 `cad_tilt_deg` 两个 STEP 基准值。实物支架调节范围及相机外参需实测。
+- 修改安装角后，重新计算需要保持取景的观察关节角，并[重建相应场景](../dobot_nova5/wrist_assembly.md#更新抓取场景)。仅改支架角度会移动物体在画面中的位置。原有抓取会话与抓法编辑器重新启动后加载新装配。
 - 装配后，MuJoCo 相机名为 `wrist_camera`。安装变换由 `Link6 → wrist_camera_mount` 表示。当前模型的 `wrist_camera_mount` 与 `wrist_camera_optical_frame` 重合。使用旧版合并模型的代码若需要法兰位姿，请直接查询 `Link6`。图像反投影仍使用 `wrist_camera_optical_frame`。
 
 ## 参数与标定

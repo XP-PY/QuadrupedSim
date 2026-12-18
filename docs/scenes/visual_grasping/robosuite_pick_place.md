@@ -26,7 +26,9 @@ python -m scripts.visual_grasping.build_benchmark --benchmark robosuite_pick_pla
 python -m scripts.visual_grasping.check_benchmark --benchmark robosuite_pick_place --repetitions 3
 ```
 
-![Gemini 305 腕部观察画面，上排是面包和易拉罐，下排是牛奶盒和麦片盒](../../tasks/visual_grasping/images/sorting_000.png)
+![Gemini 305 腕部观察画面，上排是面包和易拉罐，下排是牛奶盒和麦片盒](../../tasks/visual_grasping/images/sorting_raised_wrist.png)
+
+[PickPlace 任务配置](../../../src/visual_grasping/config/benchmarks/robosuite_pick_place.yaml)中的 `observation_joints_rad` 按关节 1 至 6 设置复位姿态。使用 [0° 支架](../../robots/gemini305/simulation.md#安装与坐标系)时，相机从取料箱负 Y 侧观察中心，视线与竖直向下的夹角为 30°。删除此字段会回到场景配置中 `observe_rad` 对应的 7.12° 视角。修改后重新生成场景，已有窗口需重新启动。旧支架的对照见[腕部视角对照](../../tasks/visual_grasping/experiments/wrist_views.md)。
 
 若要实际执行抓放，在新终端按[评测指南](../../tasks/visual_grasping/benchmarks/README.md#2-准备-ros-和感知模型)准备 ROS、模型和抓法库。下面的例子使用 FoundationPose 和预设抓法，进入窗口后按 `Ctrl+N` 切换目标，`Ctrl+P` 预览，`Ctrl+G` 抓放，`Ctrl+R` 复位。
 

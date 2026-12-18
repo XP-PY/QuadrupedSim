@@ -30,8 +30,7 @@
 
 ```bash
 source scripts/d1_max_slam/env.sh --local
-python -m pip install -r requirements.txt -r src/d1_max_slam/requirements.txt \
-  -r src/d1_max_slam/requirements-kiss-slam.txt
+python -m pip install -r src/d1_max_slam/requirements-kiss-slam.txt
 ```
 
 先按[办公室场景说明](../../../scenes/d1_max_slam/MVSim-SLAM-Bench/office.md)生成几何和轨迹，再启动 `office/spins`。只使用内置小房间时省略 `scene_config` 参数，并用新的输出目录。
@@ -58,7 +57,7 @@ ros2 service call /kiss_slam/save_map std_srvs/srv/Trigger '{}'
 
 在已构建 `d1_max_slam` 并安装 [KISS 依赖](../../../../src/d1_max_slam/requirements-kiss-slam.txt) 的板载环境中，从仓库根目录运行。默认需要前后两颗 AIRY 点云和 ROS 2。更新后需[重新构建软件包](../simulation.md#构建和运行)以安装 `static_lidar_tf`，无需启动仿真。先核对[实机雷达静态 TF](#实机雷达静态-tf)，避免与设备已有的 TF 重复。[启动脚本](../../../../scripts/d1_max_slam/robot_mapping.sh) 在存在 `/opt/runtime/env.bash` 时先加载原厂通信环境，再加载项目环境。实机终端不要加 `--local`。
 
-可通过[手机网页选择雷达并建图](../motor_capture.md#选择雷达并建图)，也可使用下方终端命令。两种入口共用同一套配置，同一时间只启动一个建图任务。
+可通过[手机网页选择算法和雷达](../motor_capture.md#选择算法和雷达)，也可使用下方终端命令。两种入口共用 KISS 实机配置，同一时间只启动一个建图任务。请通过启动任务的入口保存，网页的「双算法对比」会同时管理两套算法。
 
 1. 在第一个终端启动并保留前台进程。启动时会显示本次地图目录。默认按实机配置启动。单次使用前置雷达可将下方的 `start` 换为 `start front`，显式指定前后双雷达用 `start dual`。
 

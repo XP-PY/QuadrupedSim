@@ -1,6 +1,6 @@
 """Compare independent wheel predictions against D1 Max ROS 2 recordings.
 
-Use the replay environment plus Plotly 6.3.1 (uv pip install plotly==6.3.1).
+Install src/rl_locomotion/requirements-replay.txt in the project environment.
 Run from the repository root after generating the joint mapping:
     python scripts/rl_locomotion/analyze_d1_wheels.py --capture-root "$CAPTURE_ROOT"
 The first trial in name order is used for calibration only. The remaining
@@ -19,17 +19,12 @@ from pathlib import Path
 import mujoco as mj
 import numpy as np
 import yaml
-from check_d1_actuators import (
-    MAX_INTERVAL_NS,
-    ROBOT_DIR,
-    D1MaxActuators,
-    bench_spec,
-    read_joint_data,
-    recorded_mode,
-)
+from check_d1_actuators import ROBOT_DIR, D1MaxActuators, bench_spec
 from plotly.offline import get_plotlyjs
 from scipy.interpolate import interp1d
 from scipy.ndimage import gaussian_filter1d
+
+from rl_locomotion.recordings import MAX_INTERVAL_NS, read_recording
 
 ROOT = Path(__file__).resolve().parents[2]
 RESULTS = ROOT / "results/rl_locomotion"
@@ -48,8 +43,11 @@ class Trial:
         cmd: Targets in rad, rad/s and N m, shape (N, 3, 16).
         state: Encoders and reported effort, same shape and units as cmd.
         mode: Wheel gain label at each command.
-        spans: Contiguous slices separated by recording gaps.
+        motion: Leg gain profile at each command.
+        spans: Contiguous slices separated by gaps and excluded motion changes.
         unmatched: Number of unpaired messages omitted.
+        excluded: Number of matched frames without usable gain labels.
+        origin_ns: Header timestamp of the first paired joint sample in ns.
     """
 
     name: str
@@ -57,16 +55,20 @@ class Trial:
     cmd: np.ndarray
     state: np.ndarray
     mode: np.ndarray
+    motion: np.ndarray
     spans: list[slice]
     unmatched: int
+    excluded: int
+    origin_ns: int
 
 
 def load_trial(bag: Path, drives: D1MaxActuators, axes: dict) -> Trial:
     """Pair exact stamps and apply the same mapping to targets and feedback."""
-    commands, states = read_joint_data(bag, drives.hardware_names)
-    stamps = np.array(sorted(commands.keys() & states.keys()), dtype=np.int64)
-    if len(stamps) < 2:
-        raise ValueError(f"No paired samples in {bag}.")
+    rec = read_recording(bag, drives)
+    keep = np.flatnonzero(rec.usable)
+    if not len(rec.pairs):
+        raise ValueError(f"No usable adjacent samples in {bag}.")
+    stamps = rec.stamps[keep]
     rows = [axes[name] for name in drives.hardware_names]
     for row, motor in zip(rows, drives.ctrl_ids, strict=True):
         if drives.model.joint(row["joint"]).id != drives.model.actuator(motor).trnid[0]:
@@ -75,21 +77,25 @@ def load_trial(bag: Path, drives: D1MaxActuators, axes: dict) -> Trial:
     offsets = np.array([row["offset_rad"] for row in rows])
     if not np.all(np.abs(signs) == 1) or not np.isfinite(offsets).all():
         raise ValueError("Invalid signs or offsets in joint mapping.")
-    cmd = np.stack([commands[x] for x in stamps]) * signs
-    state = np.stack([states[x] for x in stamps]) * signs
+    cmd = rec.cmd[keep] * signs
+    state = rec.state[keep] * signs
     cmd[:, 0] += offsets
     state[:, 0] += offsets
-    mode = np.array([recorded_mode(drives, commands[x]) for x in stamps])
-    cuts = np.r_[0, np.flatnonzero(np.diff(stamps) > MAX_INTERVAL_NS) + 1, len(stamps)]
+    motion = rec.motion[keep]
+    gaps = (np.diff(keep) != 1) | (np.diff(stamps) > MAX_INTERVAL_NS)
+    cuts = np.r_[0, np.flatnonzero(gaps | (motion[1:] != motion[:-1])) + 1, len(stamps)]
     spans = [slice(int(a), int(b)) for a, b in itertools.pairwise(cuts)]
     return Trial(
         bag.parent.name,
-        (stamps - stamps[0]) * 1e-9,
+        (stamps - rec.stamps[0]) * 1e-9,
         cmd,
         state,
-        mode,
+        rec.wheel[keep],
+        motion,
         spans,
-        len(commands) + len(states) - 2 * len(stamps),
+        rec.unmatched,
+        len(rec.stamps) - len(keep),
+        int(rec.stamps[0]),
     )
 
 
@@ -126,13 +132,19 @@ def rollout(
     time: np.ndarray,
     commands: np.ndarray,
     modes: np.ndarray,
+    motion: str,
     initial: np.ndarray,
+    *,
+    base_state: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float | None]:
     """Predict one continuous run using only initial encoders and the command stream.
 
     Hold each measured command from its header stamp until the next command.
     Integrate on the physics grid, then interpolate predictions to ROS times.
     No measured velocity after initialization is available inside this loop.
+    With a floating base, optionally supply initial orientation (wxyz), world
+    linear velocity and body angular velocity. In that case the four wheel
+    rates are followed by gyro z, world x/y displacement and body forward speed.
     """
     data = mj.MjData(model)
     free = model.nv == 4
@@ -143,8 +155,13 @@ def rollout(
     joints = np.array([motor.trnid[0] for motor in motors])
     qids, vids = model.jnt_qposadr[joints], model.jnt_dofadr[joints]
     data.qpos[qids], data.qvel[vids] = initial[0, ids], initial[1, ids]
+    if base_state is not None:
+        if free or base_state.shape != (10,) or not np.isfinite(base_state).all():
+            raise ValueError("Expected a floating base and ten finite initial values.")
+        data.qpos[3:7] = base_state[:4]
+        data.qvel[:6] = base_state[4:]
     if not free:
-        # Both recordings start at rest. Place the lowest tire on the flat floor.
+        # Place the lowest tire on the floor at the requested initial attitude.
         data.qpos[2] = 1
         mj.mj_forward(model, data)
         cylinders = [
@@ -163,18 +180,39 @@ def rollout(
     position, velocity = np.zeros((2, 16))
     predicted = np.empty((len(grid), 4))
     predicted[0] = initial[1, wheels]
+    if base_state is not None:
+        base = np.empty((len(grid), 10))
+        base[0] = np.r_[data.qvel[5], data.qpos[:2], data.qpos[3:7], data.qvel[:3]]
     min_height = None if free else float(data.qpos[2])
     for step, j in enumerate(index, 1):
         position[ids], velocity[ids] = data.qpos[qids], data.qvel[vids]
         target, speed, ff = commands[j]
         torque = drives.step(
-            position, velocity, target, speed, dt, wheel_mode=modes[j], feedforward=ff
+            position,
+            velocity,
+            target,
+            speed,
+            dt,
+            wheel_mode=modes[j],
+            motion=motion,
+            feedforward=ff,
         )
         data.ctrl[controls] = torque[ids]
         mj.mj_step(model, data)
         predicted[step] = data.qvel[vids] if free else data.qvel[vids[wheels]]
+        if base_state is not None:
+            base[step, 0] = data.qvel[5]
+            base[step, 1:3] = data.qpos[:2]
+            base[step, 3:7] = data.qpos[3:7]
+            base[step, 7:] = data.qvel[:3]
         if not free:
             min_height = min(min_height, float(data.qpos[2]))
+    if base_state is not None:
+        from scipy.spatial.transform import Rotation
+
+        rotation = Rotation.from_quat(base[:, 3:7], scalar_first=True)
+        forward = rotation.inv().apply(base[:, 7:])[:, 0]
+        predicted = np.column_stack((predicted, base[:, 0], base[:, 1:3] - base[0, 1:3], forward))
     if data.warning.number.any() or not np.isfinite(predicted).all():
         raise RuntimeError("Unstable MuJoCo run.")
     return interp1d(grid, predicted, axis=0)(relative), min_height
@@ -217,6 +255,7 @@ def simulate(
                     trial.t[span],
                     trial.cmd[span],
                     trial.mode[span],
+                    trial.motion[span.start],
                     init,
                 )
                 if height is not None:
@@ -413,6 +452,7 @@ def evaluate(trial: Trial, drives: D1MaxActuators, curves: dict, heights: dict) 
     result = {
         "samples": len(trial.t),
         "unmatched": trial.unmatched,
+        "excluded_gain_frames": trial.excluded,
         "reset_times_s": [float(trial.t[span.start]) for span in trial.spans],
         "duration_s": float(trial.t[-1]),
         "min_base_height_m": heights,
@@ -496,7 +536,7 @@ def main() -> None:
         "protocol": [
             "All signals use the same offline candidate joint coordinates. Positive wheel speed is forward.",
             "ZOH at echo time. Previous measured samples are never fed back into the rollout.",
-            "Reset at each recording start or paired header gap above 7.5 ms. Exclude reset samples.",
+            "Reset after gaps above 7.5 ms, excluded samples or motion changes. Exclude reset samples.",
             "Initialize with measured angles and rates. Place the level base at rest on the lowest tire.",
             "Free wheels have a fixed base without contact. All other variants use the full flat scene.",
             "Ground uses nominal settings. Viscous replaces damping. Coulomb adds joint frictionloss.",

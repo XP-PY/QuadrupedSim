@@ -158,13 +158,13 @@ def module_dashboard(output, summary, rows):
     for scene, s in summary.items():
         available = s["selection_available"]
         data = [escape(scene), ratio(available, s["requested"]), bar(s["selection_pass"], available),
-                s["outcomes"].get("miss", 0), s["outcomes"].get("ambiguous", 0)]
+                s["outcomes"].get("miss", 0), s["outcomes"].get("highest_score", 0)]
         for key in generators:
             metrics = s.get(key, {})
             data.append(bar(metrics.get("has_feasible_grasp", 0), metrics.get("available", 0)))
         counts.append(data)
     parts += ["<p><a href='modules.csv'>Attempts</a> / <a href='modules.json'>Summary</a></p>",
-              table(["Scene", "SAM 3 available", "IoU ≥ 0.5", "Miss", "Ambiguous", *names], counts)]
+              table(["Scene", "SAM 3 available", "IoU ≥ 0.5", "Miss", "Multiple (top score)", *names], counts)]
     if generators:
         parts.append("<p>Geometry tests use reference masks and, for presets, known poses. "
                      "Counts above show cases with at least one surviving grasp. Rows below show "
@@ -186,13 +186,35 @@ def module_dashboard(output, summary, rows):
                            "Evidence", "Details"], details)
 
 
+def planning_rows(output, rows):
+    """Flatten recorded motion requests without counting them as physical trials.
+
+    Old suites and trials that stopped before planning contribute no segments.
+    Keep structured adjustments and state probes as JSON inside their CSV fields.
+    """
+    segments = []
+    for row in rows:
+        if row["status"] != "scored":
+            continue
+        path = output / row["directory"] / "evaluation.json"
+        if not path.is_file():
+            continue
+        task = json.loads(path.read_text(encoding="utf-8")).get("task") or {}
+        case = {k: row[k] for k in ("job", "case_id", "layout", "target", "repeat", "directory")}
+        for order, request in enumerate(task.get("planning", []), 1):
+            values = {k: json.dumps(v) if isinstance(v, (dict, list)) else v for k, v in request.items()}
+            segments.append(dict(case, order=order, path_mode=task.get("path_mode"), **values))
+    return segments
+
+
 def dashboard(output, report, rows):
     """Render heatmaps, stage counts, timing profiles and links to individual trials."""
     names = list(report["jobs"])
     parts = page("Paired trials")
+    planning = "<a href='planning.csv'>Motion plans</a> / " if report.get("planning_requests") else ""
     parts.append(f"<p>{escape(report['suite'])} · {len(rows)} scheduled trials · "
                  "<a href='attempts.csv'>Attempts</a> / <a href='pairs.csv'>Pairs</a> / "
-                 "<a href='report.json'>Full metrics</a></p>")
+                 f"{planning}<a href='report.json'>Full metrics</a></p>")
     top, failures, times, modules = [], [], [], []
     short = {key: f"J{i}" for i, key in enumerate(names, 1)}
     for job, data in report["jobs"].items():
@@ -271,6 +293,10 @@ def publish(output, name, rows):
               "pairs": counts}
     write_rows(output / "attempts.csv", rows)
     write_rows(output / "pairs.csv", pairs)
+    requests = planning_rows(output, rows)
+    report["planning_requests"] = len(requests)
+    if requests:
+        write_rows(output / "planning.csv", requests)
     write_json(output / "report.json", report)
     dashboard(output, report, rows)
     return report

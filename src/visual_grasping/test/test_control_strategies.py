@@ -3,6 +3,7 @@
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -10,10 +11,11 @@ from scipy.spatial.transform import Rotation
 
 from visual_grasping.configuration import STRATEGIES, load_interactive, select_strategy
 from visual_grasping.interfaces import GraspCandidate
-from visual_grasping.perception.target_tracking import TrackingStatus
+from visual_grasping.perception.target_tracking import TargetPose, TrackingStatus
 from visual_grasping.planning_execution.control_strategies import CONTROLLERS, staged_closed_loop
 from visual_grasping.planning_execution.control_strategies.feedback import Feedback, PauseApproach, Pick
 from visual_grasping.planning_execution.control_strategies.visual_servoing import ServoLoop, velocity
+from visual_grasping.planning_execution.planner import NoPlan
 from visual_grasping.planning_execution.preset_refinement import adjusted, pick_options
 
 
@@ -119,8 +121,50 @@ def test_missing_camera_frame_pauses_without_changing_the_reference(phase, expec
     assert feedback.log["last_capture_error"] == "Frame missing."
 
 
-def test_staged_interrupt_uses_the_new_pregrasp_for_replanning():
-    """A moving object must invalidate the old destination before insertion."""
+@pytest.mark.parametrize("phase", ["moving", "verify"])
+@pytest.mark.parametrize("distance, angle, flagged", [
+    (0.01, 5, False), (0.06, 0, True), (0.0, 35, True), (0.06, 35, True),
+])
+def test_seed_motion_is_diagnostic_only(phase, distance, angle, flagged):
+    """Keep the full corrected grasp and log large changes without interrupting control."""
+    seed = TargetPose(1, "base", "mesh", np.eye(4))
+    pose = np.eye(4)
+    pose[0, 3] = distance
+    pose[:3, :3] = Rotation.from_euler("z", angle, degrees=True).as_matrix()
+    frame = SimpleNamespace(stamp_ns=2)
+    camera = Mock()
+    camera.node.get_clock.return_value.now.return_value.nanoseconds = frame.stamp_ns
+    camera.capture.return_value = frame
+    tracker = Mock(last_status=TrackingStatus("tracking"))
+    pool = Mock()
+    pool.submit.return_value.done.return_value = True
+    pool.submit.return_value.result.return_value = TargetPose(frame.stamp_ns, "base", "mesh", pose)
+    grasp = GraspCandidate(np.eye(4), "base", seed.stamp_ns, 0.8, 0.07, "preset", 0.07)
+    pick = Pick(grasp, np.eye(4), np.zeros(3), np.ones(3))
+    limits = dict(max_frame_age_s=0.35, recovery_timeout_s=4.0, max_translation_m=0.05, max_rotation_deg=30)
+    feedback = Feedback(tracker, camera, seed, pick, limits, {"samples": []}, pool)
+
+    corrected = feedback.sample(phase)
+
+    np.testing.assert_allclose(corrected.candidate.pose, pose)
+    np.testing.assert_allclose(corrected.pregrasp, pose)
+    sample, = feedback.log["samples"]
+    assert sample["translation_m"] == pytest.approx(distance)
+    assert sample["rotation_deg"] == pytest.approx(angle)
+    assert sample["over_limit"] is flagged
+
+
+@pytest.mark.parametrize("scale", (0, -0.1, 1.1, float("nan"), True))
+def test_staged_scale_must_be_a_valid_moveit_fraction(scale):
+    """Reject invalid scaling before starting the monitored motion."""
+    config = {"target_tracker": "foundationpose", "staged_closed_loop": {"approach_scale": scale}}
+    with pytest.raises(ValueError, match="approach_scale"):
+        select_strategy(config, "staged_closed_loop")
+
+
+@pytest.mark.parametrize("scale", (None, 0.11))
+def test_staged_interrupt_uses_the_new_pregrasp_for_replanning(scale):
+    """Replanning must use the new destination and preserve any travel scaling."""
     home = np.eye(4)
     moved = home.copy()
     moved[1, 3] = 0.020
@@ -134,9 +178,14 @@ def test_staged_interrupt_uses_the_new_pregrasp_for_replanning():
         paths.append(goal)
         monitor()
 
+    def segment(name, pose, state, **options):
+        """Check every monitored request, including retries after a retarget."""
+        assert name == "pregrasp" and options["scale"] == scale
+        return pose
+
     planner = SimpleNamespace(frame="base", finger_contact=lambda allowed: None,
                               apply=lambda objects: None, state=lambda: None,
-                              straight_to=lambda pose, state: pose)
+                              segment=segment)
     ctx = SimpleNamespace(planner=planner, executor=SimpleNamespace(move=move),
                           check_clearance=lambda pick: None, measured_tcp=lambda: None,
                           complete=lambda stream, pick: pick)
@@ -145,9 +194,28 @@ def test_staged_interrupt_uses_the_new_pregrasp_for_replanning():
         stationary=lambda phase: next(samples), sample=lambda phase: second,
         aligned=lambda tcp, goal: len(paths) == 2,
     )
+    if scale is not None:
+        feedback.limits["approach_scale"] = scale
     assert staged_closed_loop.execute(ctx, feedback) is second
     assert feedback.log == {"retargets": 1, "replans": 1}
     np.testing.assert_allclose(paths, [home, moved])
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_staged_retry_budget_distinguishes_tracking_from_alignment(interrupted):
+    """Exhausting a pause budget must not authorize a grasp change."""
+    ctx = Mock()
+    feedback = Mock(log={"pauses": 0}, limits={"max_replans": 0})
+    feedback.aligned.return_value = False
+    if interrupted:
+        ctx.executor.move.side_effect = PauseApproach("No valid sample.")
+    with pytest.raises(RuntimeError) as caught:
+        staged_closed_loop.execute(ctx, feedback)
+    if interrupted:
+        assert not isinstance(caught.value, NoPlan)
+    else:
+        assert isinstance(caught.value, NoPlan) and caught.value.reason == "alignment"
+    ctx.complete.assert_not_called()
 
 
 def test_servo_stops_once_and_clears_expired_visual_target():

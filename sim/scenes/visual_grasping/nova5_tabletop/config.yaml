@@ -32,19 +32,21 @@ placement_xy_m: [0.41, -0.19]
 
 # Auto uses the locally built vendor tool. A public checkout can use the simple fixture.
 tool: auto
-# Pose of the sensor optical frame on the 418-02 bracket, relative to Link6.
-# Both the fixed-base and dog-mounted Nova 5 use this installation.
+# The 418-02 bracket pivots about Link6 X through the mounting holes.
+# Keep the CAD references fixed. Only tilt_deg selects the installed pitch.
 wrist_mount:
   sensor: gemini305
-  position_m: [0, 0.11053, 0.02146]
-  tilt_deg: 20
+  pivot_m: [0, 0.066, 0.009]
+  cad_position_m: [0, 0.11053, 0.02146]
+  cad_tilt_deg: 20
+  tilt_deg: 0
 
 observation_joints_rad:
-  ctag2f120d: [0.327231854, 0.09910413, -1.948362695, 0.278466254, 1.570796222, -1.243554231]
+  ctag2f120d: [0.2374010815, 0.0980693109, -1.9271249922, 0.3436566560, 1.9096718119, -1.3187660161]
   simple: [0.3272318, -0.3305807, -2.3463674, 1.1061556, 1.5707962, -1.2435543]
 
 # Keep the four-object benchmark layouts below the wrist's visible finger pads.
-benchmark_observe_rad: [0.4964878496, 0.1138671088, -1.6940029894, 0.0093435697, 1.5707962221, -1.0742982354]
+benchmark_observe_rad: [0.4131756469, 0.1236106933, -1.7043153233, 0.1550298789, 1.8893974064, -1.1342542852]
 
 # Only the simple fixture uses the dimensions below.
 gripper:

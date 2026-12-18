@@ -96,6 +96,8 @@ def load_config(path: Path) -> dict:
         if not isinstance(section, dict):
             raise ValueError(f"The configuration section '{section_name}' must be a mapping.")
         config.update({key: section[field] for field, key in fields.items() if field in section})
+    if config.get("moveit", {}).get("path_mode", "legacy") not in ("legacy", "hybrid"):
+        raise ValueError("moveit.path_mode must be legacy or hybrid.")
     obstacle_keys = set(_CONFIG_FIELDS["scene_obstacles"].values())
     if obstacle_keys.intersection(config) and not obstacle_keys.issubset(config):
         missing = sorted(obstacle_keys.difference(config))
@@ -104,6 +106,12 @@ def load_config(path: Path) -> dict:
     if not isinstance(preset, dict) or not isinstance(preset.get("symmetry", {}), dict):
         raise ValueError("The preset and preset.symmetry sections must be mappings.")
     preset.setdefault("directory", "results/grasp_editor/libraries")
+    tolerance = preset.setdefault("surface_tolerance_m", 0.004)
+    if type(tolerance) not in (int, float) or not math.isfinite(tolerance) or tolerance <= 0:
+        raise ValueError("preset.surface_tolerance_m must be a positive finite distance in meters.")
+    switches = preset.setdefault("max_reselections", 0)
+    if type(switches) is not int or switches < 0:
+        raise ValueError("preset.max_reselections must be a nonnegative integer.")
     for mesh, symmetry in preset.get("symmetry", {}).items():
         if symmetry not in ("cube", "axial"):
             raise ValueError(f"Unsupported preset symmetry for {mesh}: {symmetry}.")
@@ -145,6 +153,10 @@ def select_strategy(config, strategy=None):
         params = config.setdefault(name, {})
         if not isinstance(params, dict):
             raise ValueError(f"Expected a mapping for {name}.")
+        if name == "staged_closed_loop" and "approach_scale" in params:
+            scale = params["approach_scale"]
+            if type(scale) not in (float, int) or not 0 < scale <= 1:
+                raise ValueError("staged_closed_loop.approach_scale must be in (0, 1].")
         for key, default in defaults.items():
             value = params.setdefault(key, default)
             if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
@@ -179,9 +191,9 @@ def camera_prompt(row, scene):
     selected = row.copy()
     alternate = selected.pop("gemini305")
     if scene is not None and resolve_camera_model(scene, "auto") == "gemini305":
-        if not isinstance(alternate, dict) or set(alternate) - {"pixel_uv", "box_xyxy", "text"}:
+        if not isinstance(alternate, dict) or set(alternate) - {"pixel_uv", "box_xyxy", "text", "fallback_text"}:
             raise ValueError("Expected a Gemini 305 text, pixel_uv or box_xyxy prompt.")
-        for field in ("pixel_uv", "box_xyxy", "text"):
+        for field in ("pixel_uv", "box_xyxy", "text", "fallback_text"):
             selected.pop(field, None)
         selected.update(alternate)
         camera = scene.find(".//camera[@name='wrist_camera']")

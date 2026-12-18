@@ -4,9 +4,10 @@
 
 用 `--suite` 在同一批摆放上比较两条路线。每次复位保留四个物体，给定一条文字指令，只抓指定的一件。连续分拣、单件和临时换种子测试仍用 [`--benchmark`](README.md#4-批量评测)。
 
-| 配置 | PickPlace | GSO | 不重复的目标用例 | 两条路线共执行 |
+| 配置 | PickPlace | GSO | 不重复的目标用例 | 计划执行 |
 | --- | --- | --- | ---: | ---: |
 | [paired_v1](../../../../src/visual_grasping/config/benchmarks/suites/paired_v1.yaml) | 4 件 × 2 种摆放 | 20 件 × 1 种摆放 | 28 | 分阶段闭环 56 次 |
+| [preset_texture_v1](../../../../src/visual_grasping/config/benchmarks/suites/preset_texture_v1.yaml) | 沿用 `paired_v1` 的 8 次摆放任务 | 沿用 `paired_v1` 的 20 次摆放任务 | 28 | 仅预设分阶段闭环 28 次 |
 | [pick_place_open_v1](../../../../src/visual_grasping/config/benchmarks/suites/pick_place_open_v1.yaml) | 沿用上行的取料箱摆放 | 无 | 8 | 开环 16 次 |
 | [variation_v1](../../../../src/visual_grasping/config/benchmarks/suites/variation_v1.yaml) | 4 件 × 10 种摆放 | 20 件 × 10 种摆放 | 240 | 分阶段闭环 480 次 |
 
@@ -22,6 +23,15 @@ bash scripts/visual_grasping/run.sh --suite paired_v1 --plan-only
 ```
 
 查看输出目录的 `plan.csv`。同一 `case_id` 下的两条记录应只有路线和任务名称不同。`plan.json` 还记录场景、配置、代码和依赖信息，实际运行时另存本机默认权重的文件摘要。服务可以独立部署，摘要无法证明外部服务加载了哪个权重。
+
+进行 ROS 抓取和离线回放对照时，在已加载 ROS 2 的终端核对两端版本。主环境固定 MuJoCo 3.12.0，ROS 插件独立链接引擎，更新 Python 包不会改变插件的链接版本。
+
+```bash
+.venv/bin/python -c 'import mujoco as mj; print(mj.__version__, mj.mj_versionString())'
+ldd "$(ros2 pkg prefix mujoco_ros2_control)/lib/libmujoco_ros2_control.so" | grep 'libmujoco.so'
+```
+
+对照历史结果时保留原场景 XML、摆放和提示词配置。更新[接触参数](../experiments/contact_drift.md#接触参数对照)后需重建场景，`scene_sha256` 和 `case_id` 会变化，请另存新计划。跨场景版本按场景名、布局、目标、重复编号、路线和策略配对，核对实际摆放、相机、提示词及两端引擎版本。旧版结果可直接打开原报告，使用 `--report-only` 重算时需恢复与原计划匹配的代码和场景。
 
 ## 2. 单独测分割和抓法生成
 
@@ -44,11 +54,61 @@ bash scripts/visual_grasping/run.sh --suite variation_v1 --selection-only
 bash scripts/visual_grasping/run.sh --suite paired_v1 --modules-only
 ```
 
-- **目标选择**只把 RGB 和文字交给 SAM 3。用 MuJoCo 可见实例掩码计算交并比，IoU ≥ 0.5 算通过。无匹配、多匹配、服务错误分别记录。完全不可见的目标没有 IoU 值，仍保留在用例中。
+- **目标选择**只把 RGB 和文字交给 SAM 3。用 MuJoCo 可见实例掩码计算交并比，IoU ≥ 0.5 算通过。`effective_text` 和 `retried` 记录最后使用的短语和是否重试，`matching_masks` 是有效候选数，`selection_score` 是选中分数。多匹配时按最高分选一个，记为 `highest_score`。没有匹配记为 `miss`，服务错误单列。完全不可见的目标没有 IoU 值，仍保留在用例中。
 - **抓法生成**在 `--modules-only` 中单独使用可见真值掩码，保留相机深度误差。GraspGen-X 读取目标点云，预设路线额外使用物体真实位姿。记录原始候选数、几何筛选和前景避碰后的剩余数。这里不做局部微调、逆解、路径规划或夹持，无法据此判断实际抓取成功。
 - 打开 `index.html` 查看命中数和每张图，`modules.csv` 可按 `case_id` 关联，`modules.json` 提供分组统计。独立渲染与 ROS 抓取首帧的时刻和相机状态可能略有差异，分析某次实际失败时应查看该次记录。
 
+### 比较腕部观察角度
+
+先按上文准备评测场景和 SAM 3 服务，在仓库根目录运行[视角对照脚本](../../../../scripts/visual_grasping/compare_views.py)。每组物体静置一次，机械臂通过逆运动学切换观察姿态，不执行抓放。两次命令分别使用原始 28 个用例和另一组 240 个用例。每次使用新的输出目录。
+
+```bash
+export PYTHONPATH="$PWD/src/visual_grasping${PYTHONPATH:+:$PYTHONPATH}"
+export MUJOCO_GL=egl
+out=results/visual_grasping/benchmarks/wrist_views
+.venv/bin/python -m scripts.visual_grasping.compare_views --suite preset_texture_v1 \
+  --angles 0 15 30 --absent --output "$out/paired"
+.venv/bin/python -m scripts.visual_grasping.compare_views --suite variation_v1 \
+  --angles 0 15 30 --absent --output "$out/variation"
+```
+
+- `baseline` 取场景配置中的原始观察姿态。`--angles` 表示相机看向取料区中心的视线与竖直向下的夹角。正角度时相机位于中心的负 Y 侧。各视角保持安装外参、到中心的距离和中心在图像中的位置一致。
+- 使用 [0° 支架](../../../robots/gemini305/simulation.md#安装与坐标系)时，PickPlace 在上述约束下无法到达 45° 机位，因此两套场景默认比较 0°、15° 和 30°。[历史对照](../experiments/wrist_views.md)使用 STEP 原始的 20° 支架。
+- 脚本沿用 `tabletop.yaml` 的 SAM 3 阈值、原词无匹配时使用 `wrist_v1` 备用词的规则。加 `--absent` 后，每个目标另做一次移走该物体的误选检查。真值只参与评分。
+- `frames/` 保存各机位原图，`views.json` 保存六轴关节角、相机位置、视线和光轴角度。`queries.csv` 记录逐目标结果，`summary.csv` 按场景统计通过数、相对原姿态的新增与丢失、缺席误选数。
+
+### 同帧比较提示词和候选选择
+
+保持 SAM 3 服务运行，在仓库根目录执行。第一条测试当前提示词配置，生成可查看图像的标准报告。后两条通过[对照脚本](../../../../scripts/visual_grasping/compare_prompts.py)独立复现筛选和评测，输出目录须为新目录。
+
+```bash
+bash scripts/visual_grasping/run.sh --suite variation_v1 --selection-only --prompt-fallback wrist_v1
+export PYTHONPATH="$PWD/src/visual_grasping${PYTHONPATH:+:$PYTHONPATH}"
+export MUJOCO_GL=egl
+out=results/visual_grasping/benchmarks/sam3_prompts
+.venv/bin/python -m scripts.visual_grasping.compare_prompts --calibrate --output "$out/calibration"
+.venv/bin/python -m scripts.visual_grasping.compare_prompts --prompt-profile wrist_v1 --output "$out/evaluation"
+```
+
+- `--calibrate` 在独立摆放上逐条尝试[备选短语](../../../../src/visual_grasping/config/benchmarks/prompts/candidates.yaml)，生成 `candidates.csv` 和 `profile.yaml`。结果留在输出目录，不会直接改运行配置。使用自定义词表时，将选好的 `profile.yaml` 以新名称保存到 `src/visual_grasping/config/benchmarks/prompts/`，用文件名去掉后缀指定配置。
+- 对照脚本的 `--prompt-profile` 在相同画面上对比原词、直接换词和原词无匹配时重试。每条提示共用一次推理结果，分别统计仅接受唯一候选和取最高分两种策略。每次再单独移走目标检查误选。`queries.csv` 保留逐条结果，`summary.json` 汇总各组数据。可追加 `--recordings <套件结果目录>` 复查已保存的抓取首帧，要求包含 `attempts.csv` 和每次的 `selection.npz`、`reference.npz` 与 `evaluation.json`。详见[实验结果](../experiments/paired.md#腕部提示词和最高分选择)。
+- 完整执行可追加 `--prompt-fallback wrist_v1` 或 `--prompt-profile wrist_v1`，使用 `--report-only` 时保持该选项一致。程序先验证原始固定用例，再替换文本。提示变化的用例会获得新 `case_id`。跨提示词对照时按场景、布局、目标和重复编号对齐，并核实摆放及相机相同。
+
 ## 3. 完整执行与开环对照
+
+### 批量渲染
+
+批量仿真会隐藏 MuJoCo 和 RViz 窗口，腕部相机仍通过 GLFW 渲染。使用 [run.sh](../../../../scripts/visual_grasping/run.sh) 执行完整套件、批量 `--benchmark` 或 `--compare` 时，可通过 `VISUAL_GRASPING_RENDERER` 指定[显示选择方式](../../../../scripts/visual_grasping/batch_display.sh)。
+
+| 值 | 行为 |
+| --- | --- |
+| `auto`（默认） | 优先检查当前 `DISPLAY`，再检查当前用户拥有的本地 X11 套接字。使用首个可访问的硬件加速显示，找不到时回退到 Xvfb。缺少 `glxinfo` 时沿用已设置的 `DISPLAY` 并提示未验证。 |
+| `hardware` | 必须通过 `glxinfo -B` 检查，找不到硬件显示时拒绝启动该批仿真，适合正式复测。 |
+| `xvfb` | 强制使用虚拟显示，适合检查软件渲染对取帧的影响。 |
+
+在命令前加 `VISUAL_GRASPING_RENDERER=hardware` 即可只用硬件渲染。观察终端的 `Batch camera using` 和布局下 `simulation/launch.log` 中的 `Gemini 305 RGB-D rate`。后者约每 5 秒记录已发布的完整帧率。交互窗口、纯离线模块评测和回放不使用此显示选择逻辑。进近时频繁暂停可按[腕部相机时序复查](../experiments/rgbd_timing.md#复查方法)定位。
+
+### 执行套件
 
 按[构建 ROS 包](../simulation.md#构建-ros-包)准备控制环境并重新构建，安装两条路线的依赖。预设路线使用 FoundationPose 与筛选好的物体系抓法，在线路线使用 GraspGen-X，闭环时由 Point2Pose 跟踪。端到端运行中，真值掩码和轨迹只参与离线评分。`--videos` 需要带 `libx264` 的 FFmpeg，可省略。
 
@@ -57,9 +117,48 @@ bash scripts/visual_grasping/run.sh --suite paired_v1 --videos
 bash scripts/visual_grasping/run.sh --suite pick_place_open_v1 --videos
 ```
 
-需要更多摆放时，再执行 `bash scripts/visual_grasping/run.sh --suite variation_v1`。两条路线依次执行。默认每次在 `results/visual_grasping/benchmarks/<套件名>/<时间>/` 创建新目录，可用 `--output` 指定一个尚不存在的目录。
+需要更多摆放时，再执行 `bash scripts/visual_grasping/run.sh --suite variation_v1`。包含多条路线的套件依次执行。默认每次在 `results/visual_grasping/benchmarks/<套件名>/<时间>/` 创建新目录，可用 `--output` 指定一个尚不存在的目录。
 
 完整运行全部通过时返回 0，有未通过、不可用或回放复核错误时返回 1，参数或启动异常返回 2。独立模块测试正常完成时返回 0，漏检和无可用候选会保留在报告中。若模型服务调用出错，须先检查错误记录。
+
+### 带纹理 CAD 的完整抓放
+
+先完成[纹理资源和抓法库准备](README.md#选择-foundationpose-配准模型)，重新构建 `visual_grasping` 并启动 SAM 3。此套件沿用 `paired_v1.json` 的摆放和种子，只运行预设路线。配置文件中的 `cad: texture` 对应单独运行评测时的 `--route preset --cad texture`。省略 `cad` 时沿用 STL。
+
+```bash
+bash scripts/visual_grasping/run.sh --suite preset_texture_v1 --videos
+```
+
+按 `case_id` 将新结果的 `attempts.csv` 与 `paired_v1` 中 `route=preset` 的行一一匹配，核对抓法库摘要及 `cad` 列。单路线报告中的 `unpaired` 表示本轮未运行 Point2Pose。[第 25 节](../experiments/tracking.md#25-foundationpose-纹理抓放复测)使用进近缩放 0.22，[第 28 节](../experiments/tracking.md#28-foundationpose-统一降速复测)使用当前默认值 0.11。复测两档速度时，分别为 `tabletop.yaml` 中的 `staged_closed_loop.approach_scale` 设置对应值，每轮重新构建并运行上面的命令。核对结果目录中各布局的 `pipeline.yaml`，确认其余配置一致。重新采集的图像、深度噪声和规划结果可能变化。只比较相同观测下的配准效果时，使用[第 6 节](#6-foundationpose-纹理对照)。
+
+追加 `--prompt-fallback wrist_v1` 可复现[第 29 节的备用提示词抓放](../experiments/tracking.md#29-foundationpose-备用提示词抓放复测)。与原提示词比较时，按[同帧对照的配对规则](#同帧比较提示词和候选选择)核实用例，避免因提示词变化遗漏记录。
+
+### 区分文字定位和掩码分割
+
+按上节准备网格、抓法库、ROS 包与 SAM 3 服务。在当前的两个 30° 场景下执行 28 次抓放。套件完成后，即使严格评分有失败，也可使用保留下来的首帧做离线对照。每次指定新的输出目录。
+
+```bash
+base=results/visual_grasping/benchmarks
+run="$base/preset_texture_30deg"
+VISUAL_GRASPING_RENDERER=hardware bash scripts/visual_grasping/run.sh \
+  --suite preset_texture_v1 --prompt-fallback wrist_v1 --videos --output "$run"
+```
+
+保持 SAM 3 服务运行，在仓库根目录运行[提示对照脚本](../../../../scripts/visual_grasping/compare_cues.py)。第一条命令回放实际抓放首帧，需要匹配的场景文件、套件的 `attempts.csv` 和每次的 `selection.npz`、`reference.npz`、`evaluation.json`。第二条命令可独立运行，用 `variation_v1` 的 60 组摆放查询 240 次，再移走每个目标各查一次。
+
+```bash
+export PYTHONPATH="$PWD/src/visual_grasping${PYTHONPATH:+:$PYTHONPATH}"
+export MUJOCO_GL=egl
+base=results/visual_grasping/benchmarks
+.venv/bin/python -m scripts.visual_grasping.compare_cues \
+  --recordings "$base/preset_texture_30deg" --output "$base/sam3_30deg/recorded"
+.venv/bin/python -m scripts.visual_grasping.compare_cues --output "$base/sam3_30deg/variation"
+```
+
+- `queries.csv` 保留每次查询的提示、得分和 IoU。`summary.json` 和 `per_target.csv` 分别按场景和物体统计通过、漏检、低 IoU 与目标缺席时的误选。变化量以默认文字阈值为基准。
+- 回放首帧时，脚本会核对场景 XML 摘要。对于正常阈值下漏检且有[备选短语](../../../../src/visual_grasping/config/benchmarks/prompts/candidates.yaml)的物体，逐条测试尚未尝试的短语，将所有结果另存到 `alternatives.csv`，不计入通过率。
+- 文字分支按较低的 `--relaxed` 阈值（默认 0.25）获取候选，再按两个阈值分别判断原词是否命中，未命中才尝试备用词。每次只取最高分。正式抓放保持配置中的 0.5。
+- 点提示分支只用于有目标的图像。在仿真真值掩码中选取离边缘最远的像素，单独调用交互分割。这个点已给出物体位置，不能用于估计自动定位成功率。结果解读见[同帧提示对照](../experiments/sam3_30deg.md#同帧提示对照)。
 
 ## 4. 定位失败
 
@@ -71,6 +170,7 @@ bash scripts/visual_grasping/run.sh --suite pick_place_open_v1 --videos
 | --- | --- |
 | `report.json` | 分场景和路线统计可用率、失败阶段、按物体的成功率、配准误差、跟踪误差和各阶段耗时 |
 | `attempts.csv` | 每个计划任务一行，缺失结果也保留。`unavailable` 单列，不进入物理成功率分母 |
+| `planning.csv` | 有[分段规划记录](../guides/ros.md#查看规划失败)时生成。用 `job` 和 `case_id` 匹配抓取任务，用 `order` 查请求顺序。每行表示一次规划或开口检查失败，`success` 只表示该段是否通过，不能用行数统计抓取成功率 |
 | `pairs.csv` | 同一场景、策略和 `case_id` 下，记录两条路线均成功、仅一条成功、均失败或未配对 |
 | `evaluation.json`、`result.json`、`task.log` | 单次物理评分、任务阶段及控制器返回的详细原因 |
 | `selection.npz`、`selection.png`、`reference.npz` | 实际首帧、预测掩码及可视化、关节和物体位姿采样 |
@@ -91,3 +191,148 @@ bash scripts/visual_grasping/run.sh --suite paired_v1 --report-only --videos --o
 
 - 只改路线或策略时，新建 YAML 并复用原 JSON。例如开环对照复用了闭环的 PickPlace 子集。可用 `strategies: [open_loop, staged_closed_loop, visual_servoing]` 依次比较三种策略。
 - 改动目标提示、资产或摆放协议时，新建 YAML 并将 `fixtures` 改为新文件名。先运行 `bash scripts/visual_grasping/run.sh --suite my_suite --freeze` 生成一次，随后用 `--plan-only` 核对清单。将 `my_suite` 换成 YAML 文件名去掉扩展名。生成器拒绝覆盖已有 JSON。
+
+## 6. FoundationPose 纹理对照
+
+[对照脚本](../../../../scripts/visual_grasping/compare_cad.py)比较首帧配准、一次静止更新和预设抓法的几何可用性。先按[评测准备](README.md#1-准备仿真和物体)构建物体和场景，安装[跟踪环境](../simulation.md#场景与跟踪环境)中的 FoundationPose 及其掩码复核依赖，准备当前夹爪的[预设抓法库](../../grasp_editor/guides/editing.md)。使用第 1 节的评测依赖，运行时无需启动 ROS、SAM 3 或 GraspGen-X 服务。
+
+在仓库根目录执行。输出目录每次新建，重复测试请更换目录。第一条测试使用固定摆放和仿真可见掩码，第二条只测四个物体的额外摆放，并加入当前 STL 基线。
+
+```bash
+source scripts/env.sh
+export PYTHONPATH="src/visual_grasping${PYTHONPATH:+:$PYTHONPATH}"
+out="results/visual_grasping/benchmarks/foundationpose_texture/$(date +%Y%m%d_%H%M%S)"
+
+python -m scripts.visual_grasping.compare_cad --suite paired_v1 --output "$out/paired_v1"
+python -m scripts.visual_grasping.compare_cad --suite variation_v1 \
+  --targets tape cereal vitamins can --include-stl --output "$out/variation_v1"
+```
+
+若已完成[整条路线的配对评测](#3-完整执行与开环对照)，可回放当时保存的 RGB-D、内参、相机外参和经过滤的 SAM 3 掩码。沿用上面的终端环境，将 `run_dir` 指向包含 `attempts.csv` 的结果目录。回放模式自动加入 STL 基线。
+
+```bash
+run_dir=results/visual_grasping/benchmarks/paired_v1_20261216
+python -m scripts.visual_grasping.compare_cad --recordings "$run_dir" --output "$out/recorded"
+```
+
+| 组别 | 输入 | 比较用途 |
+| --- | --- | --- |
+| `stl` | 当前 `meshes/cad.stl` | 复核现有路线，衡量更换 CAD 文件的整体影响 |
+| `flat` | 保留纹理坐标的网格，表面统一为 STL 默认灰色 | 固定接缝、顶点法线和纹理采样过程 |
+| `texture` | 同一网格，使用物体原始 RGB 贴图 | 与 `flat` 配对，单独衡量贴图颜色与图案的作用 |
+
+[推理进程](../../../../src/visual_grasping/visual_grasping/evaluation/cad_worker.py)逐次重新配准，固定输入并将时间戳推进 150 ms 后再更新一次。候选按原预设顺序变换，执行指尖高度、轴向余量与前景避碰检查。省略局部微调、逆解、MoveIt 规划和物理抓放。
+
+- `settings.json` 保存跟踪参数。`cases.json` 保存目标、摆放编号、评分真值和跳过原因。没有可用首帧或显式纹理坐标的用例不进入配对。
+- `poses.jsonl` 中的 `case` 是 `cases.json` 从零开始的下标。每个组别记录首帧和一次更新的位姿，配准失败则记录原因。
+- `metrics.csv` 的 `mm`、`deg` 是首帧位置和按配置考虑对称性的角度误差。`raw_deg` 保留原始角度，`axis_deg` 只比较估计与真实物体 Z 轴的夹角。`drift_mm`、`drift_deg` 衡量同帧更新相对首帧的变化。`feasible` 为通过几何和前景检查的抓法数。
+- `summary.json` 的 `within_5mm_5deg` 统计位置误差 ≤ 5 mm 且角度误差 ≤ 5° 的用例，`feasible` 统计至少有一个通过筛选的抓法的用例。配准失败计入总数，误差中位数仅统计有输出的帧。5 mm 和 5° 是本实验的诊断阈值，控制器阈值保持原值。
+
+实测结果见[第 24 节](../experiments/tracking.md#24-foundationpose-纹理对照)。
+
+## 7. FoundationPose 迭代次数对照
+
+使用[带纹理 CAD 的完整抓放](#带纹理-cad-的完整抓放)生成的结果目录。保留原始 `attempts.csv`、场景、网格、各布局的 `tracking.yaml` 和每次尝试的 `observation.npz`、`reference.npz`、`result.json`。依赖与[纹理对照](#6-foundationpose-纹理对照)相同。无需运行 ROS 或重新规划。以下命令在仓库根目录执行，将 `recordings` 改为实际包含 `attempts.csv` 的目录。
+
+```bash
+source scripts/env.sh
+export PYTHONPATH="src/visual_grasping${PYTHONPATH:+:$PYTHONPATH}"
+recordings=results/visual_grasping/benchmarks/preset_texture_v1/REPLACE_WITH_RUN
+out="results/visual_grasping/benchmarks/foundationpose_iterations/$(date +%Y%m%d_%H%M%S)"
+
+python -m scripts.visual_grasping.compare_iterations --recordings "$recordings" \
+  --register 1 3 5 8 --track 1 2 3 5 --output "$out"
+```
+
+[回放脚本](../../../../scripts/visual_grasping/compare_iterations.py)核对场景摘要，读取原始首帧和 SAM 3 选择结果，按跟踪采样时刻还原腕部视角。后续深度图重新施加 Gemini 305 噪声。[推理进程](../../../../src/visual_grasping/visual_grasping/evaluation/iteration_worker.py)分别测试首帧配准次数。跟踪对照只使用原记录指定的配准次数，默认 5 次。各分支共享同一个初始位姿，单独重置 SAM 2.1 视频状态。`--register` 必须包括原记录指定的次数。
+
+### 复查关键物体
+
+以下两组命令沿用上面的变量。先只换后续深度图的噪声种子，再单独改变跟踪更新间隔。
+
+```bash
+for seed in 306 307; do
+  python -m scripts.visual_grasping.compare_iterations --recordings "$recordings" \
+    --targets supplement ink ramekin --register 5 --track 2 3 5 \
+    --depth-seed "$seed" --output "$out/seed_$seed"
+done
+
+for seed in 305 306 307; do
+  python -m scripts.visual_grasping.compare_iterations --recordings "$recordings" \
+    --targets supplement ink ramekin --register 5 --track 2 \
+    --depth-seed "$seed" --max-gap-ms 120 --output "$out/gap120_$seed"
+done
+```
+
+`--max-gap-ms` 只在相邻跟踪更新之间补充视角，保留首帧到首次更新的等待时间。将超过给定时长的间隔等分，按新增时间戳读取最近的仿真记录并重新渲染。新增帧单独使用随机数流，原时间戳的深度噪声保持不变。这是离线采样实验，无法保证在线系统达到该更新频率。
+
+### 读取回放结果
+
+- `settings.json`、`poses.jsonl` 保存参数、用例顺序、位姿和跟踪状态。使用同一批记录和同一输出目录加 `--rescore` 可从已保存的位姿重新算分并更新表格。
+- `registrations.csv` 记录首帧相对真值的误差。`original_mm` 和 `original_deg` 单独比较本次配准与上次完整抓放的初始估计。
+- `frames.csv` 的 `steps=recorded` 对应完整抓放的原始日志。数值行对应离线迭代次数。`change_mm/deg` 表示抓取点相对锁定位置的修正幅度，`error_mm/deg` 表示该修正与仿真目标实际运动造成的抓取点变化之差。`axis_error_deg` 只评估物体 Z 轴方向，便于辨别绕轴漂移。
+- `sequences.csv` 和 `summary.json` 分别按轨迹和参数汇总。无输出的帧保留在分母里，误差留空。`interrupted` 统计至少一帧位姿不可用的轨迹。`over_limit` 记录超过首帧修正阈值的帧数，`over_limit_paths` 记录涉及的轨迹数。两项仅用于诊断。缺少 `over_limit_paths` 的历史报告曾将超阈值轨迹也计入 `interrupted`。补帧实验另存 `matched_sequences.csv`，只统计原有时间戳。
+
+对照结果及局限见[第 26 节](../experiments/tracking.md#26-foundationpose-迭代次数与更新间隔)。
+
+## 8. 进近速度与轴对称抓放
+
+沿用[带纹理 CAD 的完整抓放](#带纹理-cad-的完整抓放)的场景、预设库及环境。先[重新构建 ROS 包](../simulation.md#构建-ros-包)并启动 SAM 3。在仓库根目录运行以下命令。每次保留布局内全部四个物体，只向系统指定一个文字目标。
+
+- `--approach-scale` 覆盖本次分阶段闭环移向预抓取点及其重规划的关节速度和加速度缩放系数，范围为 `(0, 1]`。省略时读取 [tabletop.yaml](../../../../src/visual_grasping/config/tabletop.yaml) 的 `staged_closed_loop.approach_scale`，当前为 0.11。只有配置中也未指定该值时，才沿用 `moveit.velocity_scale` 的 0.22。下方命令显式指定各组的缩放系数，以复现原实验。
+- `--axial-symmetry` 为指定 `--target` 启用 `preset.symmetry.<网格名>: axial`，仅用于预设路线的 `targeted` 或 `single` 模式。只有物体形状、夹持接触和任务目标都允许绕 CAD 原点的 Z 轴旋转时才使用。首帧抓法方向、指垫余量筛选和进近反馈都会受影响。保留原评测协议和真值评分口径。
+
+### 运行三轮配对实验
+
+```bash
+runs="results/visual_grasping/benchmarks/foundationpose_motion/$(date +%Y%m%d_%H%M%S)"
+common=(--benchmark gso_tabletop --route preset --cad texture --mode targeted
+        --sampling random --seed 20261216 --repetitions 1 --camera-model gemini305
+        --fixtures src/visual_grasping/config/benchmarks/suites/paired_v1.json
+        --strategy staged_closed_loop)
+
+run_approach_trial() {
+  local name="$1" variant="$2" code=0
+  shift 2
+  bash scripts/visual_grasping/run.sh "${common[@]}" --target "$name" \
+    --output "$runs/${name}_${variant}" "$@" || code=$?
+  if (( code > 1 )); then return "$code"; fi
+}
+
+for round in 1 2 3; do
+  for name in ink ramekin supplement; do
+    if [[ "$name" == ink ]]; then
+      variant=slow
+      extra=(--approach-scale 0.11)
+    else
+      variant=axial
+      extra=(--approach-scale 0.22 --axial-symmetry)
+    fi
+    if (( round != 2 )); then run_approach_trial "$name" "base$round" --approach-scale 0.22 || break 2; fi
+    run_approach_trial "$name" "$variant$round" "${extra[@]}" || break 2
+    if (( round == 2 )); then run_approach_trial "$name" "base$round" --approach-scale 0.22 || break 2; fi
+  done
+done
+```
+
+脚本保留返回码 1 的失败用例。每轮使用相同摆放，重新采集图像、分割、配准、规划并执行。确认 18 个子目录各有一个 `summary.csv`。要覆盖新的布局或摆放，另建结果目录，避免混合不同用例。
+
+### 复核相机运动和抓取点修正
+
+保持 `runs` 指向上一步输出的父目录，在项目 Python 环境中离线运行。
+
+```bash
+source scripts/env.sh
+export PYTHONPATH="src/visual_grasping${PYTHONPATH:+:$PYTHONPATH}"
+python -m scripts.visual_grasping.compare_approach --runs "$runs" \
+  --axial-targets ramekin supplement
+```
+
+[复核脚本](../../../../scripts/visual_grasping/compare_approach.py)按目标核对用例、CAD 类型和抓法库，按场景摘要检查回放文件。每个子目录只允许一次指定目标的预设分阶段闭环尝试。
+
+| 文件 | 指标 |
+| --- | --- |
+| `approach.csv` | 每次执行的结果、选中抓法、进近缩放、移动中采样间隔中位数 `moving_gap_ms` 和全程最大相邻视角变化。`peak_shift_px` 为物体 CAD 原点投影在相邻两张图上的最大位移 |
+| `exposures.csv` | 每次跟踪采图时间、相机相对上次采图的平移和转角、推理耗时、抓取点修正。`clearance_mm` 与 `foreground_clear` 是对停稳时刻抓法的桌面和背景复核 |
+
+`--axial-targets` 额外对未启用对称性的跟踪日志做离线比较。在原始抓取点和原采样序列上只消除绕轴分量，结果见 `locked_axial_mm` 和 `locked_axial_deg`。它不修改原执行结果，也不预测换抓法后的运动。详见[第 27 节](../experiments/tracking.md#27-进近速度与轴对称抓放)。

@@ -1,0 +1,15 @@
+# SDL selects by the joystick name before applying the controller mapping.
+device_name: Xbox Series X Controller
+# Linux hid-microsoft, Bluetooth 045e:0b13, firmware 0509. The SDL 2.0.20
+# default swaps the right stick with a trigger and moves both shoulders.
+sdl_mapping: "050000005e040000130b000009050000,Xbox Series X Bluetooth,a:b0,b:b1,x:b3,y:b4,leftshoulder:b6,rightshoulder:b7,back:b10,start:b11,guide:b12,leftstick:b13,rightstick:b14,leftx:a0,lefty:a1,rightx:a2,righty:a3,lefttrigger:a5,righttrigger:a4,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,platform:Linux,"
+deadzone: 0.10
+precision_scale: 0.20
+linear_speed_m_s: 0.15
+angular_speed_rad_s: 0.7853981634
+linear_accel_m_s2: 0.6
+angular_accel_rad_s2: 3.14
+input_timeout_s: 0.15
+reset_hold_s: 1.2
+# Only used to seed the simulator. Keep the original stock keyframes unchanged.
+start_joints_rad: [0.327231854, 0.09910413, -1.948362695, 0.278466254, 1.570796222, -1.243554231]

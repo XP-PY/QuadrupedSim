@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 
 from .fixtures import SUITES, case_id, read_cases
 from .pick_place import configure
-from .protocol import layout_fingerprint, load_protocol, scene_path
+from .protocol import apply_prompt_profile, layout_fingerprint, load_protocol, scene_path
 
 
 def datasets(suite):
@@ -17,6 +17,8 @@ def datasets(suite):
         spec = load_protocol(name)
         configure(spec, "targeted", "random", suite["seed"])
         frozen = read_cases(SUITES / suite["fixtures"], spec, repetitions)
+        if suite.get("prompt_profile"):
+            apply_prompt_profile(spec, suite["prompt_profile"], fallback=suite.get("prompt_fallback", False))
         for layout in frozen:
             if ET.parse(scene_path(spec, layout)).getroot().get("model") != layout_fingerprint(spec, layout):
                 raise ValueError(f"Rebuild stale scene: {name}/{layout}.")

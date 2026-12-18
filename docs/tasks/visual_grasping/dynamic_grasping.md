@@ -4,7 +4,7 @@
 
 **物体移动后，夹爪怎样继续抓住原先选定的部位？**
 
-两条路线都在首帧确定抓法，记录夹爪相对物体的位置和方向。物体移动后，跟踪器估计它的运动，控制器据此更新夹爪的目标位姿。这样可以避免每帧重新生成候选时，抓取点从物体的一侧跳到另一侧。
+两条路线都在首帧选定抓法，记录夹爪相对物体的位置和方向。物体移动后，跟踪器估计它的运动，控制器据此更新夹爪的目标位姿。预设路线在修正后的抓法失去净空时可以停下改选，正常跟踪时保持原抓法。
 
 | 技术路线 | 需要的物体信息 | 首帧如何确定抓法 | 进近时跟踪什么 |
 |---|---|---|---|
@@ -44,15 +44,21 @@ flowchart TD
 ```mermaid
 flowchart TD
     subgraph offline["离线建库"]
-        cad["目标 CAD + 夹爪几何"] --> editor["生成候选，人工筛选排序"]
+        cad["目标 CAD + 夹爪几何"] --> editor["按周向采样并测试抬升，或手动筛选"]
         editor --> lib["物体坐标系下的抓法库"]
     end
     subgraph online["首帧定位"]
-        obs["RGB-D + 目标提示"] --> mask["SAM 3 分割目标"]
+        obs["RGB-D + 目标提示"] --> mask["SAM 3 初始分割"]
         mask --> pose["FoundationPose 配准 CAD"]
+        obs --> split["按点到 CAD 表面的距离重新划分点云"]
+        pose --> split
     end
     lib --> candidates["计算各候选的 TCP 位姿"]
     pose --> candidates
+    pose --> collision["按估计位姿放置 CAD 碰撞网格"]
+    split --> obstacles["用剩余点云检查夹指净空并生成障碍盒"]
+    obstacles --> plan
+    collision --> plan
     candidates --> plan["按优先级筛选并规划路径"]
     plan -->|全部失败| refine["小幅调整并重新检查"]
     plan -->|可行| lock["锁定抓取和预抓取位姿"]
@@ -65,18 +71,19 @@ flowchart TD
     class lock,control chosen
 ```
 
-1. **离线建库。** 用 [Grasp Editor](../grasp_editor/README.md) 从 CAD 生成候选，人工检查夹取位置、夹爪开口和进近方向。将选中的抓法按优先级保存为 YAML。使用 GraspGen-X 生成候选时，模型只在建库阶段运行。
+1. **离线建库。** 用[几何生成脚本](guides/cad_presets.md)每隔 15° 搜索一次抓法，通过进近、接触和抬升检查后，按优先级保存为 YAML。也可用 [Grasp Editor](../grasp_editor/README.md) 检查和调整抓法。
 2. **在线定位。** [FoundationPose](../../../src/visual_grasping/visual_grasping/perception/target_tracking/foundationpose.py) 将目标 CAD 与首帧 RGB-D 和掩码对齐。[预设生成器](../../../src/visual_grasping/visual_grasping/perception/grasp_generation/preset.py)用物体在规划坐标系中的位姿乘以库中的相对位姿，得到每个候选的 TCP 目标。建库与注册必须使用相同的模型原点、轴向和尺度。下式中 `@` 表示矩阵乘法。
 
    ```text
    T_planning_tcp = T_planning_object @ T_object_tcp
    ```
 
-3. **选择并跟踪。** 优先采用库中第一个通过几何和完整路径检查的抓法。全部失败时，默认在 TCP 局部坐标系中[小范围调整](../../../src/visual_grasping/visual_grasping/planning_execution/preset_refinement.py)并重新验证，保留原始位姿库。进近时继续跟踪同一 CAD。若 CAD 投影与 SAM 2.1 跟踪的掩码持续不吻合，在目标重新可见且深度有效时尝试[重新注册](experiments/tracking.md#91-两个后端如何恢复)。
+3. **划分目标与环境。** SAM 3 只负责找到目标并提供初始掩码。配准成功后，按[到 CAD 表面的距离](guides/ros.md#配准后划分点云)重新识别目标点，剩余点用于夹指净空检查和环境建模。这样可以避免把漏分的目标部位当成固定障碍物。
+4. **选择并跟踪。** 优先采用库中第一个通过几何和完整路径检查的抓法。全部失败时，默认在 TCP 局部坐标系中[小范围调整](../../../src/visual_grasping/visual_grasping/planning_execution/preset_refinement.py)并重新验证，保留原始位姿库。进近时继续跟踪同一 CAD。若 CAD 投影与 SAM 2.1 跟踪的掩码持续不吻合，在目标重新可见且深度有效时尝试[重新注册](experiments/tracking.md#91-两个后端如何恢复)。
 
 ## 进近控制与执行
 
-机械臂先移到**预抓取位姿**，即沿夹爪接近方向从抓取点退开一段距离的位置，再靠近物体并合爪。如果没有可行抓法，任务在进近前结束。
+机械臂先移到**预抓取位姿**，即沿夹爪接近方向从抓取点退开一段距离的位置，再靠近物体并合爪。默认采用[分段规划](guides/ros.md#分段规划)，OMPL 负责移动到预抓取点及带物转运，最终接近、抬升、放置和撤回走直线。如果没有可行抓法，任务在进近前结束。
 
 两个跟踪器都将[目标位姿](../../../src/visual_grasping/visual_grasping/perception/target_tracking/__init__.py)转换到同一个规划坐标系，转换时使用图像采集时刻的相机位姿。记 `T0` 和 `Tt` 为目标参考系在首帧和当前帧的 4×4 位姿矩阵，`G0` 为首帧选定的 TCP 位姿。[跟踪反馈](../../../src/visual_grasping/visual_grasping/planning_execution/control_strategies/feedback.py)先计算物体相对首帧的运动 `ΔT`，再更新 TCP 目标 `Gt`。
 
@@ -85,7 +92,7 @@ flowchart TD
 Gt = ΔT @ G0
 ```
 
-例如，只有手腕相机移动时，静止物体在图像中的位置会变化，但理想情况下 `Gt` 保持不变。如果物体沿 Y 轴平移 20 mm，抓取点、预抓取点和目标碰撞盒都应沿 Y 轴平移 20 mm。
+例如，只有手腕相机移动时，静止物体在图像中的位置会变化，但理想情况下 `Gt` 保持不变。如果物体沿 Y 轴平移 20 mm，抓取点、预抓取点和[目标碰撞几何](guides/ros.md#障碍物与规划)都应沿 Y 轴平移 20 mm。预设路线使用 CAD 网格，在线生成路线使用深度包围盒。
 
 ```mermaid
 flowchart TD
@@ -93,10 +100,16 @@ flowchart TD
     valid -->|否| pause["暂停进近，等待恢复"]
     pause -->|重试| frame
     pause -->|超时| stop["结束任务"]
-    valid -->|是| update["更新 TCP 目标和碰撞盒"]
+    valid -->|是| update["更新 TCP 目标和碰撞几何"]
     update --> move["分阶段重规划或视觉伺服"]
     move --> check{"复核通过？"}
-    check -->|仍需对准| frame
+    check -->|净空不足、路径不可行或对准未收敛| change{"允许改选预设抓法？"}
+    move -->|执行故障| stop
+    change -->|否| stop
+    change -->|是| retry["停稳，复查其他候选和完整路径"]
+    retry -->|可行| frame
+    retry -->|无可用候选| stop
+    check -->|仍有对准重试次数| frame
     check -->|是| finish["下降、合爪、搬运和放置"]
     classDef chosen fill:#dcfce7,stroke:#15803d,color:#14532d
     class finish chosen
@@ -110,7 +123,9 @@ flowchart TD
 | `visual_servoing` | 远距离由 MoveIt 规划，近距离切换到 MoveIt Servo，按最新跟踪结果修正速度，距抓取点约 45 mm 时停下复核 |
 | `open_loop` | 作为对照，跳过上图的跟踪与校正，执行首帧计划。预设路线仍需完成首次 CAD 注册 |
 
-跟踪丢失或图像过期时，控制器暂停进近。对准后重新检查夹爪净空和剩余路径，再取一帧确认目标仍在容差内。修正超限、路径不安全或重试耗尽时终止任务。**视觉修正到下降前的复核为止。** 最后一段下降和合爪沿用已验证的轨迹，非目标障碍物仍使用首帧观测。
+相对首帧的 TCP 修正量超过 5 cm 或 30° 时，只在[跟踪日志](guides/interactive.md#选择控制策略)中标记。控制器继续使用修正后的抓取位姿。跟踪丢失或图像过期时，控制器暂停进近。
+
+对准后重新检查夹爪净空和剩余路径，再取一帧确认目标仍在容差内。跟踪有效但抓法无法继续时，预设路线可在[下降前改选抓法](guides/ros.md#下降前改选抓法)。改选后以新抓法在首帧的 TCP 作为 `G0`，保留原有 `T0`，避免重复施加位姿修正。没有可用候选或耗尽重选次数后仍失败时终止任务。**视觉修正到下降前的复核为止。** 最后一段下降沿用已验证的轨迹，非目标障碍物仍使用首帧观测。
 
 ## Demo
 
@@ -133,7 +148,7 @@ bash scripts/visual_grasping/run.sh \
 
 ### 示例二 用预设抓法抓取方块
 
-`stock` 场景用文字提示 `red cube` 选择方块。首次运行先启动位姿编辑器，已有 `cube.yaml` 时跳过这一步。
+`stock` 场景用文字提示 `red cube` 选择方块。使用 CTAG2F120D 时，可先[批量生成并启用](guides/cad_presets.md#生成和启用)方块和圆瓶的抓法。已有 `cube.yaml` 时直接启动抓取。若想手动建库，先打开位姿编辑器。
 
 ```bash
 bash scripts/grasp_editor/run.sh

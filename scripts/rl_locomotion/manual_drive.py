@@ -53,6 +53,8 @@ class Viewer:
             self.overview = not self.overview
         elif key == glfw.KEY_F:
             self.drive.toggle_loss()
+        elif key == glfw.KEY_C:
+            self.drive.toggle_calibration()
 
     def scroll(self, _window, _dx, dy) -> None:
         """Zoom the active view without changing the physics model."""
@@ -130,7 +132,11 @@ class Viewer:
         velocity = drive.data.qvel
         speed = velocity[:3] @ drive.base.xmat.reshape(3, 3)[:, 0]
         state = "PAUSED" if self.paused else "DRIVE" if drive.targets.any() else "HOLD"
-        loss = "+0.36 Nm" if drive.extra_loss else "Original"
+        profile = "Original"
+        if drive.calibrated:
+            profile = "Calibrated"
+        elif drive.extra_loss:
+            profile = "+0.36 Nm"
 
         def panel(x, y, w, h):
             """Draw a dark panel and return a writer for its OpenGL viewport."""
@@ -147,7 +153,9 @@ class Viewer:
         label(16, 57, f"{state}      {drive.data.time:.1f} s", GOLD if self.paused else WHITE)
         label(16, 83, f"Speed   {speed:+.2f} m/s")
         label(16, 109, f"Turn      {velocity[5]:+.2f} rad/s")
-        label(16, 135, f"Resistance    {loss}", GOLD if drive.extra_loss else MUTED)
+        label(
+            16, 135, f"Ground    {profile}", GOLD if drive.extra_loss or drive.calibrated else MUTED
+        )
         label = panel(width - 300, 16, 284, 150)
         label(16, 28, "rad/s", MUTED)
         label(86, 28, "Target", GOLD)
@@ -168,11 +176,11 @@ class Viewer:
             f"{view}     X {x:.2f} m     Y {y:.2f} m     Heading {yaw:.0f} deg",
             MINT,
         )
-        hints = "WASD  Drive    Space  Pause    R  Reset    F  Loss    V  View    Esc  Exit"
+        hints = "WASD Drive   Space Pause   R Reset   C Fit   F Loss   V View   Esc Exit"
         if width >= 1150:
             hints = (
-                "W/S  Drive     A/D  Turn     Space  Pause     R  Reset     F  Resistance"
-                "     V  View     Drag / Scroll  Camera     Esc  Exit"
+                "W/S Drive    A/D Turn    Space Pause    R Reset    C Calibration    F Loss"
+                "    V View    Drag / Scroll Camera    Esc Exit"
             )
         label(20, 53, hints, MUTED)
 

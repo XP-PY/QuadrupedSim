@@ -1,0 +1,3 @@
+algorithm: fast_lio
+source: simulation
+lidar: front

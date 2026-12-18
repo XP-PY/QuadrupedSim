@@ -6,7 +6,7 @@
 
 | [双料箱分拣](../../../scenes/visual_grasping/robosuite_pick_place.md) | [GSO 桌面](../../../scenes/visual_grasping/nova5_tabletop.md#扫描物体评测) |
 | --- | --- |
-| ![双料箱腕部视图](../images/sorting_000.png) | ![GSO 第一组腕部视图](../images/group_1_000.png) |
+| ![双料箱腕部视图](../images/sorting_raised_wrist.png) | ![GSO 第一组腕部视图](../images/group_1_raised_wrist.png) |
 | [robosuite_pick_place](../../../../src/visual_grasping/config/benchmarks/robosuite_pick_place.yaml) · 4 个物体各放入指定分区 | [gso_tabletop](../../../../src/visual_grasping/config/benchmarks/gso_tabletop.yaml) · 20 个原尺寸扫描物体分 5 组，放到同一绿色区域 |
 
 首次运行先准备[物体和场景](#1-准备仿真和物体)及[感知模型](#2-准备-ros-和感知模型)。环境就绪后，可直接[手动预览](#3-预览和手动执行)、运行 [PickPlace](#pickplace) 或 [GSO](#gso-桌面)，再[读取评分](#5-读取结果)。
@@ -26,19 +26,27 @@ python -m scripts.visual_grasping.check_benchmark --repetitions 3
 
 - 下载器只获取清单引用的文件，按固定版本和 SHA-256 校验。可用 `--source robosuite` 或 `--source google_scanned_objects` 单独下载。原始文件缓存到 `$SHARED_ROOT/.cache/quadrupedsim/objects/`，可用 `--cache` 指定已复制的缓存目录。构建和检查命令支持 `--benchmark` 限定单个评测集。
 - 双料箱直接载入 robosuite 官方 BinsArena 及贴图。由简化料箱升级时需重跑上述准备、构建和检查命令。GSO 继续使用 Nova 5 桌面。
-- 每个物体在 `sim/objects/<collection>/<id>/` 下生成 `model.xml`、`metadata.json`、网格和纹理。配准用的 `meshes/cad.stl` 与仿真物体采用同一局部原点，以米为单位。下载内容和生成的场景 XML 不进入 Git。
+- PickPlace 和 GSO 的初始视线均与竖直向下成 [30°](../experiments/sam3_30deg.md)。已有资产可直接重跑构建和检查命令。可按[视角对照步骤](paired.md#比较腕部观察角度)复查分割效果。
+- PickPlace 和 GSO 评测场景使用椭圆摩擦锥和 `impratio=10`，减少长时间静置时的物体滑动。已有资产可复用，更新旧场景时重新运行上面的构建和检查命令，并按下节更新 ROS 包。普通桌面和狗背抓取场景保持原配置。详见[静置漂移对照](../experiments/contact_drift.md#接触参数对照)。
+- 每个物体在 `sim/objects/<collection>/<id>/` 下生成 `model.xml`、`metadata.json`、网格和纹理。`meshes/cad.stl` 与仿真物体采用同一局部原点，以米为单位。存在显式纹理坐标时，还会生成 `meshes/cad_uv.npz`，其中保存几何、纹理坐标和 RGB 贴图。已下载过旧版物体时也要重新执行 `python scripts/objects/prepare.py`，生成纹理文件和 `metadata.json` 中的 `cad_uv` 标记。下载内容和生成的场景 XML 不进入 Git。
 - 检查脚本使物体落稳 0.8 秒，验证复位位移和每个目标是否在腕部画面中可见且具有有效深度。加 `--output results/visual_grasping/benchmarks/views` 可保存各组的腕部彩色图。此检查无需 ROS 和模型权重，不能确认 SAM 3 已正确分割物体。
 
 ## 2. 准备 ROS 和感知模型
 
-在新的终端按[构建 ROS 包](../simulation.md#构建-ros-包)准备 ROS 2 Humble、MoveIt 和 MuJoCo 控制插件，更新源码后重新构建 `visual_grasping`。两条路线都需要 [SAM 3](../simulation.md#sam-3-目标选择)。无桌面的批处理还需安装 `xvfb` 和 `xauth`。
+在新的终端按[构建 ROS 包](../simulation.md#构建-ros-包)准备 ROS 2 Humble、MoveIt 和 MuJoCo 控制插件，更新源码后重新构建 `visual_grasping`。两条路线都需要 [SAM 3](../simulation.md#sam-3-目标选择)。[批量渲染](paired.md#批量渲染)默认优先使用硬件加速，正式复测建议指定 `VISUAL_GRASPING_RENDERER=hardware`，避免软件渲染降低相机帧率。
 
 | 路线 | 额外依赖 | 目标信息 |
 | --- | --- | --- |
 | `--route point2pose` （默认） | [GraspGen-X](../simulation.md#graspgen-x-抓取生成)，闭环时还需 [Point2Pose](../simulation.md#场景与跟踪环境) | 当前 RGB-D 和用户提示，在线生成候选 |
 | `--route preset` | [FoundationPose](../simulation.md#场景与跟踪环境) 和已筛选的抓法库 | 同一提示、目标 CAD 和物体系抓法 |
 
-使用 `preset` 时，先准备物体，再启动或重启 [Grasp Editor](../../grasp_editor/README.md#打开编辑器)，按实际夹爪[筛选并保存抓法](../../grasp_editor/guides/editing.md)。选择 `robosuite_can` 对应分拣的 `can`，选择 `gso_dog` 对应桌面的 `dog`。默认库位于 `results/grasp_editor/libraries/ctag2f120d/<模型标识>.yaml`。未保存、格式错误或夹爪不匹配的库会标为不可用。
+使用 `preset` 时，先准备物体，再[按 CAD 周向生成抓法并启用](../guides/cad_presets.md)，或在 [Grasp Editor](../../grasp_editor/guides/editing.md) 中手动筛选。模型标识 `robosuite_can` 对应分拣的 `can`，`gso_dog` 对应桌面的 `dog`。默认库位于 `results/grasp_editor/libraries/ctag2f120d/<模型标识>.yaml`。未保存、格式错误或夹爪不匹配的库会标为不可用。对比不同抓法库时，保留各轮的 YAML 并核对 `attempts.csv` 中的 `library_sha256`。
+
+### 选择 FoundationPose 配准模型
+
+`--benchmark` 下的预设路线支持 `--cad stl`（默认）和 `--cad texture`。纹理模式用于首帧配准、后续跟踪和重新注册。夹爪接触检查仍使用 STL，原有物体系抓法可以复用。
+
+20 个 GSO 物体及易拉罐、牛奶盒、麦片盒都提供纹理坐标。面包缺少显式纹理坐标，自动沿用 STL。程序会在终端提示，结果表的 `cad` 列记录每个目标配置的模型类型。声明有纹理但文件缺失时需重新准备资源。
 
 ## 3. 预览和手动执行
 
@@ -51,12 +59,23 @@ can:
   query: {text: red can}
 ```
 
-俯视时包装正面可能不可见，建议用当前视角可区分的颜色、形状或类别描述目标。若未找到目标或出现多个匹配，当前尝试在感知阶段停止，不会改用预设像素位置。只修改 `query.text` 后重新启动评测即可，无需重新构建场景。
+从腕部俯视时，包装正面可能不可见。建议用画面中可区分的颜色、形状或类别描述目标。SAM 3 保持 `0.5` 置信度阈值。多个有效实例符合提示时，选择分数最高的一个，同分按服务返回顺序取第一个。没有匹配时本次尝试在感知阶段停止。最高分不能保证实例身份，尤其要检查目标缺席或出现相似物品时的预览。
+
+默认使用场景里的 `query.text`。`--benchmark` 和 `--suite` 共用[腕部相机提示词](../../../../src/visual_grasping/config/benchmarks/prompts/wrist_v1.yaml)，可任选一种用法。未列出的目标沿用原词。
+
+| 选项 | 何时使用新词 |
+| --- | --- |
+| `--prompt-fallback wrist_v1` | 推荐用于已知目标在场的评测。原词无有效候选时，在同一帧用备用词重试一次。已有匹配或服务报错时不重试 |
+| `--prompt-profile wrist_v1` | 直接替换原词，每个目标只发一次请求，适合比较两种描述 |
+
+修改提示词无需重新构建场景。固定评测的基础描述参与校验，请用单独的配置做[同帧对照](paired.md#同帧比较提示词和候选选择)。
 
 ```bash
 bash scripts/visual_grasping/run.sh --benchmark gso_tabletop --list
+bash scripts/visual_grasping/run.sh --benchmark gso_tabletop --layout group_1 --target train --route preset --cad texture --prompt-fallback wrist_v1 --interactive
 bash scripts/visual_grasping/run.sh --benchmark robosuite_pick_place --route point2pose --interactive
 bash scripts/visual_grasping/run.sh --benchmark robosuite_pick_place --route preset --interactive
+bash scripts/visual_grasping/run.sh --benchmark gso_tabletop --layout group_2 --target tape --route preset --cad texture --interactive
 bash scripts/visual_grasping/run.sh --benchmark gso_tabletop --layout group_1 --route point2pose --interactive
 ```
 
@@ -127,6 +146,8 @@ bash scripts/visual_grasping/run.sh --benchmark gso_tabletop --target dog --stra
 bash scripts/visual_grasping/run.sh --benchmark gso_tabletop --layout group_1 --sampling random --seed 42 --repetitions 3 --route preset
 ```
 
+要单独改变移动到预抓取点的速度，或检查绕轴等价抓法，参见[进近速度与轴对称抓放](paired.md#8-进近速度与轴对称抓放)。
+
 ## 5. 读取结果
 
 默认输出 `results/visual_grasping/benchmarks/<评测集>/<运行时间>/`，也可通过 `--output` 传入未使用的目录。每完成一次尝试就更新汇总。
@@ -149,6 +170,6 @@ bash scripts/visual_grasping/run.sh --benchmark gso_tabletop --layout group_1 --
 
 ## 资源与评测范围
 
-[robosuite 物体清单](../../../../sim/objects/robosuite/manifest.yaml)记录上游版本，见 [robosuite 许可说明](https://github.com/ARISE-Initiative/robosuite/blob/5ce6643f3092639d08f7b0f90ed1c6a84f50552c/LICENSE)。扫描模型来自 Google Scanned Objects，经 [MuJoCo Scanned Objects](https://github.com/kevinzakka/mujoco_scanned_objects/tree/6ff8d275cebfd5b47e49685e3cfbe64b20e49a3c#license) 提供。OBJ 和 PNG 使用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)，MJCF 使用 MIT 许可。[扫描物体清单](../../../../sim/objects/google_scanned_objects/manifest.yaml)保留原始模型名称。转换时重设局部原点、增加自由关节并导出 STL。
+[robosuite 物体清单](../../../../sim/objects/robosuite/manifest.yaml)记录上游版本，见 [robosuite 许可说明](https://github.com/ARISE-Initiative/robosuite/blob/5ce6643f3092639d08f7b0f90ed1c6a84f50552c/LICENSE)。扫描模型来自 Google Scanned Objects，经 [MuJoCo Scanned Objects](https://github.com/kevinzakka/mujoco_scanned_objects/tree/6ff8d275cebfd5b47e49685e3cfbe64b20e49a3c#license) 提供。OBJ 和 PNG 使用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)，MJCF 使用 MIT 许可。[扫描物体清单](../../../../sim/objects/google_scanned_objects/manifest.yaml)保留原始模型名称。转换时重设局部原点、增加自由关节并导出 STL 与可用的纹理网格。
 
 这是项目内的第一阶段评测。[SceneReplica](https://irvlutd.github.io/SceneReplica/) 是下一阶段的正式评测目标，计划复用其 20 组每组 5 件 YCB 物体的布局。[首轮实验记录](../experiments/multi_object.md#16-多物体抓放评测)中的双料箱使用早期简化几何。新版场景的验证见[官方双料箱实测](../experiments/pick_place.md#18-robosuite-官方双料箱实测)。

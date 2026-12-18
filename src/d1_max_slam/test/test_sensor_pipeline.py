@@ -14,6 +14,51 @@ from d1_max_slam.acquisition import Acquisition, CHANNELS, COLUMNS
 class SensorPipelineTest(unittest.TestCase):
     """Check measurements before any SLAM algorithm is involved."""
 
+    def test_consecutive_imu_samples(self):
+        """Refresh both IMUs after each change to the same replay state."""
+        import mujoco
+        from builtin_interfaces.msg import Time
+
+        from d1_max_slam.simulation import Simulation
+
+        model = mujoco.MjModel.from_xml_string("""
+            <mujoco>
+              <worldbody>
+                <body>
+                  <freejoint/>
+                  <geom type="sphere" size="0.05"/>
+                  <site name="front" pos="0.4 0 0"/>
+                  <site name="rear" pos="-0.4 0 0"/>
+                </body>
+              </worldbody>
+              <sensor>
+                <gyro name="front_gyro" site="front"/>
+                <accelerometer name="front_accelerometer" site="front"/>
+                <gyro name="rear_gyro" site="rear"/>
+                <accelerometer name="rear_accelerometer" site="rear"/>
+              </sensor>
+            </mujoco>
+        """)
+        data = mujoco.MjData(model)
+        messages = {name: [] for name in ("front", "rear")}
+        sensor = SimpleNamespace(
+            _model=model, _data=data, _imu_frames={name: name for name in messages},
+            _imu_publishers={name: SimpleNamespace(publish=items.append) for name, items in messages.items()},
+        )
+        for i, (acc, yaw_rate, yaw_acc) in enumerate(((0, 0, 0), (1, 2, 3), (-2, -1, -4), (0, 0, 0))):
+            data.time = i * 0.005
+            data.qvel[5] = yaw_rate
+            data.qacc[0], data.qacc[5] = acc, yaw_acc
+            mujoco.mj_kinematics(model, data)
+            Simulation._publish_imu(sensor, Time(nanosec=i * 5_000_000))
+            for name, x in (("front", 0.4), ("rear", -0.4)):
+                sample = messages[name][i]
+                linear = sample.linear_acceleration
+                self.assertAlmostEqual(sample.angular_velocity.z, yaw_rate)
+                np.testing.assert_allclose(
+                    [linear.x, linear.y, linear.z], [acc - x * yaw_rate ** 2, x * yaw_acc, 9.81], atol=1e-9,
+                )
+
     def test_wall_during_motion(self):
         """Trace a wall from a translating and turning frame without compensating hits."""
         import mujoco

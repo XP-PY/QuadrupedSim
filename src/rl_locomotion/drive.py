@@ -21,7 +21,11 @@ class ManualDrive:
         self.leg_v = motors.dof_ids[motors.legs]
         self.wheel_v = motors.dof_ids[motors.wheels]
         self.original_loss = model.dof_frictionloss[self.wheel_v].copy()
+        self._original_damping = model.dof_damping[self.wheel_v].copy()
+        self._contacts = motors.wheel_contact_ids()
+        self._original_friction = model.geom_friction[self._contacts].copy()
         self.extra_loss = False
+        self.calibrated = False
         self.targets = np.zeros(4)
         # Resolve the sides from the MJCF names, independently of YAML vector order.
         stems = [
@@ -69,12 +73,29 @@ class ManualDrive:
         self.turn_blend = 0.0
         self.motors.reset()
 
+    def _restore_ground(self) -> None:
+        """Restore the original model values before switching either comparison on."""
+        self.model.dof_damping[self.wheel_v] = self._original_damping
+        self.model.dof_frictionloss[self.wheel_v] = self.original_loss
+        self.model.geom_friction[self._contacts] = self._original_friction
+        self.extra_loss = self.calibrated = False
+
     def toggle_loss(self) -> None:
-        """Toggle the estimated additional rolling resistance on this model only."""
-        self.extra_loss = not self.extra_loss
-        self.model.dof_frictionloss[self.wheel_v] = self.original_loss + (
-            0.36 if self.extra_loss else 0.0
-        )
+        """Toggle the legacy additional loss, disabling the combined calibration."""
+        enable = not self.extra_loss
+        self._restore_ground()
+        if enable:
+            self.model.dof_frictionloss[self.wheel_v] += 0.36
+            self.extra_loss = True
+
+    def toggle_calibration(self) -> None:
+        """Toggle the flat-ground fit without stacking the legacy resistance."""
+        if self.calibrated:
+            self._restore_ground()
+        else:
+            self.motors.apply_flat_ground()
+            self.extra_loss = False
+            self.calibrated = True
 
     def _leg_targets(self, turn: int) -> np.ndarray:
         """Blend a steering motion into the stance and advance its phase by one step."""

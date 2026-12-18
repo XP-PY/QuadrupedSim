@@ -107,10 +107,18 @@ def pick_options(candidates, center, observation, tool, config, scene, reasons, 
         yield (*option, None)
     if check is None:
         return
+    yield from refined_options(candidates, center, observation, tool, config, check, report)
+
+
+def refined_options(candidates, center, observation, tool, config, check, report, excluded=()):
+    """Search other eligible library rows within the same bounded local adjustment budget."""
+    options = config["preset_refinement"]
     limit = options["max_attempts"]
     stats = report["refinement"] = dict(attempts=0, geometry_rejected=0, contact_rejected=0)
     for change in adjustments(options):
         for index, source in enumerate(candidates, 1):
+            if index in excluded:
+                continue
             if stats["attempts"] >= limit:
                 return
             stats["attempts"] += 1

@@ -44,8 +44,23 @@ leg_gains:
   hip_pitch:  {kp: 120.0, kd: 0.927}
   knee_pitch: {kp: 120.0, kd: 0.829}
 
+# Only crawl hip-roll stiffness changed consistently on the 2026-12-18 trial.
+# Missing values inherit leg_gains. Wheel gain selection is independent.
+motion_overrides:
+  sport: {}
+  crawl:
+    hip_roll: {kp: 60.0}
+  knee_same: {}
+
 # These labels denote two observed gain sets, not firmware mode IDs.
 # The echo contains the feedforward already. Synthesize it only for simulation.
 wheel_modes:
   hold:  {kd: 0.5, ff_per_rad_s: 0.05555555555555555}  # 1/18
   drive: {kd: 0.2, ff_per_rad_s: 0.02222222222222222}  # 1/45
+
+# Opt-in flat-ground replay fit, 2026-12-18. These joint losses include load
+# and contact effects. Replace the MJCF values, never add the legacy 0.36 N m.
+flat_ground:
+  damping: 0.0092          # N m s/rad per wheel
+  frictionloss: 0.415      # N m per wheel
+  friction: [0.30, 0.005, 0.0001]  # Sliding, torsional and rolling friction

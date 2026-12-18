@@ -1,0 +1,23 @@
+# Offline descriptions to compare with the original query on independent placements.
+robosuite_pick_place:
+  bread: [small brown block, brown square, brown cube, small brown square object]
+  can: [red soda can, red circle, round red object]
+  milk: [white carton, small white box, white milk carton]
+  cereal: [red rectangular box, red rectangle, long red rectangular object]
+gso_tabletop:
+  dog: [small gold figurine, small shiny object, small golden toy, small gold object]
+  train: [small toy train, toy train, small black vehicle, toy locomotive, small dark green toy train]
+  figure: [orange toy, round orange object, orange figurine]
+  vitamins: [white bottle, pill bottle, bottle with white cap, vitamin bottle, white plastic bottle]
+  crayons: [yellow box, yellow carton, yellow and black box]
+  supplement: [pill bottle, plastic bottle, vitamin bottle, bottle with white cap]
+  ramekin: [silver bowl, round metal dish, small metal bowl]
+  pot: [green round pot, green flower pot, green bowl, green pot, green cup]
+  sugar: [bottle with white cap, black bottle, jar with white lid, plastic bottle, small dark bottle]
+  car: [multicolored toy, rainbow toy, colorful toy car, colorful toy]
+  cup: [brown cup, beige cup, tan bowl, tan cup, beige bowl]
+  clock: [silver clock, silver oval object, silver metal container, small silver object, silver cylinder, silver alarm clock]
+  labels: [blue box, blue and black box, blue package, blue rectangle]
+  snail: [green and red toy, green toy with red wheels, toy with red wheels, green toy, toy with a white strap]
+  racer: [small toy car, brown toy, toy car, brown vehicle]
+  oil: [blue and black box, light blue box, blue rectangular package, blue rectangular box]
