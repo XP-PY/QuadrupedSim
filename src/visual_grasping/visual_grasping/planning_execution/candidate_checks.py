@@ -1,11 +1,11 @@
 """Validate candidate geometry before motion planning."""
 
 from dataclasses import replace
-import itertools
+import math
 
 import numpy as np
 
-from visual_grasping.tool_geometry import pad_center
+from visual_grasping.tool_geometry import pad_center, position_for_gap
 
 
 def offset(pose, delta):
@@ -16,12 +16,36 @@ def offset(pose, delta):
 
 
 def lowest_finger_z(pose, opening, tool):
-    """Bound pad height during closure using the longest axial reach, in meters."""
-    finger_center = tool["finger_sweep_center_m"] - tool["mount_tcp_m"]
-    half = (opening / 2 + tool["finger_width_m"], tool["finger_span_m"] / 2,
-            tool["finger_depth_m"] / 2)
-    corners = np.asarray(list(itertools.product(*[(-x, x) for x in half])))
-    return np.min((corners + finger_center) @ pose[2, :3] + pose[2, 3])
+    """Minimize the lower pad corner over the actual symmetric closing stroke.
+
+    On the four-bar linkage the variable part of height is proportional to
+    Rzz*cos(theta) - abs(Rzx)*sin(theta). Check the minimum on the reachable
+    arc and its endpoints. A linear jaw reaches its minimum at maximum width.
+    """
+    x, _, z = pose[2, :3]
+    radius = tool.get("link_radius_m", 0.)
+    gaps = [opening]
+    if radius:
+        low = tool["open_angle_rad"] - position_for_gap(tool, tool["min_gap_m"])
+        high = tool["open_angle_rad"] - position_for_gap(tool, opening)
+        theta = math.atan2(abs(x), -z)
+        gaps.append(tool["min_gap_m"])
+        if low < theta < high:
+            gaps.append(tool["max_gap_m"] - 2 * radius * (
+                math.sin(tool["open_angle_rad"]) - math.sin(theta)))
+    heights = []
+    for gap in gaps:
+        center = pad_center(tool, gap) - tool["mount_tcp_m"]
+        half = (gap / 2 + tool["finger_width_m"], tool["finger_span_m"] / 2,
+                tool["finger_depth_m"] / 2)
+        heights.append(pose[2, 3] + pose[2, :3] @ center - abs(pose[2, :3]) @ half)
+    return min(heights)
+
+
+def direct_grasp(config):
+    """Select a single continuous path only for the configured IK-MPC strategy."""
+    return (config.get("control_strategy") == "ik_interp_mpc"
+            and config["ik_interp_mpc"].get("direct_grasp", False))
 
 
 def axial_pad_margin(pose, planning_from_object, span_m):
@@ -48,7 +72,7 @@ def axial_pad_margin(pose, planning_from_object, span_m):
 
 
 def grasp_options(candidates, target_center_m, observation, tool, config, *, reasons=None):
-    """Yield feasible candidate geometry and report rejected jaw or support constraints."""
+    """Validate proposed widths but always plan the approach with fully open jaws."""
     def priority(entry):
         """Account for support geometry when ordering model candidates."""
         index, grasp = entry
@@ -61,11 +85,15 @@ def grasp_options(candidates, target_center_m, observation, tool, config, *, rea
         if (candidate.frame != observation.planning_frame or
                 candidate.stamp_ns != observation.stamp_ns):
             raise ValueError("A grasp candidate has an inconsistent frame or capture stamp.")
-        opening = tool["max_gap_m"] if candidate.opening_m is None else candidate.opening_m
-        if not tool["min_gap_m"] <= opening <= tool["max_gap_m"]:
+        opening = tool["max_gap_m"]
+        # A model's width can rule out an infeasible grasp, but does not command the jaws.
+        if candidate.opening_m is not None and not tool["min_gap_m"] <= candidate.opening_m <= opening:
             if reasons is not None:
                 reasons.append(f"{index}: opening is outside the jaw limits")
             continue
+        if direct_grasp(config):
+            # The stored standoff is not a waypoint on a single-goal path.
+            candidate = replace(candidate, approach_m=config["ik_interp_mpc"]["terminal_distance_m"])
         pose = candidate.pose
         approach_axis = pose[:3, 2]
         if candidate.source == "preset":
@@ -110,7 +138,7 @@ def grasp_options(candidates, target_center_m, observation, tool, config, *, rea
                 reasons.append(f"{index}: finger clearance above support is {clearance:.1f} mm")
             continue
         grasp = replace(candidate, pose=pose)
-        yield index, grasp, opening, offset(pose, -config["approach_m"] * approach_axis)
+        yield index, grasp, opening, offset(pose, -(candidate.approach_m if direct_grasp(config) else config["approach_m"]) * approach_axis)
 
 
 def foreground_clear(points, pose, pregrasp, tool, support_z, opening_m=None):

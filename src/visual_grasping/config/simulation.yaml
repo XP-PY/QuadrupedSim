@@ -8,7 +8,7 @@ gripper_controller:
     joint: left_finger_joint
     goal_tolerance: 0.001
     allow_stalling: true
-    stall_velocity_threshold: 0.010
+    stall_velocity_threshold: 0.050
     stall_timeout: 0.6
 
 nova5_group_controller:

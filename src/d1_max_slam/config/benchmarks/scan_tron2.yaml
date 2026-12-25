@@ -1,0 +1,6 @@
+# All trials share one live FAST_LIO_LOCALIZATION2 replay and one PCT planner.
+community: {}
+h25: {horizon: 2.5}
+# Match the common motion limits, planning horizon and replanning threshold.
+matched: {horizon: 3.0, replan: 2.5, max_vel: 0.60, max_acc: 0.30}
+tron2: {algorithm: scan_planner_tron2}

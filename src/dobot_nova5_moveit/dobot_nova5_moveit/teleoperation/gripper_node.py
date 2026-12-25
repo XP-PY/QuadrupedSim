@@ -15,10 +15,7 @@ from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import Joy
 import yaml
 
-from .feedback import read_feedback
-from .gripper import GripperSession, inhibit
-from .guard import FEEDBACK_TIMEOUT
-from .sdk import official_sdk
+from .gripper import GripperSession
 
 TOPIC = "/nova5_teleop/joy"
 URL = "http://127.0.0.1:8021/"
@@ -52,14 +49,13 @@ class StatusHandler(BaseHTTPRequestHandler):
 
 
 class GripperNode(Node):
-    """Sample the controller independently while the operator selects presets."""
+    """Poll the gripper and process Xbox gestures in a single serial owner thread."""
 
-    def __init__(self, config, address):
+    def __init__(self, config, port, direction, speed, mode):
         """Read settings and subscribe only to the local Xbox driver."""
         super().__init__("nova5_gripper_test")
-        self.address = address
-        self.session = GripperSession(yaml.safe_load(config.read_text(encoding="utf-8")), address)
-        self.sample = None
+        settings = yaml.safe_load(config.read_text(encoding="utf-8"))
+        self.session = GripperSession(settings, port, direction, speed=speed, mode=mode)
         self.create_subscription(Joy, TOPIC, self.joy, 1)
 
     def joy(self, msg):
@@ -67,39 +63,18 @@ class GripperNode(Node):
         stamp = msg.header.stamp
         age = (time.time_ns() - stamp.sec * 10**9 - stamp.nanosec) / 1e9
         single = self.count_publishers(TOPIC) == 1
-        self.session.receive(msg.axes, msg.buttons, time.monotonic()-age, self.sample, single)
-
-    def reader(self):
-        """Invalidate authorization on gaps, including during blocking V4 replies."""
-        epoch = 0
-        while not self.session.stopping:
-            last = 0.
-            try:
-                for frame in read_feedback(self.address):
-                    if self.session.stopping:
-                        return
-                    now = time.monotonic()
-                    if now - last >= FEEDBACK_TIMEOUT or inhibit(frame):
-                        epoch += 1
-                    last = now
-                    self.sample = epoch, now, frame
-            except (OSError, ValueError) as error:
-                self.sample = None
-                if not self.session.stopping:
-                    self.get_logger().warning(f"Feedback unavailable: {error}", throttle_duration_sec=5.)
-                    time.sleep(.5)
+        self.session.receive(msg.axes, msg.buttons, time.monotonic()-age, single)
 
     def stop(self, signum, stack):
-        """End the session without changing either physical output."""
+        """Request loop termination and let the serial owner stop any active movement."""
         self.session.stopping = True
 
     def run(self, server):
         """Publish snapshots and event transitions independently of the browser."""
-        Thread(target=self.reader, daemon=True).start()
         last = None
         while rclpy.ok() and not self.session.stopping:
             rclpy.spin_once(self, timeout_sec=.01)
-            self.session.observe(self.sample)
+            self.session.observe()
             status = self.session.snapshot()
             server.status = time.monotonic(), json.dumps(status).encode()
             key = (status["state"], status["fault"], status["events"][:1])
@@ -113,27 +88,29 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path)
     parser.add_argument("page", type=Path)
-    parser.add_argument("address")
+    parser.add_argument("port")
+    parser.add_argument("direction", choices=("observe", "min", "max"))
+    parser.add_argument("--motion", choices=("hold", "once"), default="hold")
+    parser.add_argument("--speed", choices=(10, 50), type=int, default=10)
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
-    official_sdk()
     with ThreadingHTTPServer(("127.0.0.1", 8021), StatusHandler) as server:
         server.page = args.page.read_bytes()
         server.status = 0., b"{}"
         rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
-        node = GripperNode(args.config, args.address)
+        node = GripperNode(args.config, args.port, args.direction, args.speed, args.motion)
         signal.signal(signal.SIGINT, node.stop)
         signal.signal(signal.SIGTERM, node.stop)
         Thread(target=server.serve_forever, daemon=True).start()
         try:
-            node.get_logger().info(f"Gripper test at {URL} (Xbox only, no arm commands).")
+            node.get_logger().info(f"Gripper test at {URL}, motion={args.motion} (Xbox only, no arm commands).")
             if not args.no_browser:
                 subprocess.Popen(["xdg-open", URL], start_new_session=True,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             node.run(server)
         finally:
             node.session.stopping = True
-            node.session.disconnect()
+            node.session.close()
             server.shutdown()
             node.destroy_node()
             rclpy.try_shutdown()

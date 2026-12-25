@@ -1,0 +1,13 @@
+# Upstream planner/config/param.py defaults. The C++ cost and gateway constants
+# are fixed by the upstream wrapper, not tunable YAML fields.
+planner:
+  use_quintic: true       # true selects WNOJ, false selects WNOA.
+  max_heading_rate: 10.0  # Heading rate limit used by WNOJ.
+
+# The upstream demo takes XY only. Resolve the two native slice indices before
+# calling plan(). Explicit zeroes reproduce its first-slice convention.
+adapter:
+  start_layer: -1          # -1 selects a traversable support surface from XYZ.
+  goal_layer: -1           # Otherwise use the specified zero-based slice.
+  base_height: 0.54424959  # D1 Max standing keyframe height for slice selection only (m).
+  max_ground_error: 0.30   # Reject automatic matches on a different floor (m).

@@ -30,9 +30,8 @@ def context(monkeypatch):
     planner = Mock(frame="base")
     planner.state.return_value = "measured"
     executor = Mock()
-    executor.measure.return_value = .04
-    executor.grip.side_effect = float
-    ctx = SimpleNamespace(pick=pick, config=cfg, opening=.04, planner=planner, executor=executor,
+    executor.require_open.return_value = .12
+    ctx = SimpleNamespace(pick=pick, config=cfg, planner=planner, executor=executor,
                           tool=tool, background=np.zeros((0, 3)),
                           report=dict(candidate={"index": 1}, planning_attempts=1, stage="approach"))
     monkeypatch.setattr(selection, "ContactCheck", Mock(return_value=Mock(feasible=Mock(return_value=True))))
@@ -46,7 +45,19 @@ def context(monkeypatch):
     return ctx, validate, SimpleNamespace(pick=pick, log={})
 
 
-def test_retry_preserves_seed_and_validates_before_changing_gap(context):
+def test_reselection_replaces_old_direct_reference(context):
+    """Save the replacement path and start together, discarding the previous plan."""
+    ctx, validate, _ = context
+    ctx.config.update(control_strategy="ik_interp_mpc",
+                      ik_interp_mpc=dict(direct_grasp=True, terminal_distance_m=.025))
+    ctx.initial_plan = ("obsolete", None, None)
+    validate.return_value = ("new", None)
+    ctx.reselect(ctx, ClearanceError(ctx.pick, .001))
+    assert ctx.initial_plan == ("new", None, None)
+    assert ctx.preflight_start is ctx.planner.with_opening.return_value
+
+
+def test_retry_preserves_seed_and_full_gap(context):
     """Skip an infeasible alternative and apply the object motion only once."""
     ctx, validate, feedback = context
     validate.side_effect = [NoPlan("blocked"), None]
@@ -62,9 +73,11 @@ def test_retry_preserves_seed_and_validates_before_changing_gap(context):
 
     result = run_tracked(ctx, feedback, execute)
     assert ctx.report["candidate"]["index"] == 3
-    assert ctx.opening == .05
-    ctx.executor.grip.assert_called_once_with(.05)
-    assert ctx.planner.check_opening_change.call_count == 2
+    assert ctx.report["candidate"]["opening_m"] == .12
+    assert ctx.report["candidate"]["suggested_opening_m"] == .05
+    ctx.executor.grip.assert_not_called()
+    ctx.planner.with_opening.assert_called_once_with("measured", .12, ctx.tool)
+    assert all(c.args[0] is ctx.planner.with_opening.return_value for c in validate.call_args_list)
     assert validate.call_count == 2
     assert ctx.report["reselections"][0]["rejected"] == ["2: blocked"]
     np.testing.assert_allclose(result.candidate.pose[:3, 3], [.31, .02, .057])
@@ -101,7 +114,7 @@ def test_controller_failure_is_not_clearance_loss(context):
     ctx.executor.grip.assert_not_called()
 
 
-@pytest.mark.parametrize("reason", ["joint_sweep", "moveit", "partial", "alignment"])
+@pytest.mark.parametrize("reason", ["joint_sweep", "moveit", "partial", "alignment", "servo_stall"])
 def test_replan_only_after_fresh_tracking(context, reason):
     """Use the latest accepted frame for planning failures before insertion."""
     ctx, validate, feedback = context
@@ -135,10 +148,10 @@ def test_tracking_failure_blocks_reselection(context):
     ctx.executor.grip.assert_not_called()
 
 
-def test_rejected_opening_never_starts_motion(context):
-    """Changing the opening must be feasible before moving the fingers."""
+def test_replacement_respects_the_full_open_finger_corridor(context):
+    """Reject obstacles at the full pad width even if the suggested gaps would fit."""
     ctx, validate, feedback = context
-    ctx.planner.check_opening_change.side_effect = NoPlan("jaw sweep")
+    ctx.background = np.tile([.365, 0., .055], (10, 1))
     with pytest.raises(NoPlan, match="no alternative"):
         run_tracked(ctx, feedback, Mock(side_effect=ClearanceError(ctx.pick, .001)))
     validate.assert_not_called()
@@ -150,7 +163,6 @@ def test_refine_another_row_only_after_raw_candidates_fail(context):
     ctx, validate, feedback = context
     ctx.config["preset_refinement"] = dict(
         enabled=True, insertion_m=.005, lateral_m=0., yaw_deg=0., approach_delta_m=0.,
-        narrow_by_m=0., max_attempts=4,
     )
     validate.side_effect = [NoPlan("blocked"), NoPlan("blocked"), None]
     delta = translated([0., 0., -.003])
@@ -166,6 +178,21 @@ def test_refine_another_row_only_after_raw_candidates_fail(context):
     assert validate.call_args.args[1].candidate.pose[2, 3] == pytest.approx(.052)
 
 
+def test_reselection_can_reach_the_last_offset(context):
+    """Try later offsets on remaining rows without returning to the rejected index."""
+    ctx, validate, feedback = context
+    ctx.config["preset_refinement"] = dict(
+        enabled=True, insertion_m=.005, lateral_m=.003, yaw_deg=5., approach_delta_m=.015,
+    )
+    validate.side_effect = [NoPlan("blocked")] * 17 + [None]
+    execute = Mock(side_effect=[ClearanceError(ctx.pick, .001), "done"])
+    assert run_tracked(ctx, feedback, execute) == "done"
+    event, = ctx.report["reselections"]
+    assert event["refinement"]["attempts"] == 16
+    assert event["adjustment"] == {"approach_delta_m": -.015}
+    assert event["to_index"] == 3
+
+
 def test_low_clearance_after_correction_excludes_replacement(context):
     """Do not accept a row just because the original frame was clear."""
     ctx, validate, feedback = context
@@ -177,12 +204,12 @@ def test_low_clearance_after_correction_excludes_replacement(context):
 
 
 def test_gap_feedback_must_confirm_replacement(context):
-    """A stalled opening command cannot authorize approach with mismatched geometry."""
+    """Never change the jaw opening near obstacles to recover a replacement."""
     ctx, _, feedback = context
-    ctx.executor.grip.side_effect = None
-    ctx.executor.grip.return_value = .025
-    with pytest.raises(RuntimeError, match="replacement grasp opening"):
+    ctx.executor.require_open.side_effect = RuntimeError("Expected fully open jaws.")
+    with pytest.raises(RuntimeError, match="fully open"):
         run_tracked(ctx, feedback, Mock(side_effect=ClearanceError(ctx.pick, .001)))
+    ctx.executor.grip.assert_not_called()
     assert ctx.report["candidate"]["index"] == 1
     assert ctx.report["reselections"][0]["to_index"] is None
 
@@ -194,3 +221,17 @@ def test_config_requires_nonnegative_limit(tmp_path, value):
     path.write_text(yaml.safe_dump({"preset": {"max_reselections": value}}), encoding="utf-8")
     with pytest.raises(ValueError, match="max_reselections"):
         load_config(path)
+
+
+def test_reselection_ranks_full_paths_and_restores_winner(context, monkeypatch):
+    """Preserve the chosen seed and planner label when the best plan is not last."""
+    ctx, validate, feedback = context
+    ctx.config["preset"]["ranking"] = {"candidates": 2, "extra_attempts": 1}
+    validate.return_value = ("travel", "descend")
+    scores = Mock(side_effect=[dict(score=.8), dict(score=.4)])
+    monkeypatch.setattr(selection.PathRanking, "metrics", scores)
+    ctx.reselect(ctx, ClearanceError(ctx.pick, 0.))
+    assert validate.call_count == 2
+    assert ctx.report["candidate"]["index"] == 2
+    assert [row["selected"] for row in ctx.report["reselections"][0]["path_scores"]] == [True, False]
+    ctx.planner.mark_candidate.assert_called_with(2, None)

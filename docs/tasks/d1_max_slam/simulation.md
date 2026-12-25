@@ -6,7 +6,7 @@
 
 [SLAM 依赖](../../../src/d1_max_slam/requirements.txt)引用[根依赖](../../../requirements.txt)，与主项目共用 MuJoCo 3.12.0 和模型构建依赖。SLAM 继续使用独立虚拟环境，以便加载系统 ROS 2 包和对应的算法依赖。
 
-从仓库根目录运行。使用与 ROS 2 匹配的系统 Python。两套环境使用相同的 Airy 模型和上游 KISS 算法。[FAST-LIO](fast_lio/README.md) 的构建和回放在 Humble 上验证。
+从仓库根目录运行。使用与 ROS 2 匹配的系统 Python。两套环境使用相同的 Airy 模型和上游 KISS 算法。[FAST-LIO](algorithms/fast_lio/README.md) 的构建和回放在 Humble 上验证。
 
 | 系统 | ROS 2 | Python | SciPy |
 | --- | --- | --- | --- |
@@ -25,18 +25,20 @@ python -m pip check
 python -c 'import mujoco as mj; print(mj.__version__, mj.mj_versionString()); assert mj.__version__ == mj.mj_versionString() == "3.12.0"'
 ```
 
-已生成带 `F_AIRY_LINK` 和 `R_AIRY_LINK` 的 29 连杆模型时，可直接复用。若 `sim/robots/d1_max/manifest.json` 中的 `link_count` 为 17，或尚未生成模型，请执行以下步骤。
+仿真复用 D1 Max 的 29 连杆模型和[对膝站姿](../../robots/d1_max/simulation.md#对膝站姿)。首次使用或旧版 `sim/robots/d1_max/manifest.json` 缺少 `standing_qpos` 时运行以下命令。已有官方 URDF 缓存时，下载脚本只校验文件。
 
 ```bash
 python scripts/d1_max/download_urdf.py
 python scripts/d1_max/build_d1_model.py
 ```
 
-后续每个仿真终端运行 `source scripts/d1_max_slam/env.sh --local`。脚本沿用已加载的 ROS 2 版本，未指定时优先查找 Jazzy，再查找 Humble。`D1_SLAM_WS` 指向按发行版区分的缓存目录。脚本自动加载其中的虚拟环境、已安装的 KISS-ICP、FAST-LIO 和 SLAM 构建结果，兼容早期项目的 `.venv` 和 Jazzy 安装目录。
+后续每个仿真终端运行 `source scripts/d1_max_slam/env.sh --local`。脚本沿用已加载的 ROS 2 版本，未指定时优先查找 Jazzy，再查找 Humble。`D1_SLAM_WS` 指向按发行版区分的缓存目录。脚本自动加载其中的虚拟环境、已安装的 KISS-ICP、FAST-LIO、SCAN-Planner 和 SLAM 构建结果，兼容早期项目的 `.venv` 和 Jazzy 安装目录。
 
 `--local` 在 Humble 下设置 `ROS_LOCALHOST_ONLY=1`，在 Jazzy 下设置 `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`。连接实机或使用自定义发现设置时在新终端省略 `--local`，按实机设置网络和通信域。
 
-对比历史实验时记录 MuJoCo 版本。同一轨迹在不同引擎版本下可能出现少量射线命中和量程差异，建议分目录保存新旧评测结果。
+手动驾驶和预设轨迹均从 `standing` 复位。平地机身初始高度约 0.544250 m，前后雷达原点约 0.506550 m。雷达到机身的安装外参保持不变。回放 `trajectory_tum` 时保留原轨迹的相对高差和姿态，腿和轮子固定，未接入步态控制。
+
+对比历史实验时记录 MuJoCo 版本和模型站姿。旧版 `home` 的雷达原点高约 0.517948 m，轮腿遮挡也不同。重新评测时用同版模型生成传感器缓存、参考地图和定位地图，重新构建断层图，分目录保存结果。
 
 手动驾驶和自动回放共用 [d1_max_lidar.yaml](../../../sim/robots/d1_max/d1_max_lidar.yaml) 中的 `scan_hz`。`ray_chunks_per_lidar` 默认将每颗 Airy 的 86,400 条射线分成 4 组并行计算，再按方位列顺序拼回。两颗雷达用同一个消息头时间戳配对。自动回放在创建发布者后预留 0.5 秒给 ROS 2 建立订阅，再按仿真时间依次发布，不改变采样时间戳。录包时仍应先启动录制并在结束后核对帧数。手动驾驶优先响应当前速度指令。
 
@@ -53,7 +55,7 @@ python scripts/d1_max/build_d1_model.py
 | `timing` | 带逐点时间，全部射线固定在帧末位姿 | 检查时间字段和双雷达配对，观察时关闭去畸变 |
 | `motion` | 带逐点时间，按扫描期间的位姿投射，无噪声和丢点 | 隔离平移和转向造成的形变 |
 
-例如，构建后在小房间运行下列命令。在 RViz 观察转弯时的墙面。要比较算法表现，先录一份 `motion` 或 `default` 的点云，再[切换上游去畸变](kiss/kiss_slam.md#离线评测)回放同一份数据。
+例如，构建后在小房间运行下列命令。在 RViz 观察转弯时的墙面。要比较算法表现，先录一份 `motion` 或 `default` 的点云，再[切换上游去畸变](benchmarks/mapping.md#离线评测)回放同一份数据。
 
 ```bash
 ros2 launch d1_max_slam simulation.launch.py acquisition_profile:=motion
@@ -91,6 +93,13 @@ colcon --log-base "$D1_SLAM_WS/log" build --base-paths src/d1_max_slam \
   --build-base "$D1_SLAM_WS/build" --install-base "$D1_SLAM_WS/install" \
   --packages-select d1_max_slam
 source "$D1_SLAM_WS/install/setup.bash"
+```
+
+### 启动传感器仿真
+
+只检查传感器时运行以下命令。[建图实验](mapping.md)和[定位实验](localization.md)选择 `source: simulation` 时会自行启动仿真，避免重复发布时钟。
+
+```bash
 ros2 launch d1_max_slam simulation.launch.py
 ```
 

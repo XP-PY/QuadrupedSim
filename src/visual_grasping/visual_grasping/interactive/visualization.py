@@ -33,7 +33,7 @@ def gripper_marker(grasp, tool, index, *, selected=False):
     marker.color = (ColorRGBA(r=1.0, g=0.95, b=0.1, a=1.0) if selected else
                     ColorRGBA(r=1.0 - score, g=score, b=0.85, a=0.75))
     marker.scale.x = 0.006 if selected else 0.002
-    gap = tool["max_gap_m"] if grasp.opening_m is None else grasp.opening_m
+    gap = tool["max_gap_m"]
     x = (gap + tool["finger_width_m"]) / 2
     z = float(pad_center(tool, gap)[2] - tool["mount_tcp_m"][2])
     back, tip = z - tool["finger_depth_m"] / 2, z + tool["finger_depth_m"] / 2

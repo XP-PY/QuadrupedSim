@@ -1,3 +1,0 @@
-# The standalone Sim2Motor kernel is bundled in _sim2motor for Python 3.10.
--r ../../requirements.txt
-rosbags==0.10.11

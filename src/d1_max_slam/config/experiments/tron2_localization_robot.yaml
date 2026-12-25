@@ -1,0 +1,17 @@
+task: localization
+algorithm: tron2_localization
+source: robot
+lidar: front
+imu_topic: /front_lidar/imu
+base_frame: base_link
+odom_frame: odom
+publish_tf: true
+map:
+  path: map.pcd  # Relative to this file, or override with map_path:=...
+  frame: map
+  origin: first_base  # Requires the original adjacent FAST-LIO odometry.tum.
+initial_pose:
+  # Assumes a start at the original mapping pose. Use topic for /initialpose.
+  mode: manual
+  position: [0.0, 0.0, 0.0]
+  orientation: [0.0, 0.0, 0.0, 1.0]

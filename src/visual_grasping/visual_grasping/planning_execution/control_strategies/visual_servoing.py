@@ -11,14 +11,16 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.parameter import Parameter
 from rclpy.time import Time
 from scipy.spatial.transform import Rotation
-from std_msgs.msg import Int8
+from std_msgs.msg import Float64, Int8
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
+from visual_grasping.configuration import servo_to_grasp
 from visual_grasping.perception.rgbd import transform_matrix
 from visual_grasping.planning_execution.candidate_checks import offset
 from visual_grasping.planning_execution.planner import FLANGE, NoPlan
 from visual_grasping.planning_execution.ros_calls import service
+from ..path import joint_path, path_model
 from .feedback import PauseApproach, pose_error
 
 
@@ -33,6 +35,38 @@ def velocity(current, goal, options):
     angular = Rotation.from_matrix(goal[:3, :3] @ current[:3, :3].T).as_rotvec()
     return (bounded(options["linear_gain"] * linear, options["max_speed_m_s"]),
             bounded(options["angular_gain"] * angular, options["max_angular_speed_rad_s"]))
+
+
+class StallMonitor:
+    """Detect sustained collision scaling with no appreciable motion at the TCP."""
+
+    def __init__(self, limits):
+        """Start with no observation window."""
+        self.limits = limits
+        self.anchor = None
+
+    def update(self, now, scale, measured, goal, phase):
+        """Return evidence of a stall, ignoring normal alignment and in-place rotation."""
+        limits = self.limits
+        distance, angle = pose_error(measured, goal)
+        if (scale is None or not 0 < scale < limits["stall_scale"]
+                or (distance <= limits["position_tolerance_m"]
+                    and angle <= limits["rotation_tolerance_deg"])):
+            self.anchor = None
+            return None
+        if self.anchor is not None:
+            first, pose, previous, last = self.anchor
+            shift, turn = pose_error(pose, measured)
+            if (phase == previous and 0 <= now - last <= 150_000_000
+                    and shift < limits["stall_translation_m"] and turn < limits["stall_rotation_deg"]):
+                self.anchor = first, pose, phase, now
+                elapsed = (now - first) * 1e-9
+                if elapsed >= limits["stall_window_s"]:
+                    return dict(phase=phase, stamp_ns=now, seconds=elapsed, scale=scale,
+                                translation_m=shift, rotation_deg=turn, remaining_m=distance)
+                return None
+        self.anchor = now, measured.copy(), phase, now
+        return None
 
 
 class ServoLoop:
@@ -55,6 +89,11 @@ class ServoLoop:
         self.listener = TransformListener(self.buffer, self.node)
         self.publisher = self.node.create_publisher(TwistStamped, "/servo_node/delta_twist_cmds", 1)
         self.node.create_subscription(Int8, "/servo_node/status", self._status, 10)
+        self.node.create_subscription(Float64, "/servo_node/collision_velocity_scale", self._scale, 10)
+        self.scale = None
+        self.scale_stamp = None
+        self.monitor = StallMonitor(self.options)
+        self.stall = None
         self.lock = Lock()
         self.command = None
         self.failure = None
@@ -73,6 +112,16 @@ class ServoLoop:
             if self.started and message.data in (-1, 2, 4, 5):
                 self.failure = f"MoveIt Servo halted with status {message.data}."
                 self._publish()
+
+    def _scale(self, message):
+        """Require fresh, uninterrupted low collision scaling for stall recovery."""
+        with self.lock:
+            self.scale = float(message.data)
+            now = self.node.get_clock().now().nanoseconds
+            if (self.scale_stamp is None or now - self.scale_stamp > 150_000_000
+                    or not 0 < self.scale < self.options["stall_scale"]):
+                self.monitor.anchor = None
+            self.scale_stamp = now
 
     def _publish(self, linear=None, angular=None):
         """Send one stamped twist, defaulting to zero for stopped or invalid input."""
@@ -102,6 +151,15 @@ class ServoLoop:
                     self._publish()
                     return
                 current = transform_matrix(tf)
+                tcp = self.ctx.planner.flange_from_tcp
+                scale = (self.scale if self.scale_stamp is not None
+                         and 0 <= now - self.scale_stamp <= 150_000_000 else None)
+                self.stall = self.monitor.update(now, scale, current @ tcp, goal @ tcp, record["phase"])
+                if self.stall:
+                    self.command = None
+                    self.log.setdefault("servo_stalls", []).append(self.stall)
+                    self._publish()
+                    return
                 linear, angular = velocity(current, goal, self.options)
                 if not np.isfinite(np.r_[linear, angular]).all():
                     raise RuntimeError("Invalid servo velocity.")
@@ -120,8 +178,12 @@ class ServoLoop:
         with self.lock:
             if self.failure:
                 raise RuntimeError(self.failure)
+            if self.stall:
+                raise NoPlan("Servo stalled under collision scaling.", "servo_stall")
             stamp = current.candidate.stamp_ns
             record = dict(phase=phase, stamp_ns=stamp, goal_tcp_m=tcp[:3, 3].tolist())
+            if self.scale is not None:
+                record["collision_scale"] = self.scale
             self.log["servo_updates"].append(record)
             deadline = time.monotonic() + self.options["max_frame_age_s"]
             self.command = (self.ctx.planner.flange_pose(tcp), stamp, deadline, record)
@@ -164,36 +226,93 @@ class ServoLoop:
                 # Give the output filter time to publish its finite hold sequence.
                 time.sleep(0.25)
                 self.trigger("stop_servo")
+                # A latched fatal status always takes precedence over a recoverable stall.
+                if self.failure:
+                    raise RuntimeError(self.failure)
+                if self.stall:
+                    raise NoPlan("Servo stalled under collision scaling.", "servo_stall")
         finally:
             self.executor.shutdown()
             self.thread.join()
             self.node.destroy_node()
-        if self.failure:
-            raise RuntimeError(self.failure)
 
 
-def follow(ctx, feedback, loop, deadline):
-    """Update the velocity setpoint during travel and the visible part of insertion."""
-    handoff = feedback.limits["handoff_m"]
+class TravelGuide:
+    """Advance a bounded look-ahead along the planned TCP path using measured progress."""
+
+    def __init__(self, poses, options):
+        """Keep the waypoint order, even for paths that bend back towards the start."""
+        self.poses = poses
+        self.index = 0
+        self.radius = options["lookahead_m"]
+        self.angle = np.degrees(options["lookahead_rad"])
+
+    def target(self, measured, latest):
+        """Follow the path locally and blend in the live pregrasp near the endpoint."""
+        while self.index < len(self.poses) - 1:
+            distance, angle = pose_error(measured, self.poses[self.index])
+            if distance >= self.radius or angle >= self.angle:
+                break
+            self.index += 1
+        if self.index == len(self.poses) - 1:
+            return latest, True
+        waypoint = self.poses[self.index].copy()
+        final = self.poses[-1]
+        # Apply small frame-to-frame corrections without rotating the entire
+        # detour about a moving object. Large changes require another plan.
+        shift = latest[:3, 3] - final[:3, 3]
+        turn = Rotation.from_matrix(latest[:3, :3] @ final[:3, :3].T).as_rotvec()
+        if np.linalg.norm(shift) > self.radius or np.linalg.norm(turn) > np.radians(self.angle):
+            raise PauseApproach("Tracked pregrasp left the guidance corridor.")
+        weight = self.index / (len(self.poses) - 1)
+        waypoint[:3, 3] += weight * shift
+        waypoint[:3, :3] = Rotation.from_rotvec(weight * turn).as_matrix() @ waypoint[:3, :3]
+        return waypoint, False
+
+
+def travel_guide(ctx, initial, feedback):
+    """Convert a fresh MoveIt detour into planning-frame waypoints for Servo."""
+    if feedback.limits.get("travel_mode") != "guided":
+        return None
+    start = ctx.planner.state()
+    if feedback.aligned(ctx.measured_tcp(), initial.pregrasp):
+        return None
+    model = path_model(ctx.planner)
+    plan = ctx.planner.segment("pregrasp", initial.pregrasp, start)
+    joints = joint_path(start, plan, model.names())
+    poses = np.asarray(model.forward(joints)) @ ctx.planner.flange_from_tcp
+    feedback.log.setdefault("guide_samples", []).append(len(poses))
+    return TravelGuide(poses, feedback.limits)
+
+
+def follow(ctx, feedback, loop, deadline, guide=None):
+    """Track intermediate waypoints and require stable alignment at the actual endpoints."""
+    full = servo_to_grasp(ctx.config)
+    handoff = 0.0 if full else feedback.limits["handoff_m"]
     phase = "travel"
     stable = 0
     while time.monotonic() < deadline:
         current = feedback.sample("moving")
         ctx.check_clearance(current)
+        measured = ctx.measured_tcp()
+        endpoint = True
         if phase == "travel":
             goal = current.pregrasp
+            if guide is not None:
+                goal, endpoint = guide.target(measured, goal)
         else:
             pose = current.candidate.pose
-            goal = offset(pose, -handoff * pose[:3, 2])
+            goal = pose if full else offset(pose, -handoff * pose[:3, 2])
         loop.target(current, goal, phase)
-        if feedback.aligned(ctx.measured_tcp(), goal):
+        if endpoint and feedback.aligned(measured, goal):
             stable += 1
         else:
             stable = 0
         if stable < 2:
             continue
-        if phase == "insertion" or np.linalg.norm(
-                current.pregrasp[:3, 3] - current.candidate.pose[:3, 3]) <= handoff:
+        if phase == "insertion":
+            return current, goal
+        if not full and np.linalg.norm(current.pregrasp[:3, 3] - current.candidate.pose[:3, 3]) <= handoff:
             return current, goal
         phase = "insertion"
         stable = 0
@@ -203,28 +322,41 @@ def follow(ctx, feedback, loop, deadline):
     raise RuntimeError("Servo approach did not converge before the deadline.")
 
 
-def execute(ctx, feedback):
-    """Servo to a visible standoff, then release the controller for final insertion."""
-    # Keep the long rotation and scene traversal on the collision-checked MoveIt path.
-    # Servo takes over at the nominal pregrasp and stays active during visible insertion.
+def planned_travel(ctx, feedback, budget):
+    """Execute monitored MoveIt travel before handing off to Servo."""
     def monitor():
         """Abort coarse travel if the locked reference becomes unusable."""
         feedback.sample("moving")
 
-    budget = feedback.limits["max_replans"]
     for attempt in range(budget + 1):
         feedback.log["replans"] = attempt
         initial = feedback.stationary("preplan")
         ctx.check_clearance(initial)
+        ctx.planner.finger_contact(False)
         ctx.planner.apply(objects=[initial.world_object(ctx.planner.frame)])
-        travel = ctx.planner.segment("pregrasp", initial.pregrasp, ctx.planner.state())
+        travel = ctx.planner.segment("pregrasp", initial.pregrasp, ctx.planner.state(),
+                                     scale=feedback.limits.get("approach_scale"))
         try:
             ctx.executor.move(travel, monitor=monitor)
-            break
+            return attempt
         except PauseApproach:
             feedback.log["pauses"] += 1
-    else:
-        raise RuntimeError("Coarse travel did not recover before the Servo handoff.")
+    raise RuntimeError("Coarse travel did not recover before the Servo handoff.")
+
+
+def execute(ctx, feedback):
+    """Stream Servo commands from observation or the historical planned pregrasp.
+
+    Stop the stream before checking the remaining path. Full servoing may
+    proceed directly to closure only after a fresh measured alignment check.
+    """
+    mode = ctx.config["control_strategy"]
+    budget = feedback.limits["max_replans"]
+    travel = "planned" if mode == "visual_servoing" else feedback.limits.get("travel_mode", "direct")
+    feedback.log["travel_mode"] = travel
+    feedback.log["planned_travel"] = travel == "planned"
+    feedback.log["planned_insertion"] = not servo_to_grasp(ctx.config)
+    attempt = planned_travel(ctx, feedback, budget) if travel == "planned" else 0
     ctx.stage("servo")
     deadline = time.monotonic() + feedback.limits["timeout_s"]
     for retry in range(attempt, budget + 1):
@@ -235,10 +367,11 @@ def execute(ctx, feedback):
         ctx.planner.apply(objects=[initial.world_object(ctx.planner.frame)])
         if time.monotonic() >= deadline:
             raise RuntimeError("Servo approach exceeded the configured time limit.")
+        guide = travel_guide(ctx, initial, feedback)
         loop = ServoLoop(ctx, feedback)
         try:
             with loop.active():
-                current, goal = follow(ctx, feedback, loop, deadline)
+                current, goal = follow(ctx, feedback, loop, deadline, guide)
         except PauseApproach:
             feedback.log["pauses"] += 1
             if retry == budget:
@@ -248,8 +381,9 @@ def execute(ctx, feedback):
         measured = ctx.measured_tcp()
         if not feedback.aligned(measured, goal):
             continue
-        feedback.log["handoff_mm"] = round(pose_error(measured, current.candidate.pose)[0] * 1000, 2)
+        endpoint = "servo_endpoint_mm" if servo_to_grasp(ctx.config) else "handoff_mm"
+        feedback.log[endpoint] = round(pose_error(measured, current.candidate.pose)[0] * 1000, 2)
         result = ctx.complete(feedback, current)
         if result:
             return result
-    raise NoPlan("Servo handoff did not converge within the correction limit.", "alignment")
+    raise NoPlan("Servo alignment did not converge within the correction limit.", "alignment")

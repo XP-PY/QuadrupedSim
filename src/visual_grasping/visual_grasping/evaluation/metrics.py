@@ -86,6 +86,7 @@ def diagnostics(task, path, target, symmetry=None):
     metrics["tracking_valid"] = sum("motion_from_seed" in r for r in samples)
     metrics["rejected_options"] = len(task.get("rejected_candidates", []))
     metrics["planned"] = "candidate" in task
+    metrics["reselection_count"] = len(task.get("reselections", []))
     if samples:
         metrics["tracking_latency_ms"] = float(np.median([s["age_s"] for s in samples]) * 1000)
     if not path.exists() or not task.get("capture_ns"):
@@ -95,6 +96,16 @@ def diagnostics(task, path, target, symmetry=None):
         arm = reference["arm"]
     if len(arm) > 1:
         metrics["joint_path_rad"] = float(np.linalg.norm(np.diff(arm[:, 1:7], axis=0), axis=1).sum())
+    stamp = task.get("closure_tcp_ns")
+    if (stamp and abs(stamp - task["gripper_closed_ns"]) <= 50_000_000
+            and "preset" in task and "initial_tcp" in task.get("candidate", {})):
+        actual = reference_pose(trace, stamp)
+        if actual is not None:
+            # Recover the selected library grasp in object coordinates, including reselections.
+            seed = np.asarray(task["preset"]["planning_from_object"])
+            object_from_tcp = np.linalg.solve(seed, task["candidate"]["initial_tcp"])
+            metrics["closure_tcp_mm"], metrics["closure_tcp_deg"] = pose_error(
+                np.asarray(task["closure_tcp"]), actual @ object_from_tcp)
     initial = reference_pose(trace, task["capture_ns"])
     if initial is None:
         return metrics

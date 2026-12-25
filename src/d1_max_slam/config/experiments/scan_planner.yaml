@@ -1,0 +1,12 @@
+task: local_planning
+algorithm: scan_planner
+use_sim_time: true  # Consume the clock already running with localization.
+map_frame: map
+base_frame: base_link
+cloud_source: registered  # registered: /localization/cloud in map, front: /front_lidar in rslidar_head.
+lidar_extrinsics: ../calibration/d1_max_lidar.yaml
+pose_max_age_s: 0.5
+cloud_max_age_s: 0.5
+planning_timeout_s: 5.0
+goal_tolerance_m: 0.10  # Euclidean distance of the measured base to the 3D goal.
+sample_period_s: 0.05  # Maximum spacing when sampling native curves for ROS.

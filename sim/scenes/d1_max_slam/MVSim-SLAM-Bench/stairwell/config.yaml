@@ -1,0 +1,4 @@
+environment: scene.xml
+repeat: false
+boxes: {}
+trajectory_tum: dog_floors.gt_200hz.tum

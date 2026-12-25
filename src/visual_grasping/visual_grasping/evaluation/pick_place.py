@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .protocol import bin_boxes, placement_xy, poses_for
+from .protocol import base_frame_poses, bin_boxes, placement_xy, poses_for
 
 
 ZONES = {"milk": 0, "bread": 1, "cereal": 2, "can": 3}
@@ -134,7 +134,7 @@ def reset_poses(spec, layout, repeat, scene, single=None):
     if sampling == "random":
         rng = np.random.default_rng([settings["seed"], list(spec["layouts"]).index(layout), repeat])
         if "arena" not in spec:
-            return tabletop_poses(spec, layout, rng)
+            return base_frame_poses(spec, tabletop_poses(spec, layout, rng))
         center = floor_center(scene, "bin1")[:2]
         extent = 2 * half_zone(scene) - 0.05
         radii = settings["radius_m"]
@@ -151,7 +151,7 @@ def reset_poses(spec, layout, repeat, scene, single=None):
             else:
                 raise ValueError(f"Cannot place {name} without an overlap in episode {repeat}.")
     else:
-        poses = poses_for(spec, layout, 0 if sampling == "fixed" else repeat)
+        poses = base_frame_poses(spec, poses_for(spec, layout, 0 if sampling == "fixed" else repeat))
     if single is not None:
         if single not in poses:
             raise ValueError(f"Unknown single target: {single}.")

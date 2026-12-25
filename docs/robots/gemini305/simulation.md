@@ -76,7 +76,7 @@ flowchart LR
 
 - 相机用双镜头前缘中点近似光心，局部坐标为 X 向右、Y 向下、Z 向前。
 - [场景配置](../../../sim/scenes/visual_grasping/nova5_tabletop/config.yaml)中的 `wrist_mount.tilt_deg` 是相机相对 `Link6` 的安装角。默认值为 **0°**，光轴与法兰的正 Z 轴平行。支架相对 STEP 中的 20° 抬高了 20°，光心从 `(0, 110.53, 21.46) mm` 移到约 `(0, 112.11, 5.48) mm`。
-- 机械臂的观察姿态决定相机在工作区中的位置和朝向。PickPlace 和 GSO 的默认观察姿态均使光心到取料区中心的视线与竖直向下成 **30°**。
+- 机械臂的观察姿态决定相机在工作区中的位置和朝向。光心到取料区中心的视线与竖直向下的夹角在 PickPlace 中为 30°，在[桌外安装的 GSO 场景](../../scenes/visual_grasping/nova5_tabletop.md#扫描物体评测)中约为 35°。
 - [场景生成器](../../../scripts/nova5_tabletop/build_scene.py)以安装孔中心估算转轴，经过 `pivot_m` 指定的 `(0, 66, 9) mm`，平行于法兰 X 轴。相机、支架网格和碰撞盒一起旋转。调整角度时保留 `cad_position_m` 和 `cad_tilt_deg` 两个 STEP 基准值。实物支架调节范围及相机外参需实测。
 - 修改安装角后，重新计算需要保持取景的观察关节角，并[重建相应场景](../dobot_nova5/wrist_assembly.md#更新抓取场景)。仅改支架角度会移动物体在画面中的位置。原有抓取会话与抓法编辑器重新启动后加载新装配。
 - 装配后，MuJoCo 相机名为 `wrist_camera`。安装变换由 `Link6 → wrist_camera_mount` 表示。当前模型的 `wrist_camera_mount` 与 `wrist_camera_optical_frame` 重合。使用旧版合并模型的代码若需要法兰位姿，请直接查询 `Link6`。图像反投影仍使用 `wrist_camera_optical_frame`。

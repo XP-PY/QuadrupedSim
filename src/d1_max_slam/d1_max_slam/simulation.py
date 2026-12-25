@@ -205,7 +205,10 @@ class Simulation(Node):
         base_joint = self._model.joint("floating_base")
         self._base_address = int(base_joint.qposadr[0])
         self._base_dof_address = int(base_joint.dofadr[0])
-        mujoco.mj_resetDataKeyframe(self._model, self._data, self._model.key("home").id)
+        standing = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_KEY, "standing")
+        if standing < 0:
+            raise ValueError("Missing standing keyframe. Run python scripts/d1_max/build_d1_model.py.")
+        mujoco.mj_resetDataKeyframe(self._model, self._data, standing)
         self._standing_height = self._data.qpos[self._base_address + 2]
         self._manual = (ManualMotion(self._model, self._data, base_joint, manual_config)
                         if manual_config is not None else None)

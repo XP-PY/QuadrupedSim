@@ -1,0 +1,16 @@
+# Upstream tomography/config/scene_building.py. A new tomogram is required
+# after changing these values. ground_h is in the PCD coordinate frame.
+map:
+  resolution: 0.10          # XY cell size (m).
+  ground_h: 0.0             # Ground datum, first slice at ground_h + slice_dh (m).
+  slice_dh: 0.50            # Slice spacing before simplification (m).
+trav:
+  kernel_size: 7           # Odd support neighborhood width in cells.
+  interval_min: 0.50       # Minimum clearance (m).
+  interval_free: 0.65      # No clearance penalty above this height (m).
+  slope_max: 0.40          # Standable slope (rad).
+  step_max: 0.17           # Maximum local step in the traversability kernel (m).
+  standable_ratio: 0.20    # Minimum fraction of standable neighbors.
+  cost_barrier: 50.0       # Cost of an obstructed cell.
+  safe_margin: 0.40        # Cost decay distance beyond inflation (m).
+  inflation: 0.20          # Radius of full obstacle cost (m).

@@ -1,58 +1,48 @@
 # FAST-LIO2 (Xu et al.). Sections and equations refer to https://arxiv.org/abs/2107.06829v1
-# Chinese reading guide: docs/tasks/d1_max_slam/fast_lio/README.md
-# hku-mars/FAST_LIO ROS 2, cc3c9e8. "Default" is the value declared by LaserMappingNode
-# in src/laserMapping.cpp. "Velodyne" refers to config/velodyne.yaml, a separate example.
-# D1 uses 33 shared parameters and two extrinsics from the selected node section below.
-# Launch selects the input bridge's sensor and ROS use_sim_time from the experiment.
+# Chinese reading guide: docs/tasks/d1_max_slam/algorithms/fast_lio/parameters.md
+# LimX TRON2 v1.1.0 (0fbf6e9), FAST_LIO/config/rs_fairy.yaml with D1 Airy geometry.
+# "Default" refers to the node declaration. "Velodyne" is config/velodyne.yaml.
+# The localization module is separate. This profile only builds its two input maps.
+# Launch resolves both paths relative to slam_output and chooses the matching IMU.
 /**:
   ros__parameters:
-    # 1. Scan and IMU inputs (Sec. III, Fig. 1). Topic names are ROS settings.
+    # 1. Sec. III. Use the vendor PointCloud2 directly on D1. The simulator
+    # supplies the same XYZIRT layout through the input bridge.
     common:
-      # Default /livox/lidar. The bridge publishes timed Airy PointCloud2 here.
-      # The experiment selects the raw scan topic upstream of the bridge.
-      lid_topic: /d1_max_slam/fast_lio/points
-
-      # Default /livox/imu. Use the front Airy's own IMU on the robot and in bags.
-      # Live simulation overrides this with the IMU topic in the LiDAR configuration.
+      # Default /livox/lidar. The launcher selects the experiment's scan topic.
+      lid_topic: /front_lidar
+      # Default /livox/imu. Live simulation reads this from the sensor profile.
       imu_topic: /front_lidar/imu
-
-      # Default false. Only the Livox CustomMsg callback estimates a clock offset.
-      # The Airy PointCloud2 path requires timestamps on a common clock.
+      # Default false. Only the Livox CustomMsg path estimates a clock offset.
       time_sync_en: false
-
       # Default 0.0 s. The Airy path uses t_corrected = t_imu - offset.
-      # A positive offset moves IMU samples earlier relative to the LiDAR scan.
       time_offset_lidar_to_imu: 0.0
 
-    # 2. Build the timed scan for motion compensation (Algorithm 1, line 2).
+    # 2. Algorithm 1. TRON2 consumes absolute FLOAT64 timestamps in seconds.
+    # The XYZIRT parser encodes offsets from the first finite point in ms.
     preprocess:
-      # Default 1 (AVIA). The D1 bridge requires 2, the Velodyne PointCloud2 parser.
-      # This selects the field layout. The actual sensor is an Airy-96.
-      lidar_type: 2
-
-      # Default 16 rings. Velodyne uses 32. D1 requires 96 (ring IDs 0 through 95).
+      # Default 1 (AVIA). Select the native RoboSense PointCloud2 parser.
+      lidar_type: 5
+      # Default 16. The Airy has 96 channels with ring IDs from 0 through 95.
       scan_line: 96
-
-      # Default 10 Hz. Used to infer firing times if point times are missing.
-      # D1 supplies explicit times, so this does not set the estimator update rate.
+      # Default 10 Hz. The XYZIRT path uses measured firing times.
       scan_rate: 10
-
-      # Default 2 (us). Codes 0, 1, 2, 3 mean s, ms, us, ns respectively.
-      # D1 requires 0 for FLOAT32 time in seconds from the start of the scan.
+      # Default 2 (us). The RoboSense XYZIRT handler always assumes seconds.
       timestamp_unit: 0
-
-      # Default 0.01 m. Velodyne uses 2.0 m. Keep indoor returns beyond 0.5 m
-      # from the LiDAR origin. The direct parser rejects ranges <= this value.
+      # Default 0.01 m. Reject returns at or inside this radius.
       blind: 0.5
+      # v1.1.0 reads a 100 m fallback without declaring the ROS parameter.
+      max_range: 100.0
 
     # Sec. IV-B2, Eqs. (8)-(9). Default false. D1 requires direct registration.
     # Fit planes to map neighbors for point-to-plane residuals without extracting
     # edge or plane features from the incoming scan.
     feature_extract_enable: false
 
-    # Sec. VI-A. Default 2. The paper and Velodyne use 4. Keep indices 0, 4, 8, ...
-    # in the time-ordered input before deskewing. Use 1 to keep every eligible point.
-    point_filter_num: 4
+    # Sec. VI-A. Default 2. The native parser samples before rejecting invalid returns.
+    # A stride of 3 would repeatedly select just 32 of the 96 Airy channels.
+    # Five is coprime to 96 and keeps the input budget close to the HKU baseline.
+    point_filter_num: 5
 
     # 3. Register the deskewed scan (Sec. IV-B2) and iterate the filter (Sec. IV-B3).
     # Default 0.5 m. Legacy corner filter size, read but unused in this revision.
@@ -60,27 +50,30 @@
 
     # Default 0.5 m. PCL voxel edge for one deskewed scan before matching.
     # Smaller voxels generally supply more residual candidates per update.
-    filter_size_surf: 0.5
+    filter_size_surf: 0.4
 
     # Eq. (14), Algorithm 1. Default 4. Velodyne uses 3. IKFoM starts at i = -1
-    # and runs while i < max_iteration, so 3 permits up to four passes (-1 to 2).
+    # and runs while i < max_iteration, so 5 permits up to six passes (-1 to 4).
     # The component-wise convergence threshold (0.001) is fixed in the source.
-    max_iteration: 3
+    max_iteration: 5
 
     # 4. Maintain the local ikd-Tree used for nearest-neighbor searches.
     # Sec. V-C1, Algorithm 3. Default 0.5 m. Map voxel edge l (also 0.5 m in VI-A).
     # On-tree downsampling favors the point closest to the voxel center.
-    filter_size_map: 0.5
+    filter_size_map: 0.4
 
     # Sec. V-A, Fig. 3. Default 200.0 m. The paper (VI-A) and Velodyne use
     # L = 1000 m for the moving cube. Points leaving this cube can be deleted.
     cube_side_length: 1000.0
 
     mapping:
-      # Sec. V-A. Default 300.0 m. Velodyne uses 100.0 m. D1 uses R = 60 m.
-      # The cube shifts within gamma * R = 90 m of a face (gamma fixed at 1.5).
-      # This parameter does not discard returns beyond R.
-      det_range: 60.0
+      # Sec. V-A. Default 300 m. Controls movement of the local map.
+      det_range: 100.0
+      # TRON2 extension. Default 0 (disabled). Limit EKF matching and ikd-Tree inserts
+      # to the near field after deskewing. Export still uses the full scan.
+      registration_max_range: 15.0
+      # Default false. Initialize world Z from stationary IMU gravity. Yaw stays arbitrary.
+      gravity_align_world: true
 
       # Default 180.0 degrees. Velodyne uses 360.0. This revision computes a
       # half-angle cosine but never uses it to crop scans or move the cube.
@@ -119,41 +112,39 @@
       # on /cloud_effected in the global frame (camera_init).
       effect_map_en: false
 
-      # Default false. Every second of ROS time, append the current registered
-      # scan to /Laser_map. This growing buffer supplies /map_save. It is separate
-      # from the bounded ikd-Tree and can grow even when the robot stands still.
-      # The robot dashboard disables this and accumulates /cloud_registered externally.
+      # Default false. The 1 Hz /Laser_map is optional. The dashboard disables it and
+      # displays a sampled preview, leaving the full-frame writer enabled.
       map_en: true
 
-      # Default true. Publish /cloud_registered and gate the body-frame output.
-      # The dashboard forces this on to collect scans for export and preview.
+      # Default true. publish_frame_world also accumulates both PCDs in v1.1.0.
       scan_publish_en: true
-
-      # Default true. Use deskewed points before the scan voxel filter for
-      # /cloud_registered and /Laser_map (including PCD). False uses the filtered
-      # scan. Both choices retain the earlier point_filter_num and blind filters.
+      # Default true. Use the deskewed cloud for /cloud_registered.
       dense_publish_en: true
-
-      # Default true. With scan_publish_en, publish the deskewed scan in the
-      # IMU frame (body) on /cloud_registered_body, regardless of dense_publish_en.
+      # Default true. Publish /cloud_registered_body in the IMU frame.
       scan_bodyframe_pub_en: true
 
-    # Default false. Enable upstream pose and timing diagnostics. Some debug files
-    # are still opened at startup. Dashboard trajectory export is independent.
+    # Default false. Enable upstream timing and pose diagnostics in Log/.
     runtime_pos_log_enable: false
-
-    # Default "" (empty). Velodyne uses ./test.pcd. Launch resolves relative paths
-    # under slam_output. The dashboard writes its own map.pcd independently.
+    # Both default to empty paths. The dashboard fixes the session filenames.
     map_file_path: map.pcd
+    pct_map_file_path: map.pct-source.pcd
 
+    # TRON2 extensions. Voxel filtering is applied once at export and
+    # does not change the estimator's scan and map voxel sizes above.
     pcd_save:
-      # Default false. Enable /map_save to write the accumulated cloud as binary
-      # PCD. The dashboard disables this service's writer to protect its own PCD.
+      # Default false. Enable point accumulation and the save service's writer.
       pcd_save_en: true
-
-      # Default -1. The upstream periodic writer is commented out. Changing this
-      # scan count neither splits the PCD nor bounds the /Laser_map buffer.
+      # Default -1. Positive intervals split the buffer and preclude paired maps.
       interval: -1
+      # Default false. Read the full-frame buffer instead of 1 Hz snapshots.
+      use_all_frames: true
+      # Default 0.1 m. Voxel edge for the exported localization map.
+      voxel_size: 0.1
+      # The production launcher overrides the standalone default of zero.
+      # Range is measured from the LiDAR in each deskewed scan.
+      pct_max_range: 15.0
+      # Default 0.1 m. Voxel edge for the independently cropped PCT source.
+      pct_voxel_size: 0.1
 
 # Sensor profiles (Sec. IV-A1 and Eq. (16)). A point goes from L to I before the world
 # transform. p_I = extrinsic_R * p_L + extrinsic_T. The IMU is inside the Airy.

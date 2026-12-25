@@ -2,9 +2,10 @@
 
 import math
 from pathlib import Path
+import sys
 import xml.etree.ElementTree as ET
 
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import get_package_prefix, get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.conditions import IfCondition
@@ -17,6 +18,25 @@ from dobot_nova5_moveit.teleoperation.launch_support import default_urdf, load_r
 PACKAGE = "dobot_nova5_moveit"
 CONTROLLER = "nova5_group_controller"
 JOINTS = tuple(f"joint{index}" for index in range(1, 7))
+
+
+def plugin_environment(context, package, library):
+    """Keep a Humble plugin mapped until its owning simulation process exits.
+
+    Callback groups release weak references after pluginlib unloads the code
+    that owns their control blocks. Scope the extra reference to this node
+    and preserve any libraries already requested by the launching environment.
+    """
+    env = context.environment
+    if sys.platform != "linux" or env.get("ROS_DISTRO") != "humble":
+        return {}
+    path = Path(get_package_prefix(package)) / "lib" / library
+    if not path.is_file():
+        return {}
+    existing = env.get("LD_PRELOAD", "")
+    if str(path) in existing.replace(":", " ").split():
+        return {}
+    return {"LD_PRELOAD": f"{existing}:{path}" if existing else str(path)}
 
 
 def make_robot_description(urdf, scene, headless, extension="", initial_keyframe=""):
@@ -114,9 +134,23 @@ def launch_setup(context):
         (config / "moveit_controllers.yaml").read_text(encoding="utf-8")
     )
     parameters = [str(config / "ros2_controllers.yaml"), sim_time]
+    simulation_env = {}
     extra_parameters = LaunchConfiguration("simulation_parameters").perform(context)
     if extra_parameters:
         parameters.append(extra_parameters)
+        # The bare arm and gamepad scenes do not need the camera plugin library.
+        settings = yaml.safe_load(Path(extra_parameters).read_text(encoding="utf-8"))
+        plugins = settings.get("/**", {}).get("ros__parameters", {}).get("mujoco_plugins", {})
+        if any(item.get("type", "").startswith("mujoco_ros2_control_plugins/") for item in plugins.values()):
+            simulation_env = plugin_environment(
+                context, "mujoco_ros2_control_plugins", "libmujoco_ros2_control_plugins_impl.so"
+            )
+    planning_env = {}
+    move_group = IfCondition(LaunchConfiguration("move_group"))
+    if move_group.evaluate(context):
+        planning_env = plugin_environment(
+            context, "moveit_simple_controller_manager", "libmoveit_simple_controller_manager.so"
+        )
     controllers = ["joint_state_broadcaster", CONTROLLER]
     controllers.extend(LaunchConfiguration("extra_controllers").perform(context).split())
 
@@ -141,6 +175,7 @@ def launch_setup(context):
         Node(
             package="mujoco_ros2_control",
             executable="ros2_control_node",
+            additional_env=simulation_env,
             parameters=parameters,
             remappings=[("~/robot_description", "/robot_description")],
             output="screen",
@@ -158,7 +193,8 @@ def launch_setup(context):
         Node(
             package="moveit_ros_move_group",
             executable="move_group",
-            condition=IfCondition(LaunchConfiguration("move_group")),
+            condition=move_group,
+            additional_env=planning_env,
             parameters=[moveit_config, moveit_controllers, sim_time],
             output="screen",
         ),

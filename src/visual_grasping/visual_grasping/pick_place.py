@@ -15,7 +15,10 @@ from ament_index_python.packages import get_package_share_directory
 from rclpy.parameter import Parameter
 from tf2_ros import TransformException
 
-from visual_grasping.configuration import STRATEGIES, TABLETOP_DIR, TRACKERS, load_config, select_strategy
+from visual_grasping.configuration import (
+    CAD_TRACKERS, STRATEGIES, TABLETOP_DIR, TRACKERS, canonical_strategy, load_config, select_strategy,
+)
+from visual_grasping.configuration import approach_reaches_grasp, force_closure
 from visual_grasping.interfaces import GraspCandidate, Observation, TargetQuery
 from visual_grasping.perception.geometry import estimate_target_bounds
 from visual_grasping.perception.grasp_generation import GRASP_GENERATORS, GraspGenerator
@@ -23,11 +26,16 @@ from visual_grasping.perception.rgbd import Camera, transform_matrix
 from visual_grasping.perception.scene_obstacles import obstacle_boxes, registered_target, tabletop_target
 from visual_grasping.perception.target_selection import DepthCluster, Sam3Selector, TargetSelector
 from visual_grasping.perception.target_tracking.runtime import TrackerProcess
-from visual_grasping.perception.target_tracking.symmetry import equivalent_pose
+from visual_grasping.perception.target_tracking.symmetry import preset_reference
 from visual_grasping.planning_execution.candidate_checks import (
     foreground_clear, offset,
 )
+from visual_grasping.planning_execution.carry import (
+    carry_poses, checked_gap, execute_lift, flexible_delivery, pickup, plan_transfer,
+    release_transform, select_carry,
+)
 from visual_grasping.planning_execution.executor import RosActions
+from visual_grasping.planning_execution.path import PathRanking
 from visual_grasping.planning_execution.preset_refinement import pick_options
 from visual_grasping.planning_execution.preset_reselection import candidate_record, switch_preset
 from visual_grasping.planning_execution.planner import (
@@ -35,7 +43,7 @@ from visual_grasping.planning_execution.planner import (
 )
 from visual_grasping.planning_execution.control_strategies import Approach, Pick, execute_approach
 from visual_grasping.planning_execution.target_mesh import TargetMesh
-from visual_grasping.evaluation.protocol import bin_boxes, placement_xy
+from visual_grasping.evaluation.protocol import bin_boxes, marker_name, placement_xy
 from visual_grasping.simulation import numbers, tool_dimensions
 from visual_grasping.tool_geometry import library_directory
 
@@ -49,7 +57,7 @@ def static_geometry(scene, frame):
         yield collision_box(name, frame, 2 * half, translated(center))
     for geom in scene.findall("worldbody/geom"):
         name = geom.get("name", "")
-        if name not in ("tabletop", "obstacle") and not name.startswith("bin_"):
+        if name not in ("tabletop", "arm_pedestal", "obstacle") and not name.startswith("bin_"):
             continue
         yield collision_box(name, frame, 2 * numbers(geom, "size", ""),
                             translated(numbers(geom, "pos", "0 0 0")))
@@ -102,36 +110,40 @@ def load_observation(path):
                            str(data["planning_frame"]), data["planning_from_camera"])
 
 
-def carry_poses(pose, target_center_m, placement, config):
-    """Return the lift, transfer, and release TCP poses with fixed orientation."""
-    lift = (0.0, 0.0, config["lift_m"])
-    placed = offset(pose, np.r_[placement - target_center_m[:2], config["placement_clearance_m"]])
-    return offset(pose, lift), offset(placed, lift), placed
-
-
 def plan_pick(planner, start, candidate, pregrasp, world_object, carry, *, center_m, size_m, tracked, mesh=None):
-    """Verify approach and held-object paths before committing to one candidate."""
+    """Verify approach and the required pickup segments before selecting a grasp."""
     planner.finger_contact(False)
+    if planner.goal_options:
+        travel = planner.segment("grasp", candidate.pose, start, preflight=True,
+                                 scale=planner.goal_options["approach_scale"])
+        route = check_carry(planner, planner.endpoint(start, travel), candidate.pose, world_object,
+                            carry, center_m=center_m, size_m=size_m, mesh=mesh)
+        return travel, None, route
     travel = planner.segment("pregrasp", pregrasp, start, tracked=tracked, preflight=True)
-    descend = plan_finish(planner, planner.endpoint(start, travel), candidate, world_object, carry,
-                          center_m=center_m, size_m=size_m, mesh=mesh)
-    return travel, descend
+    descend, route = plan_finish(planner, planner.endpoint(start, travel), candidate, world_object, carry,
+                                 center_m=center_m, size_m=size_m, mesh=mesh)
+    return travel, descend, route
 
 
 def plan_finish(planner, start, candidate, world_object, carry, *, center_m, size_m, mesh=None):
-    """Check insertion and transport from a planned or measured pregrasp state."""
+    """Check insertion and the configured carry segments from a pregrasp state."""
     planner.finger_contact(True)
     descend = planner.segment("descent", candidate.pose, start, preflight=True)
     state = planner.endpoint(start, descend)
-    planner.attach(planner.flange_pose(candidate.pose), center_m=center_m, size_m=size_m, mesh=mesh)
+    route = check_carry(planner, state, candidate.pose, world_object, carry,
+                        center_m=center_m, size_m=size_m, mesh=mesh)
+    return descend, route
+
+
+def check_carry(planner, state, grasp_pose, world_object, carry, *, center_m, size_m, mesh=None):
+    """Check closure and transport from a grasp state, then restore the world object."""
+    planner.check_closure(state, preflight=True)
+    planner.attach(planner.flange_pose(grasp_pose), center_m=center_m, size_m=size_m, mesh=mesh)
     try:
-        for name, pose in zip(("lift", "transfer", "place"), carry, strict=True):
-            trajectory = planner.segment(name, pose, state, preflight=True)
-            state = planner.endpoint(state, trajectory)
+        return select_carry(planner, state, carry)
     finally:
         planner.remove()
         planner.apply(objects=[world_object])
-    return descend
 
 
 def run(node, scene, config, args, report, query: TargetQuery, *, observer=None, on_stage=None):
@@ -177,8 +189,8 @@ def _attempt(node, scene, config, args, report, query, observer, on_stage, worke
     registration = None
     mesh = args.mesh or "target"
     if source == "preset" and not args.candidates:
-        if config["target_tracker"] != "foundationpose":
-            raise ValueError("Preset generation requires --tracker foundationpose.")
+        if config["target_tracker"] not in CAD_TRACKERS:
+            raise ValueError("Preset generation requires a CAD tracker.")
         settings = yaml.safe_load(config["tracking_config"].read_text(encoding="utf-8"))
         if mesh not in settings["foundationpose"]["meshes"]:
             raise ValueError("The preset mesh must be in foundationpose.meshes.")
@@ -205,10 +217,14 @@ def _attempt(node, scene, config, args, report, query, observer, on_stage, worke
         observe = numbers(scene.find("keyframe/key[@name='observe']"), "qpos", "")[:len(JOINTS)]
         if not args.plan_only:
             executor = RosActions(node, tool)
+            if force_closure(config):
+                executor.enable_contact(config["ik_interp_mpc"], report, workers)
             stage("observe")
             state = planner.state()
             if executor.measure(state) < tool["max_gap_m"] - 0.002:
                 executor.grip(tool["max_gap_m"])
+                state = planner.state()
+            report["observation_gap_m"] = executor.require_open(state)
             positions = dict(zip(state.joint_state.name, state.joint_state.position))
             if max(abs(positions[name] - target) for name, target in zip(JOINTS, observe)) > 0.016:
                 executor.move(planner.joints_to(observe, state))
@@ -237,19 +253,22 @@ def _attempt(node, scene, config, args, report, query, observer, on_stage, worke
     if source == "preset" and not args.candidates:
         stage("registration")
         registration_mask = target.mask_for_points(observation)
-        worker = workers.enter_context(TrackerProcess(settings, mesh, args.scene, "foundationpose"))
+        worker = workers.enter_context(TrackerProcess(settings, mesh, args.scene, config["target_tracker"]))
         raw = worker.initialize(observation, target)
-        symmetry = config["preset"].get("symmetry", {}).get(mesh)
-        seed = equivalent_pose(raw, symmetry)
+        tolerance = settings["approach"]["position_tolerance_m"]
+        seed, symmetry, axial_check = preset_reference(config, mesh, worker, raw, tolerance)
         registration = (worker, seed)
         config = dict(config, preset_seed=seed, preset_object=mesh, preset_path=library,
                       preset_symmetry=symmetry, preset_mesh=settings["foundationpose"]["meshes"][mesh],
-                      preset_position_tolerance_m=settings["approach"]["position_tolerance_m"])
+                      preset_position_tolerance_m=tolerance,
+                      check_axial_contacts=axial_check is not None and axial_check["eligible"])
         report["preset"] = {
             "object_id": mesh, "symmetry": symmetry,
             "raw_planning_from_object": raw.planning_from_reference.tolist(),
             "planning_from_object": seed.planning_from_reference.tolist(),
         }
+        if axial_check is not None:
+            report["preset"]["axial_check"] = axial_check
         target = registered_target(observation, seed, support_z_m,
                                    config["preset"]["surface_tolerance_m"], worker.surface_mask)
 
@@ -315,8 +334,9 @@ def _attempt(node, scene, config, args, report, query, observer, on_stage, worke
     reasons = []
     report["planning_attempts"] = 0
     report["foreground_rejections"] = 0
+    ranking = PathRanking(planner, config, observation, cad, report)
     for index, candidate, opening, pregrasp, change in pick_options(
-        candidates, center_m, observation, tool, config, args.scene, reasons, report
+        candidates, center_m, observation, tool, config, args.scene, reasons, report, ranking=ranking
     ):
         label = f"{index} {change}" if change else str(index)
         if not foreground_clear(non_target_points_m, candidate.pose, pregrasp, tool, support_z_m,
@@ -324,23 +344,32 @@ def _attempt(node, scene, config, args, report, query, observer, on_stage, worke
             report["foreground_rejections"] += 1
             reasons.append(f"{label}: observed foreground obstructs the jaws")
             continue
-        carry = carry_poses(candidate.pose, center_m, placement, config)
+        if not ranking.allow(change):
+            break
+        routes = carry_poses(candidate.pose, center_m, placement, config)
         try:
             report["planning_attempts"] += 1
             planner.mark_candidate(index, change)
             approach_start = planner.with_opening(start, opening, tool)
-            travel, descend = plan_pick(planner, approach_start, candidate, pregrasp, world_object, carry,
-                                        center_m=center_m, size_m=size_m, tracked=tracked, mesh=cad)
+            travel, descend, carry = plan_pick(
+                planner, approach_start, candidate, pregrasp, world_object, routes,
+                center_m=center_m, size_m=size_m, tracked=tracked, mesh=cad,
+            )
         except NoPlan as error:
             reasons.append(f"{label}: {error}")
             continue
-        report["candidate"] = candidate_record(index, candidate, opening, change)
-        if observer:
-            observer.selected(candidate)
-        break
-    else:
+        choice = index, candidate, opening, pregrasp, change, travel, descend, carry
+        if ranking.consider(index, change, choice, approach_start, (travel, descend)):
+            break
+    if ranking.best is None:
         report["rejected_candidates"] = reasons
         raise RuntimeError("No grasp candidate had a complete pick-and-place path. " + "; ".join(reasons))
+    index, candidate, opening, pregrasp, change, travel, descend, carry = ranking.best
+    planner.mark_candidate(index, change)
+    report["candidate"] = candidate_record(index, candidate, opening, change)
+    report["initial_lift"] = carry.record()
+    if observer:
+        observer.selected(candidate)
     report["rejected_candidates"] = reasons
     if args.plan_only:
         planner.finger_contact(False)
@@ -348,70 +377,124 @@ def _attempt(node, scene, config, args, report, query, observer, on_stage, worke
         stage("planning_complete")
         return
 
-    if abs(executor.measure(start) - opening) > 0.002:
-        executor.grip(opening)
+    report["approach_gap_m"] = executor.require_open(planner.state())
 
     def finish(pick, tracked_object):
-        """Validate the remaining trajectories from the measured approach state."""
-        poses = carry_poses(pick.candidate.pose, pick.center_m, placement, config)
-        insertion = plan_finish(planner, planner.state(), pick.candidate, tracked_object, poses,
+        """Preflight the remaining motions, skipping an already completed insertion."""
+        at_grasp = approach_reaches_grasp(config)
+        tcp = approach.measured_tcp() if at_grasp else pick.candidate.pose
+        routes = carry_poses(tcp, pick.center_m, placement, config)
+        state = planner.state()
+        if at_grasp:
+            route = check_carry(planner, state, tcp, tracked_object, routes,
                                 center_m=pick.center_m, size_m=pick.size_m, mesh=pick.mesh)
+            insertion = None
+        else:
+            insertion, route = plan_finish(planner, state, pick.candidate, tracked_object, routes,
+                                           center_m=pick.center_m, size_m=pick.size_m, mesh=pick.mesh)
         if observer:
             observer.selected(pick.candidate)
-        return insertion, poses
+        return insertion, route
 
     def validate_path(state, pick, tracked_object):
-        """Require the same full MoveIt preflight as the initial selection."""
+        """Apply the same MoveIt preflight as the initial selection."""
         poses = carry_poses(pick.candidate.pose, pick.center_m, placement, config)
-        plan_pick(planner, state, pick.candidate, pick.pregrasp, tracked_object, poses,
-                  center_m=pick.center_m, size_m=pick.size_m, tracked=True, mesh=pick.mesh)
+        travel, descend, _ = plan_pick(
+            planner, state, pick.candidate, pick.pregrasp, tracked_object, poses,
+            center_m=pick.center_m, size_m=pick.size_m, tracked=True, mesh=pick.mesh,
+        )
+        return travel, descend
 
     def reselect(ctx, error):
         """Search the original CAD library using the most recent valid correction."""
         return switch_preset(ctx, error, candidates, observation, args.scene, validate_path, observer)
 
+    def close_gripper(monitor=None):
+        """Close once and timestamp the measured outcome before any post-grasp planning."""
+        stage("grip")
+        gap = executor.close(monitor=monitor)
+        report["measured_gap_m"] = gap
+        if getattr(args, "record_closure", False):
+            # Signal the evaluator before lift or empty-gripper validation. No truth enters the task.
+            stamp = node.get_clock().now().nanoseconds
+            report["gripper_closed_ns"] = stamp
+            marker = args.output / "gripper_closed.tmp"
+            marker.write_text(str(stamp), encoding="ascii")
+            marker.replace(args.output / "gripper_closed.ns")
+            try:
+                closed = camera.buffer.lookup_transform(planner.frame, FLANGE, rclpy.time.Time())
+                report["closure_tcp_ns"] = rclpy.time.Time.from_msg(closed.header.stamp).nanoseconds
+                report["closure_tcp"] = (transform_matrix(closed) @ planner.flange_from_tcp).tolist()
+            except TransformException:
+                # A missing diagnostic transform must not change the grasp outcome.
+                pass
+        if gap <= tool["min_gap_m"] + 0.003:
+            raise RuntimeError("The fingers closed to their empty-gripper limit.")
+
     approach = Approach(
         planner, executor, camera, Pick(candidate, pregrasp, center_m, size_m, cad),
-        (travel, descend, carry), config, tool, opening, non_target_points_m, report, stage, finish,
-        reselect=reselect if cad is not None and tracked else None,
+        (travel, descend, carry), config, tool, non_target_points_m, report, stage, finish,
+        reselect=reselect if cad is not None and tracked else None, close_gripper=close_gripper,
+        preflight_start=start,
     )
     corrected, carry = execute_approach(approach, observation, target, args.scene, mesh, registration)
     candidate, center_m, size_m = corrected.candidate, corrected.center_m, corrected.size_m
     report["candidate"]["planned_tcp"] = candidate.pose.tolist()
     report["target_center_m"] = center_m.tolist()
     report["target_size_m"] = size_m.tolist()
-    flange = camera.buffer.lookup_transform(planner.frame, FLANGE, rclpy.time.Time())
-    measured = transform_matrix(flange) @ planner.flange_from_tcp
-    report["approach_error_m"] = float(np.linalg.norm(measured[:3, 3] - candidate.pose[:3, 3]))
-    stage("grip")
-    gap = executor.close(approach.opening)
-    report["measured_gap_m"] = gap
-    if gap <= tool["min_gap_m"] + 0.003:
-        raise RuntimeError("The fingers closed to their empty-gripper limit.")
+    if carry is not None:
+        report["approach_error_m"] = float(np.linalg.norm(
+            approach.measured_tcp()[:3, 3] - candidate.pose[:3, 3]))
+        grasp_state = planner.state()
+        report["preclosure_gap_m"] = executor.require_open(grasp_state)
+        planner.check_closure(grasp_state, preflight=False)
+        close_gripper()
+    elif not report.get("contact", {}).get("stable"):
+        raise RuntimeError("MPC returned without confirmed pad contact.")
+    if planner.goal_options:
+        planner.finger_contact(True)
     tf = camera.buffer.lookup_transform(planner.frame, FLANGE, rclpy.time.Time())
     planner.attach(transform_matrix(tf), center_m=center_m, size_m=size_m, mesh=corrected.mesh)
 
     stage("lift")
-    lifted, above_placement, placed = carry
-    executor.move(planner.segment("lift", lifted, planner.state()))
-    state = planner.state()
-    report["gap_after_lift_m"] = executor.measure(state)
-    if report["gap_after_lift_m"] <= tool["min_gap_m"] + 0.003:
-        raise RuntimeError("The measured finger gap indicates the object slipped during lift.")
+    routes = carry_poses(approach.measured_tcp(), center_m, placement, config)
+    if routes[0].defer_transfer:
+        carry = routes[0]
+        state = pickup(planner, executor, routes, tool["min_gap_m"], config["ik_interp_mpc"], report)
+    else:
+        if carry is None:
+            carry = select_carry(planner, planner.state(), routes)
+        report["selected_lift"] = carry.record()
+        state = execute_lift(planner, executor, carry, tool["min_gap_m"], report)
 
     stage("transfer")
-    executor.move(planner.segment("transfer", above_placement, state))
+    above_placement, placed = carry.above, carry.placed
+    options = config.get("ik_interp_mpc", {})
+    if carry.defer_transfer and options.get("flexible_placement"):
+        marker = marker_name(getattr(args, "placement_zone", None))
+        region = scene.find(f"worldbody/geom[@name='{marker}']")
+        radius = min(options["placement_radius_m"], *numbers(region, "size", "")[:2])
+        transfer, above_placement, placed = flexible_delivery(
+            planner, state, carry, placement, radius, config["placement_clearance_m"], report)
+    elif carry.defer_transfer:
+        transfer, above_placement = plan_transfer(
+            planner, state, carry, config["placement_clearance_m"], report)
+    else:
+        transfer = planner.segment("transfer", above_placement, state)
+    executor.move(transfer)
     state = planner.state()
-    report["gap_after_transfer_m"] = executor.measure(state)
-    if report["gap_after_transfer_m"] <= tool["min_gap_m"] + 0.003:
-        raise RuntimeError("The measured finger gap indicates the object slipped during transfer.")
+    checked_gap(executor, state, tool["min_gap_m"], report, "transfer")
     stage("place")
     executor.move(planner.segment("place", placed, state))
     executor.grip(tool["max_gap_m"])
     planner.remove()
-    released = (corrected.mesh.world_object(planner.frame, placement - center_m[:2])
+    destination = np.asarray(report.get("release_xy_m", placement))
+    delta = release_transform(center_m[:2], destination, report.get("release_yaw_deg", 0.))
+    released = (corrected.mesh.moved(delta).world_object(planner.frame, np.zeros(2))
                 if corrected.mesh is not None else
-                collision_box(TARGET, planner.frame, size_m, translated(np.r_[placement, center_m[2]])))
+                collision_box(TARGET, planner.frame, size_m, delta @ translated(center_m)))
+    report["released_box_m"] = [*destination.tolist(), float(center_m[2]),
+                                *(np.abs(delta[:3, :3]) @ size_m).tolist()]
     planner.apply(objects=[released])
     executor.move(planner.segment("retract", above_placement, planner.state()))
     planner.finger_contact(False)
@@ -433,18 +516,21 @@ def main():
     parser.add_argument("--target-pixel", type=int, nargs=2, metavar=("U", "V"), help="Positive target pixel.")
     parser.add_argument("--target-box", type=int, nargs=4, metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"),
                         help="Target box in original image pixel coordinates.")
-    parser.add_argument("--strategy", choices=STRATEGIES, help="Select the approach controller.")
+    parser.add_argument("--strategy", type=canonical_strategy, choices=STRATEGIES, help="Select the approach controller.")
     parser.add_argument("--tracker", choices=TRACKERS, help="Track a locked grasp during arm travel.")
-    parser.add_argument("--mesh", help="FoundationPose mesh key (default: target for single-object scenes).")
+    parser.add_argument("--mesh", help="CAD mesh key (default: target for single-object scenes).")
     parser.add_argument("--library", type=Path, help="Override the preset library YAML file.")
     parser.add_argument("--generator", choices=GRASP_GENERATORS)
     parser.add_argument("--output", type=Path, help="Directory for captured data and the result.")
+    parser.add_argument("--record-closure", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--observation", type=Path, help="Replay a stored observation.npz.")
     parser.add_argument("--candidates", type=Path, help="Replay matching saved candidates.")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--plan-only", action="store_true", help="Plan an approach without moving the arm.")
     modes.add_argument("--infer-only", action="store_true", help="Record candidates without moving the robot.")
     args = parser.parse_args()
+    if args.record_closure and args.output is None:
+        parser.error("Recording closure requires --output.")
     if args.observation and not (args.plan_only or args.infer_only):
         parser.error("Recorded observations are accepted only for inference or planning.")
     if args.candidates and not args.observation:

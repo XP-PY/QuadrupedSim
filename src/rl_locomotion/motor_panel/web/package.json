@@ -1,0 +1,7 @@
+{
+  "name": "d1-motor-panel",
+  "private": true,
+  "dependencies": {
+    "three": "0.174.0"
+  }
+}

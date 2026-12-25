@@ -15,7 +15,7 @@ install(FILES LICENSE DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
-  foreach(test_name mapping feedback hardware gripper)
+  foreach(test_name mapping feedback hardware gripper recording)
     ament_add_pytest_test(test_${test_name} test/test_${test_name}.py
       WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../.."
       APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR})

@@ -8,6 +8,7 @@ import csv
 from datetime import datetime
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 import xml.etree.ElementTree as ET
@@ -17,7 +18,7 @@ import yaml
 
 from compare import simulation, summarize
 from visual_grasping.configuration import (
-    CAMERA_MODELS, SCENE_ROOT, STRATEGIES, load_interactive, resolve_camera_model, session_settings,
+    CAD_TRACKERS, CAMERA_MODELS, SCENE_ROOT, STRATEGIES, canonical_strategy, load_interactive, resolve_camera_model, session_settings,
 )
 from visual_grasping.evaluation.protocol import (
     apply_prompt_profile, bin_boxes, layout_fingerprint, load_protocol, mesh_key, placement_xy, scene_path,
@@ -29,6 +30,7 @@ from visual_grasping.evaluation.pick_place import (
 from visual_grasping.evaluation.scoring import aggregate
 from visual_grasping.evaluation.fixtures import case_id, read_cases
 from visual_grasping.evaluation.metrics import diagnostics, wilson
+from visual_grasping.evaluation.motion import BASE_CONDITIONS, BASE_SETTINGS, validate_settings
 from visual_grasping.interactive.inference import endpoints, healthy
 from visual_grasping.perception.grasp_generation.preset import validate_library
 from visual_grasping.tool_geometry import library_directory, tool_dimensions
@@ -68,16 +70,23 @@ def session(spec, layout, names, args, folder):
         raise ValueError(f"Missing or stale {path}. Run python -m scripts.visual_grasping.build_benchmark.")
     base = session_settings(CONFIG / "interactive.yaml")
     route = base["routes"][args.route]
+    if getattr(args, "preset_tracker", None):
+        route["target_tracker"] = args.preset_tracker
     pipeline = yaml.safe_load((CONFIG / base["pipeline_config"]).read_text(encoding="utf-8"))
     tracking = yaml.safe_load((CONFIG / pipeline["tracking_config"]).read_text(encoding="utf-8"))
-    # Registration uses offline CAD only. No model ID is passed to Point2Pose.
+    if args.sam2_log_only:
+        recovery = tracking["foundationpose"]["recovery"]
+        if not recovery["enabled"]:
+            raise ValueError("Enable SAM 2.1 verification before using --sam2-log-only.")
+        recovery["log_only"] = True
+    # Registration uses offline CAD only. Model-free tracking receives no mesh.
     tracking["foundationpose"]["meshes"] = {}
     targets = []
     for name in names:
         item = spec["layouts"][layout][name]
         placement_xy(root, item.get("zone"))
         target = {"name": name, "zone": item.get("zone"), **session_prompt(item["query"])}
-        if route["target_tracker"] == "foundationpose":
+        if route["target_tracker"] in CAD_TRACKERS:
             key = mesh_key(spec["collection"], name)
             target["mesh"] = key
             if "symmetry" in item:
@@ -88,11 +97,16 @@ def session(spec, layout, names, args, folder):
             tracking["foundationpose"]["meshes"][key] = cad_spec(spec["collection"], name, args.cad)
         targets.append(target)
     pipeline["tracking_config"] = "tracking.yaml"
+    if args.fixed_target:
+        pipeline["ik_interp_mpc"]["fixed_target"] = True
+    if args.progress_lag_rad is not None:
+        pipeline["ik_interp_mpc"]["progress_lag_rad"] = args.progress_lag_rad
     if args.approach_scale is not None:
         pipeline["staged_closed_loop"]["approach_scale"] = args.approach_scale
     pipeline["pick_place"]["lift_m"] = spec["lift_m"]
-    # The benchmark includes objects taller than the stock colored cube.
-    workspace = [[0.21, -0.18, 0.004], [0.64, 0.21, 0.18]]
+    # Translate the obstacle crop with the table to retain distant distractors.
+    setback = spec.get("base_setback_m", 0.0)
+    workspace = [[0.21 + setback, -0.18, 0.004], [0.64 + setback, 0.21, 0.18]]
     if "arena" in spec:
         # Keep every possible distractor inside the source bin in the depth crop.
         _, center, half = next(box for box in bin_boxes(root) if box[0] == "bin1_floor")
@@ -157,6 +171,9 @@ def run_episode(evaluation, spec, layout, targets, settings, args, directory, re
     context = {"layout": layout, "repeat": repeat, "mode": args.mode, "sampling": args.sampling,
                "seed": spec["evaluation"]["seed"], "camera_model": settings["camera_model"],
                "scene_sha256": settings["scene_sha256"], "route": args.route, "strategy": args.strategy}
+    condition = getattr(args, "condition", None)
+    if condition:
+        context.update(condition=condition, **args.base_disturbance)
     queue = deque(targets)
     steps, boxes = [], []
     final = {}
@@ -173,6 +190,8 @@ def run_episode(evaluation, spec, layout, targets, settings, args, directory, re
             info["preset_symmetry"] = pipeline["preset"].get("symmetry", {}).get(target["mesh"])
         if args.strategy == "staged_closed_loop":
             info["approach_scale"] = pipeline["staged_closed_loop"].get("approach_scale", pipeline["velocity_scale"])
+        if args.strategy == "ik_interp_mpc":
+            info["fixed_target"] = pipeline["ik_interp_mpc"].get("fixed_target", False)
         info["case_id"] = case_id(args.benchmark, layout, repeat, args.mode, step,
                                   settings["scene_sha256"], settings["camera_model"], case)
         info["directory"] = str(path.relative_to(directory.parents[1 if sorting else 2]))
@@ -184,12 +203,25 @@ def run_episode(evaluation, spec, layout, targets, settings, args, directory, re
                 settings["scene"], pipeline["grasp_generator"], path, case,
                 tracker=pipeline["target_tracker"], mesh=target.get("mesh"), shift=None,
                 library=None, config=settings["pipeline_config"], strategy=settings["control_strategy"],
-                placed_boxes=boxes,
+                placed_boxes=boxes, base_motion=None if condition == "static" else condition,
+                sway_settings=args.base_disturbance if condition else None,
             )
             task = result["task"]
             check_dependencies(pipeline, task)
-            row = summarize(args.route, args.benchmark, name, "static", result)
-            row.update(info, status="scored", lifted=result["lifted"], placed=result["placed"])
+            if ("fixed_target" in info and "tracking" in task
+                    and task["tracking"].get("fixed_target", False) != info["fixed_target"]):
+                raise RuntimeError("The controller used a different target update policy than requested.")
+            if "preset" in task:
+                info["preset_symmetry"] = task["preset"]["symmetry"]
+            row = summarize(args.route, args.benchmark, name, condition or "static", result)
+            row.update(info)
+            if condition:
+                motion = result.get("base_motion") or {}
+                row.update(motion_triggered=result["motion_triggered"],
+                           motion_through_closure=result["motion_through_closure"],
+                           motion_end_reason=motion.get("end_reason"), motion_duration_s=motion.get("duration_s"),
+                           motion_xy_error_mm=motion.get("max_xy_error_mm"),
+                           motion_yaw_error_deg=motion.get("max_yaw_error_deg"))
             symmetry = spec["layouts"][layout][name].get("symmetry")
             row.update(diagnostics(task, path / "reference.npz", name, symmetry))
             if target.get("mesh"):
@@ -201,12 +233,14 @@ def run_episode(evaluation, spec, layout, targets, settings, args, directory, re
                 final = bin_scores(evaluation.scene, xyz, tcp)
                 result.update(final_xyz_m=xyz, tcp_xyz_m=tcp, bins=final)
                 row.update(in_bin=final[name]["in_bin"], in_bins=sum(v["in_bin"] for v in final.values()))
-            dump(path / "evaluation.json", {**info, **case, **result, "placed_boxes": boxes, "metrics": row})
+            dump(path / "evaluation.json", {**info, **case, **result, "placed_boxes": boxes, "metrics": row,
+                                            "status": row["status"], "outcome": row["outcome"]})
             print(f"{name}: {row['outcome']}, lift {row['lift_mm']} mm, "
                   f"placement error {row['placement_mm']} mm", flush=True)
             if sorting and task.get("success"):
                 # Only the controller's own estimated payload and commanded goal are available here.
-                boxes.append([*task["placement_xy_m"], task["target_center_m"][2], *task["target_size_m"]])
+                boxes.append(task.get("released_box_m") or [
+                    *task["placement_xy_m"], task["target_center_m"][2], *task["target_size_m"]])
             elif sorting and task.get("stage") in {"perception", "registration", "generation", "pick_planning"}:
                 queue.append(target)
             elif sorting:
@@ -270,6 +304,8 @@ def run_layout(spec, layout, names, args, folder, draws):
     with ExitStack() as stack:
         evaluation = None
         for repeat, requested in planned_episodes(names, args.mode, args.repetitions, draws):
+            if getattr(args, "repeat_index", None) is not None and repeat != args.repeat_index:
+                continue
             sorting = args.mode == "sort"
             directory = (folder / f"episode_{repeat:03d}" if sorting
                          else folder / requested[0] / f"trial_{repeat:03d}")
@@ -292,7 +328,8 @@ def run_layout(spec, layout, names, args, folder, draws):
             if evaluation is None:
                 node = rclpy.create_node("visual_grasp_benchmark")
                 stack.callback(node.destroy_node)
-                evaluation = stack.enter_context(simulation(node, config, None, None, settings, folder / "simulation"))
+                evaluation = stack.enter_context(simulation(
+                    node, config, None, None, settings, folder / "simulation", motion_tests=bool(args.condition)))
             batch = [targets[key] for key in requested]
             yield from run_episode(evaluation, spec, layout, batch, settings, args, directory, repeat)
 
@@ -321,11 +358,22 @@ def main():
     """Run the selected route over the chosen layouts with independent resets."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("benchmark", help="Name under config/benchmarks, without .yaml.")
+    parser.add_argument("--preset-tracker", choices=CAD_TRACKERS, help="Override the preset route CAD tracker.")
+    parser.add_argument("--repeat-index", type=int, help="Run one zero-based frozen fixture repeat.")
     parser.add_argument("--route", choices=("point2pose", "preset"), default="point2pose")
+    parser.add_argument("--condition", choices=BASE_CONDITIONS,
+                        help="Use the evaluation fixture with a static base or continuous sway.")
+    parser.add_argument("--base-disturbance", type=json.loads, help=argparse.SUPPRESS)
+    parser.add_argument("--sam2-log-only", action="store_true",
+                        help="Log SAM 2.1 checks without withholding or re-registering tracked poses.")
+    parser.add_argument("--fixed-target", action="store_true",
+                        help="Static IK-MPC ablation: track the preset but hold the first registration for control.")
+    parser.add_argument("--progress-lag-rad", type=float,
+                        help="Override the IK-MPC reference progress lag threshold in radians.")
     parser.add_argument("--cad", choices=("stl", "texture"), default="stl",
                         help="Preset registration mesh. Use STL for objects without UVs.")
     parser.add_argument("--camera-model", choices=CAMERA_MODELS, default="auto")
-    parser.add_argument("--strategy", choices=STRATEGIES, default="staged_closed_loop")
+    parser.add_argument("--strategy", type=canonical_strategy, choices=STRATEGIES, default="staged_closed_loop")
     parser.add_argument("--layout", action="append", help="Use a named layout. Repeat for multiple layouts.")
     parser.add_argument("--target", help="Limit the requested object in single or targeted mode.")
     parser.add_argument("--axial-symmetry", action="store_true",
@@ -348,6 +396,17 @@ def main():
     parser.add_argument("--interactive", action="store_true", help="Open one layout in MuJoCo and RViz.")
     parser.add_argument("--list", action="store_true", help="Show the selected layouts without starting ROS.")
     args = parser.parse_args()
+    if args.preset_tracker and args.route != "preset":
+        parser.error("--preset-tracker requires --route preset.")
+    if args.sam2_log_only and (args.route != "preset" or args.preset_tracker == "point2pose_model"):
+        parser.error("--sam2-log-only requires preset tracking with FoundationPose or M3T.")
+    if args.fixed_target and (args.route != "preset" or args.strategy != "ik_interp_mpc"
+                              or args.condition != "static" or args.interactive):
+        parser.error("--fixed-target requires a static preset benchmark with ik_interp_mpc.")
+    if args.progress_lag_rad is not None and (
+            args.strategy != "ik_interp_mpc" or not math.isfinite(args.progress_lag_rad)
+            or args.progress_lag_rad <= 0):
+        parser.error("--progress-lag-rad requires ik_interp_mpc and a finite positive threshold.")
     if args.cad == "texture" and args.route != "preset":
         parser.error("--cad texture requires --route preset.")
     if args.axial_symmetry and (args.route != "preset" or not args.target or args.mode not in ("targeted", "single")):
@@ -355,6 +414,14 @@ def main():
     if args.approach_scale is not None and (args.strategy != "staged_closed_loop" or not 0 < args.approach_scale <= 1):
         parser.error("--approach-scale requires staged_closed_loop and a value in (0, 1].")
     try:
+        if args.condition:
+            if args.interactive or args.mode != "targeted":
+                parser.error("Instrumented base conditions require a non-interactive targeted benchmark.")
+            if args.base_disturbance is None:
+                args.base_disturbance = BASE_SETTINGS.copy()
+            validate_settings(args.base_disturbance)
+        elif args.base_disturbance is not None:
+            parser.error("Base settings require --condition.")
         spec = load_protocol(args.benchmark)
         if args.interactive and (args.mode != "targeted" or args.sampling not in (None, "fixed")
                                  or args.seed is not None):
@@ -375,6 +442,9 @@ def main():
         parser.error("Use --repetitions only for batch evaluation.")
     if args.repetitions is None:
         args.repetitions = spec["evaluation"]["repetitions"]
+    if args.repeat_index is not None and (not args.fixtures or args.mode != "targeted" or args.interactive
+                                          or not 0 <= args.repeat_index < args.repetitions):
+        parser.error("--repeat-index requires a valid repeat in a targeted batch with --fixtures.")
     if args.repetitions < 1:
         parser.error("Expected a positive --repetitions value.")
     try:

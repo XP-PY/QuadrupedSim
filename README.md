@@ -19,15 +19,7 @@ D1 Max 标准版的 ROS 2 实机接口按板卡记录。 [RK3588 ROS 2 接口](d
 
 [轮足运动控制与强化学习](docs/tasks/rl_locomotion/README.md)介绍如何在 MuJoCo 中验证 16 轴执行器响应，以及用实机录包核对关节坐标并导出运动回放。
 
-面向 3D SLAM 的仿真入口沿参考轨迹重放机身位姿，发布前后 Airy-96 点云和对应的 IMU 测量。 [D1 Max 双雷达仿真](docs/tasks/d1_max_slam/simulation.md)
-
-[D1 Max SLAM](docs/tasks/d1_max_slam/README.md) 通过 YAML 选择算法、数据来源和雷达。默认运行 MuJoCo 前雷达与 [KISS-ICP 里程计](docs/tasks/d1_max_slam/kiss/kiss_icp.md)。使用前雷达及其 IMU 时可选择 [FAST-LIO 激光惯性建图](docs/tasks/d1_max_slam/fast_lio/README.md)。
-
-可在 MuJoCo 中复用 MVSim-SLAM-Bench 的办公室和官方 `office/spins` 路线，同时评估 D1 Max 的轨迹和地图。 [MVSim 办公室场景](docs/scenes/d1_max_slam/MVSim-SLAM-Bench/office.md)
-
-完整 SLAM 实验可选择 KISS-SLAM，输出定位、回环图和全局点云。 [KISS-SLAM 实验](docs/tasks/d1_max_slam/kiss/kiss_slam.md)
-
-手动建图时，在 [manual_mapping.yaml](src/d1_max_slam/config/experiments/manual_mapping.yaml) 选择场景和算法。运行 `bash scripts/d1_max_slam/manual_mapping.sh` 同时打开 MuJoCo 和 RViz，在 MuJoCo 窗口按 `M` 开始建图，按 `P` 保存。 [手动遥控建图](docs/tasks/d1_max_slam/manual_mapping.md)
+[D1 Max SLAM](docs/tasks/d1_max_slam/README.md) 使用自带雷达和 IMU 进行三维建图与旧图定位。可在 MuJoCo 中[手动建图](docs/tasks/d1_max_slam/guides/manual_mapping.md)，也可用[办公室评测](docs/tasks/d1_max_slam/benchmarks/README.md)比较不同算法的轨迹和地图。
 
 ## Dobot Nova 5
 

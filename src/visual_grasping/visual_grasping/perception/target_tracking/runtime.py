@@ -12,6 +12,7 @@ import traceback
 
 import numpy as np
 
+from visual_grasping.configuration import CAD_TRACKERS
 from visual_grasping.interfaces import Observation, TargetSelected
 from visual_grasping.perception.target_tracking import TargetPose, TrackingStatus, seed_mask
 
@@ -24,16 +25,19 @@ class TrackerProcess:
 
         Args:
             config: Settings from wrist_tracking.yaml.
-            name: Key into the known mesh catalog, ignored for Point2Pose.
+            name: Key into the known mesh catalog, ignored for model-free tracking.
             scene: MJCF scene to use for stock CAD geometry.
             backend: Optional override for the configured tracker.
         """
         self.backend = backend or config["tracker"]
-        if self.backend not in ("foundationpose", "point2pose"):
+        if self.backend not in (*CAD_TRACKERS, "point2pose"):
             raise ValueError(f"Unsupported pose tracker: {self.backend}")
         options = config[self.backend].copy()
-        if self.backend == "foundationpose":
-            options["mesh"] = options.pop("meshes")[name]
+        if self.backend == "m3t":
+            options = {**config["foundationpose"], **options}
+        if self.backend in CAD_TRACKERS:
+            options.pop("meshes", None)
+            options["mesh"] = config["foundationpose"]["meshes"][name]
             options["scene"] = str(scene)
         self.options = options
         self.last_status = None
@@ -43,13 +47,16 @@ class TrackerProcess:
         """Launch a private worker with an inherited socket, never a network listener."""
         workspace = Path(os.environ.get("SHARED_ROOT", Path.cwd().parent))
         root = Path(os.environ.get("TRACKING_RUNTIME_DIR", workspace / ".cache/quadrupedsim/tracking"))
-        python = root / self.backend / "bin/python"
+        runtime = "foundationpose" if self.backend in ("foundationpose", "m3t") else "point2pose"
+        python = root / runtime / "bin/python"
         if not python.is_file():
-            raise FileNotFoundError(f"Run setup_tracking.sh {self.backend} first.")
+            raise FileNotFoundError(f"Run setup_tracking.sh {runtime} first.")
         env = os.environ.copy()
         source = Path(__file__).resolve().parents[3]
-        packages = (["FoundationPose", "segment-anything-2-real-time"] if self.backend == "foundationpose" else
+        packages = (["FoundationPose", "segment-anything-2-real-time"] if runtime == "foundationpose" else
                     ["point-to-pose", "tapnet", "LightGlue", "segment-anything-2-real-time"])
+        if self.backend == "m3t":
+            packages.append("m3t-build")
         # Do not import the ROS overlay's binary packages in the GPU environment.
         env["PYTHONPATH"] = os.pathsep.join([str(source), *(str(root / p) for p in packages)])
         env.update(SHARED_ROOT=str(workspace), TRACKING_RUNTIME_DIR=str(root),
@@ -91,9 +98,15 @@ class TrackerProcess:
         """Initialize a new single-target sequence with an aligned image or point mask."""
         return self._estimate(observation, seed_mask(observation, target))
 
+    def axial_surface_check(self, tolerance_m):
+        """Inspect the worker's registered CAD once without consuming another frame."""
+        if self.backend not in CAD_TRACKERS:
+            raise ValueError("Axial tracking requires a registered CAD tracker.")
+        return self._request(dict(axial_tolerance_m=float(tolerance_m)))
+
     def surface_mask(self, points_m, tolerance_m):
         """Query object-local XYZ points once in the worker that already owns the CAD."""
-        if self.backend != "foundationpose":
+        if self.backend not in CAD_TRACKERS:
             raise ValueError("A surface query requires a registered CAD tracker.")
         reply = self._request(dict(surface_xyz=np.asarray(points_m, dtype=np.float32).tobytes(),
                                    tolerance_m=float(tolerance_m)))
@@ -151,22 +164,35 @@ def load_backend(backend, settings, scratch):
     np.random.seed(0)
     models = Path(os.environ["SHARED_ROOT"]) / ".cache/checkpoints"
     sam2 = Path(os.environ.get("SAM2_CHECKPOINT_DIR", models / "sam2")) / "sam2.1_hiera_small.pt"
-    if backend == "foundationpose":
+    if backend in CAD_TRACKERS:
         from .foundationpose import FoundationPoseTracker, load_mesh, uv_mesh
 
         # Only visual registration uses UVs. Contact checks retain the original STL.
         spec = settings["mesh"]
         mesh = uv_mesh(spec["uv_path"]) if "uv_path" in spec else load_mesh(spec, settings["scene"])
-        return FoundationPoseTracker(settings, mesh, scratch, sam2)
+        if backend == "m3t":
+            from .m3t import M3TTracker
+
+            return M3TTracker(settings, mesh, scratch, sam2)
+        if backend == "foundationpose":
+            return FoundationPoseTracker(settings, mesh, scratch, sam2)
     from .point2pose import Point2PoseTracker
 
     source = Path(os.environ["TRACKING_RUNTIME_DIR"]) / "point-to-pose"
     weights = Path(os.environ.get("QUADRUPEDSIM_MODEL_DIR", models / "quadrupedsim"))
+    if backend == "point2pose_model":
+        from .point2pose_model import Point2PoseModelTracker
+
+        return Point2PoseModelTracker(settings, source, weights / "point2pose", sam2, scratch, mesh)
     return Point2PoseTracker(settings, source, weights / "point2pose", sam2, scratch)
 
 
 def measure(tracker, packet):
     """Answer a surface query without advancing tracking, or estimate a new frame."""
+    if "axial_tolerance_m" in packet:
+        from .foundationpose import axial_surface_check
+
+        return axial_surface_check(tracker.registration_mesh, packet["axial_tolerance_m"])
     if "surface_xyz" in packet:
         from .foundationpose import mesh_surface_mask
 

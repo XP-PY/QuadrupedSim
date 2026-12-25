@@ -248,28 +248,13 @@ def configure_robot(mjcf, source, mesh_metadata, config):
     ET.SubElement(sensors, "accelerometer", name="base_accelerometer", site="base_imu")
 
 
-def add_keyframes(mjcf, output_dir, config):
-    """Add the nominal and drop poses as keyframes in the MJCF tree.
-
-    Args:
-        mjcf: Configured MJCF root to update with the `home` and `drop` poses.
-        output_dir: Directory containing the meshes and used for a temporary MJCF.
-        config: Nominal joint angles, wheel clearance, and drop height.
-
-    Returns:
-        A list of generalized position values for the `home` keyframe.
-    """
-    temporary = output_dir / ".keyframe-model.xml"
-    write_xml(mjcf, temporary)
-    try:
-        model = mujoco.MjModel.from_xml_path(str(temporary))
-    finally:
-        temporary.unlink(missing_ok=True)
+def wheel_pose(model, leg_angles, clearance):
+    """Return a level base pose with the lowest tire rim at the requested clearance in meters."""
     data = mujoco.MjData(model)
     data.qpos[:7] = [0, 0, 0, 1, 0, 0, 0]
-    for leg, angles in config["nominal_angles"].items():
-        for kind, angle in angles.items():
-            data.qpos[model.joint(f"{leg}_{kind}_JOINT").qposadr[0]] = angle
+    for leg in LEGS:
+        for kind in ("ABAD", "HIP", "KNEE", "FOOT"):
+            data.joint(f"{leg}_{kind}_JOINT").qpos[0] = leg_angles[leg][kind]
     mujoco.mj_forward(model, data)
     bottoms = []
     for leg in LEGS:
@@ -277,15 +262,28 @@ def add_keyframes(mjcf, output_dir, config):
         axis_z = data.geom_xmat[geom.id].reshape(3, 3)[2, 2]
         radius, half_width = geom.size[:2]
         # Project the cylinder radius and half width onto world Z.
-        bottoms.append(data.geom_xpos[geom.id, 2] - radius * np.sqrt(1 - axis_z**2) - half_width * abs(axis_z))
-    data.qpos[2] = -min(bottoms) + config["home_ground_clearance"]
-    home = data.qpos.copy()
+        radial_z = radius * np.sqrt(max(0.0, 1 - axis_z**2))
+        bottoms.append(data.geom_xpos[geom.id, 2] - radial_z - half_width * abs(axis_z))
+    data.qpos[2] = clearance - min(bottoms)
+    return data.qpos.copy()
+
+
+def add_keyframes(mjcf, output_dir, config):
+    """Append the test poses and shared ground-level stance to the robot MJCF."""
+    temporary = output_dir / ".keyframe-model.xml"
+    write_xml(mjcf, temporary)
+    try:
+        model = mujoco.MjModel.from_xml_path(str(temporary))
+    finally:
+        temporary.unlink(missing_ok=True)
+    home = wheel_pose(model, config["nominal_angles"], config["home_ground_clearance"])
     keyframes = ET.SubElement(mjcf, "keyframe")
     ET.SubElement(keyframes, "key", name="home", qpos=numbers(home))
     drop = home.copy()
     drop[2] += config["drop_height"]
     ET.SubElement(keyframes, "key", name="drop", qpos=numbers(drop))
-    return home.tolist()
+    standing = wheel_pose(model, config["standing_angles"], 0.0)
+    ET.SubElement(keyframes, "key", name="standing", qpos=numbers(standing))
 
 
 def make_scene(output_dir):
@@ -328,7 +326,7 @@ def main():
         mesh_metadata = prepare_meshes(archive, urdf_member, prepared, output_dir)
     mjcf = import_urdf(prepared, output_dir)
     configure_robot(mjcf, source, mesh_metadata, config)
-    home = add_keyframes(mjcf, output_dir, config)
+    add_keyframes(mjcf, output_dir, config)
     write_xml(mjcf, output_dir / "robot.xml")
     make_scene(output_dir)
     model = mujoco.MjModel.from_xml_path(str(output_dir / "scene.xml"))
@@ -345,7 +343,8 @@ def main():
         "urdf_sha256": hashlib.sha256(source_bytes).hexdigest(), "mujoco_version": mujoco.__version__,
         "link_count": len(source.findall("link")), "joint_count": len(joints),
         "fixed_joint_count": len(source.findall("joint[@type='fixed']")), "nq": model.nq, "nv": model.nv,
-        "nu": model.nu, "mass_kg": float(model.body_mass.sum()), "home_qpos": home,
+        "nu": model.nu, "mass_kg": float(model.body_mass.sum()),
+        "home_qpos": model.key("home").qpos.tolist(), "standing_qpos": model.key("standing").qpos.tolist(),
         "meshes": mesh_metadata, "joints": joints, "simulation_assumptions": config,
     }
     (output_dir / "manifest.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n")

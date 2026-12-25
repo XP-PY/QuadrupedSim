@@ -6,7 +6,8 @@
 | --- | --- | --- |
 | 机械臂底座是否贴合狗背，组合模型的重量和接触是否正确 | [D1 Max 搭载 Nova 5](d1_max_nova5.md) | [安装检查与查看](d1_max_nova5.md#查看与验证) |
 | 前后雷达与 IMU 能否同步生成数据 | [D1 Max 内置小房间](d1_max_slam/README.md) | [双雷达仿真](../tasks/d1_max_slam/simulation.md#构建和运行) |
-| 长轨迹定位、回环和手动建图 | [MVSim 办公室](d1_max_slam/MVSim-SLAM-Bench/office.md) | [KISS-ICP 对照](../tasks/d1_max_slam/kiss/kiss_icp.md#kiss-icp-里程计对照) · [KISS-SLAM](../tasks/d1_max_slam/kiss/kiss_slam.md) · [手动建图](../tasks/d1_max_slam/manual_mapping.md) |
+| 长轨迹定位、回环和手动建图 | [MVSim 办公室](d1_max_slam/MVSim-SLAM-Bench/office.md) | [KISS-ICP 对照](../tasks/d1_max_slam/benchmarks/mapping.md#kiss-icp-里程计对照) · [KISS-SLAM](../tasks/d1_max_slam/algorithms/kiss/kiss_slam.md) · [手动建图](../tasks/d1_max_slam/guides/manual_mapping.md) |
+| 跨楼层建图、折返楼梯与俯仰变化 | [MVSim 三层楼梯间](d1_max_slam/MVSim-SLAM-Bench/stairwell.md) | [dog_floors 评测](../tasks/d1_max_slam/benchmarks/localization.md#三层楼梯间) |
 | 固定底座机械臂能否识别并抓起目标 | [Nova 5 桌面](visual_grasping/nova5_tabletop.md) | [两条抓取路线](../tasks/visual_grasping/dynamic_grasping.md#demo) · [GSO 桌面评测](../tasks/visual_grasping/benchmarks/README.md#gso-桌面) |
 | 机器狗站稳后，背部机械臂能否够到桌面并完成抓放 | [狗背机械臂桌面](visual_grasping/d1_max_nova5_tabletop.md) | [已知位置抓放演示](visual_grasping/d1_max_nova5_tabletop.md#查看与验证) |
 | 单件抓取和四件连续分拣 | [robosuite 双料箱](visual_grasping/robosuite_pick_place.md) | [PickPlace 评测](../tasks/visual_grasping/benchmarks/README.md#pickplace) |

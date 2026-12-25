@@ -18,11 +18,17 @@ axes:
   - [RBL_KNEE, bl3_knee_pitch, knee_pitch]
   - [RBL_FOOT, bl4_foot, wheel]
 
+# Observed raw encoder endpoints on the test unit, in rad (2026-12-23).
+# Only the real UDP panel uses these. Unlisted legs use the mapped estimate.
+udp_position_limits_rad:
+  fl1_hip_roll:   [-1.2163, 0.0010]
+  fl2_hip_pitch:  [0.0002, 4.8877]
+  fl3_knee_pitch: [0.0044, 5.6010]
+
 # Output-side torques in N m. Physical gear ratios (39 leg, 6 wheel) are
 # already accounted for at this interface. MJCF owns damping and armature.
 # Use the product wheel limit of 33 N m inside the wider URDF limit of 50.
-# Delay (physics steps), response time (s) and torque-speed curves are
-# unmeasured. Zero disables each feature in Sim2Motor.
+# Zero disables timing and torque-speed corrections on the whole-body model.
 leg:
   effort_limit: 150.0
   delay_steps: 0
@@ -57,6 +63,16 @@ motion_overrides:
 wheel_modes:
   hold:  {kd: 0.5, ff_per_rad_s: 0.05555555555555555}  # 1/18
   drive: {kd: 0.2, ff_per_rad_s: 0.02222222222222222}  # 1/45
+
+# Left-front suspended rig, 2026-12-23. Raw UDP pulses 1-4 per axis.
+# Explicit whole-body transfer profiles reuse these values by joint type.
+# Replace MJCF damping (N m s/rad), dry loss (N m) and armature (kg m^2).
+# Sim2Motor delay uses 2 ms steps. Response time is in seconds.
+suspended:
+  fl1_hip_roll:   {damping: 0.9759678, frictionloss: 1.2081747, armature: 0.0920823, delay_steps: 1, response_time: 0.004}
+  fl2_hip_pitch:  {damping: 0.8468942, frictionloss: 1.1421379, armature: 0.0847394, delay_steps: 2, response_time: 0.002}
+  fl3_knee_pitch: {damping: 0.5695917, frictionloss: 1.1474688, armature: 0.0915763, delay_steps: 2, response_time: 0.004}
+  fl4_foot:       {damping: 0.0061151, frictionloss: 0.2296881, armature: 0.0025147, delay_steps: 2, response_time: 0.000}
 
 # Opt-in flat-ground replay fit, 2026-12-18. These joint losses include load
 # and contact effects. Replace the MJCF values, never add the legacy 0.36 N m.

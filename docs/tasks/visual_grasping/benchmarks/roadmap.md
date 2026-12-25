@@ -8,8 +8,16 @@
 |---|---|---|
 | 一 · 多物体桌面抓取 | [robosuite](https://github.com/ARISE-Initiative/robosuite) 和 [MuJoCo Scanned Objects](https://github.com/kevinzakka/mujoco_scanned_objects) | 更换形状、尺寸和纹理后，能否从多个物体中选对目标并完成抓放？ |
 | 二 · 遮挡与堆叠 | [SceneReplica](https://irvlutd.github.io/SceneReplica/) 和 [MJ-Grasp-Sim](https://github.com/boschresearch/mj-grasp-sim) | 周围物体越来越近时，能否抓起目标并避免碰动其他物体？ |
-| 三 · 连续运动目标 | [LIBERO-Dynamic](https://renshaojie233.github.io/LIBERO-Dynamic/) | 目标持续移动时，分阶段闭环和视觉伺服各自能应对多大的速度和延迟？ |
+| 三 · 连续运动目标 | [LIBERO-Dynamic](https://renshaojie233.github.io/LIBERO-Dynamic/) | 目标持续移动时，三种 MPC 各自能应对多大的速度和延迟？ |
 | 四 · 室内移动操作 | [MolmoSpaces](https://github.com/allenai/molmospaces) 和 [RoboCasa](https://robocasa.ai/docs/build/html/assets/scenes.html) | D1 Max 到达目标附近并站稳后，背部的 Nova 5 能否抓到指定物体并将其带回？ |
+
+## 当前控制优化范围
+
+只优化[IK 插值修正 MPC、纯 MPC、cuRobo + MPC](../guides/mpc.md#控制路线)，固定感知路线、目标提示、相机、夹爪、摆位和扰动条件。以 FoundationPose 和预设抓法为主要对照。开环、分阶段闭环与视觉伺服保留用于复核历史实验。
+
+1. **验证运动输入。** [桌面回归](regression.md#扰动条件)已接入静止、目标连续横移、底座平移、底座偏航与组合扰动。先看实测轨迹，再分别看扰动期间的位姿估计误差、关节指令和抓放结果。
+2. **定位控制差异。** 对照同一时刻的视觉目标和实测 TCP，分别查看IK 插值修正的终点变化与进度、纯 MPC 的联合优化输出、cuRobo 的路径更新与耗时。跟踪失效、碰撞拒绝和执行超时分别统计。
+3. **扩大样本。** 已接入[多物体静止与底座扰动对照](paired.md#静止与底座扰动对照)。对 28 个固定用例逐一比较三种 MPC 在两组中的抓起率和严格抓放率。后续复测退步用例，区分首帧感知失败和运动中的跟踪、规划问题。
 
 ## 第一阶段 · 多物体桌面抓取
 
@@ -19,7 +27,7 @@
 
 ### 抓取成功率优化清单
 
-[首轮分阶段闭环](../experiments/paired.md#分阶段闭环)中，预设路线通过 9/28，在线路线通过 0/28。按下列顺序逐项验证。每完成一项，在[实验记录](../experiments/README.md)中保存用例、改动、前后指标和结论，再勾选该项并附上记录链接。保留首轮数据供后续对照。
+[首轮分阶段闭环](../experiments/paired.md#分阶段闭环)中，预设路线通过 9/28，在线路线通过 0/28。以下 P0–P3 保留原基线的验证记录与待办。当前控制优化以[三种 MPC](#当前控制优化范围)为准。每完成一项，在[实验记录](../experiments/README.md)中保存用例、改动、前后指标和结论，再勾选该项并附上记录链接。保留首轮数据供后续对照。
 
 #### P0 · 分清跟踪和控制的影响
 
@@ -49,9 +57,9 @@
 
 ## 第三阶段 · 连续运动目标
 
-保留现有的 20 mm 单次横移作为回归用例。参考 [LIBERO-Dynamic 的运动机制](https://github.com/renshaojie233/LIBERO-Dynamic#benchmark)，用运动载体通过摩擦带动目标，抓起后让物体自由脱离载体。推理期间仿真继续运行。
+已将 20 mm 瞬移改为 1 s 连续平移，另有 4 s 底座扰动。目标移动在进近初期结束。持续运动抓取尚待实施，计划参考 [LIBERO-Dynamic 的运动机制](https://github.com/renshaojie233/LIBERO-Dynamic#benchmark)，用运动载体通过摩擦带动目标，抓起后让物体自由脱离载体。推理期间仿真继续运行。
 
-从直线运动开始，逐步加入曲线和折线，参考速度为 0.03、0.06、0.09 m/s。固定初始布局、抓法、目标轨迹和运动开始时刻，对照开环、分阶段闭环和近距离视觉伺服。记录图像年龄、过期停顿、重规划次数、合爪时的相对误差及抓放结果。当前视觉伺服在距抓取点约 45 mm 时交接，需特别检查最后下降和合爪期间的目标位移。
+从直线运动开始，逐步加入曲线和折线，参考速度为 0.03、0.06、0.09 m/s。固定初始布局、抓法、目标轨迹和运动开始时刻，对照三种 MPC。记录图像年龄、过期停顿、重规划次数、合爪时的相对误差及抓放结果。需特别检查停稳复核和合爪期间的目标位移。
 
 ## 第四阶段 · 室内移动操作
 

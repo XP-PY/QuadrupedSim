@@ -29,7 +29,7 @@ bash scripts/grasp_editor/run.sh
 | 想做什么 | 操作指南 |
 | --- | --- |
 | 配置 GraspGen-X 或加载 YCB、PickPlace、GSO 物体 | [准备模型与物体](setup.md#准备可选模型和物体) |
-| 用 CTAG2F120D 按物体周向生成抓法并测试抬升 | [从 CAD 批量生成抓法](../visual_grasping/guides/cad_presets.md) |
+| 用 CTAG2F120D 围绕物体全身生成抓法并测试抬升 | [从 CAD 批量生成抓法](../visual_grasping/guides/cad_presets.md) |
 | 微调 TCP、检查碰撞、排序和导出 | [筛选和保存](guides/editing.md) |
 | 导入自己的 STL、OBJ 或 PLY | [导入自有 CAD](guides/library.md#导入自有-cad) |
 | 查找 YAML、切换夹爪或迁移到另一台设备 | [位姿库路径与格式](guides/library.md) |

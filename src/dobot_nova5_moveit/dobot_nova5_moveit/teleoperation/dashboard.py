@@ -53,6 +53,7 @@ class Dashboard:
         self.owned = False
         self.stop_pending = False
         self._buffer = bytearray()
+        self._pending_pose = None
 
     def close(self):
         """Release the connection after stopping and disabling any owned session."""
@@ -106,12 +107,21 @@ class Dashboard:
         end = self._buffer.index(b";") + 1
         reply = self._buffer[:end].decode("ascii", errors="replace").strip()
         del self._buffer[:end]
+        match = re.fullmatch(r"(-?\d+),\s*\{[^{};]*\},\s*([^;]+);", reply)
+        echo = match[2].replace(" ", "") if match else None
+        if command == "Stop()" and self._pending_pose is not None:
+            # Stop can overtake our read of one outstanding point. Never
+            # interpret that point as a Stop confirmation or skip other replies.
+            pending, self._pending_pose = self._pending_pose, None
+            if echo == pending:
+                if int(match[1]) != 0:
+                    raise Rejected(f"ServoP rejected with code {match[1]}.")
+                return self._reply(command, deadline, allow_next)
+        if echo != command:
+            raise OSError(f"Unmatched {name} response: {reply[:160]}")
         if not allow_next and self._buffer.strip():
             self._buffer.clear()
             raise OSError(f"Unexpected extra data after {name}.")
-        match = re.fullmatch(r"(-?\d+),\s*\{[^{};]*\},\s*([^;]+);", reply)
-        if not match or match[2].replace(" ", "") != command:
-            raise OSError(f"Unmatched {name} response: {reply[:160]}")
         if deadline is not None and time.monotonic() > deadline:
             raise TimeoutError(f"{name} reply exceeded its deadline.")
         if int(match[1]) != 0:
@@ -145,8 +155,12 @@ class Dashboard:
         if name == "Stop":
             self._send(command, 0.040)
             return
+        if name == "ServoP" and self.owned:
+            self._send(command, 0.040)
+            self._pending_pose = command
+            return
         timeouts = {"RequestControl": 2., "EnableRobot": 5., "DisableRobot": 3.,
-                    "ServoJ": .040, "ServoP": .040}
+                    "ServoJ": .040}
         if name not in timeouts or (name.startswith("Servo") and not self.owned):
             raise Rejected("Unexpected or unowned SDK command.")
         self._call(command, timeouts[name])
@@ -155,15 +169,18 @@ class Dashboard:
         """Request TCP control only while the operator holds the dedicated key."""
         self._api.RequestControl()
 
-    def enable(self):
-        """Enable without changing payload settings, pending confirmation by feedback."""
-        self._api.EnableRobot()
+    def enable(self, payload=None):
+        """Request checked enable for a configured tool, otherwise preserve bare-arm mode."""
+        if payload is None:
+            self._api.EnableRobot()
+        else:
+            self._api.EnableRobot(*payload, isCheck=1)
         self.owned = True
 
     def _servo(self, backend, values):
         """Send one absolute V4 target, never replaying an ambiguous write."""
-        if self.stop_pending:
-            raise OSError("Cannot move while waiting for Stop.")
+        if self.stop_pending or self._pending_pose is not None:
+            raise OSError("Cannot move while waiting for Stop or ServoP.")
         name = BACKEND_LABELS[backend]
         if not self.owned or len(values) != 6 or not all(map(math.isfinite, values)):
             raise ValueError(f"{name} requires an owned session and six finite values.")
@@ -180,8 +197,21 @@ class Dashboard:
         self._servo("servoj", positions)
 
     def move_pose(self, pose):
-        """Transmit a checked User 0 / Tool 0 target in millimetres and degrees."""
+        """Send one User 0 / Tool 0 point in mm and degrees for poll_pose to confirm."""
         self._servo("servop", pose)
+
+    def poll_pose(self):
+        """Poll one outstanding ServoP without blocking input or retrying the point."""
+        if self.stop_pending or self._pending_pose is None:
+            raise OSError("No active ServoP to poll.")
+        try:
+            if not self._reply(self._pending_pose):
+                return False
+        except Rejected:
+            self._pending_pose = None
+            raise
+        self._pending_pose = None
+        return True
 
     def stop(self):
         """Send Stop once and leave its reply to the monitored control loop."""

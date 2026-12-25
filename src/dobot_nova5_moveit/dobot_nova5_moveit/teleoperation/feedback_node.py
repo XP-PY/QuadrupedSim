@@ -68,6 +68,10 @@ class FeedbackNode(Node):
                       "session_mode": self.session_mode, "backend": self.backend, "sdk_revision": REVISION,
                       "user": frame.user, "tool": frame.tool, "rate_hz": f"{rate:.1f}",
                       "flange_reference": int(frame.tcp is not None)}
+            if frame.payload:
+                fields["payload"] = " ".join(f"{v:g}" for v in frame.payload)
+            if frame.expected_payload:
+                fields["expected_payload"] = " ".join(f"{v:g}" for v in frame.expected_payload)
             if self.last_fault:
                 fields["last_fault"] = self.last_fault
             if self.alarm_text and (frame.error or frame.mode == 9):

@@ -4,18 +4,20 @@ import math
 
 from . import JOINTS
 from .dashboard import PERIOD
+from .payload import bare_arm_conflict
 from .mapping import B, valid_sample
 
+# Nova 5 hardware manual, joint travel in degrees. The simulation URDF rounds radians.
+HARDWARE_LIMITS = tuple((-math.radians(a), math.radians(a)) for a in (360, 180, 160, 360, 360, 360))
 JOINT_SPEED = math.radians(5.)
 MAX_JOINT_SPEED = math.radians(25.)
 START_PERCENT = 50
-MAX_LINEAR = 0.100
-MAX_ANGULAR = math.radians(30.)
-MAX_HOLD = 3000.0
+MAX_LINEAR = 0.800
+MAX_ANGULAR = math.radians(240.)
 FEEDBACK_TIMEOUT = 0.100
 SERVO_INPUT_TIMEOUT = 0.080
 SERVO_TIMEOUT = 0.100
-STOP_MOTION_TIMEOUT = 0.400
+STOP_MOTION_TIMEOUT = 0.800
 STOP_REPLY_TIMEOUT = 1.0
 STILL_TIME = 0.050
 STILL_SPEED = math.radians(0.1)
@@ -35,7 +37,7 @@ class MotionStop(Interlock):
 
 
 class TeachExit:
-    """Permit only a fresh manual disable after the operator leaves backdrive."""
+    """Track stationary feedback and fresh releases after leaving backdrive."""
 
     def __init__(self, deadzone):
         """Discard all prior button and motion history."""
@@ -54,9 +56,9 @@ class TeachExit:
         self.reset()
 
     def receive(self, axes, buttons, stamp, available):
-        """Require neutral controls followed by B alone after the quiet interval."""
+        """Track a post-settling release and an optional subsequent B press."""
         if (not available or self.ready_since is None or stamp <= self.ready_since
-                or not valid_sample(axes, buttons) or any(abs(x) > self.deadzone for x in axes)):
+                or not valid_sample(axes, buttons) or any(abs(x) > self.deadzone for x in axes[4:])):
             self.released = False
             self.pressed = None
             return
@@ -76,7 +78,7 @@ class TeachExit:
             self.reset()
             return "BACKDRIVE" if frame.mode == 6 else "QUEUE PAUSED"
         if (frame.mode != 5 or not frame.enabled or frame.error or frame.collision
-                or not frame.unloaded or frame.tcp is None
+                or bare_arm_conflict(frame) or frame.tcp is None
                 or not 0 <= now-received < FEEDBACK_TIMEOUT or max(map(abs, frame.velocity)) > STILL_SPEED):
             self.reset()
             return "CHECK ROBOT"
@@ -95,9 +97,10 @@ class TeachExit:
 class StopCheck:
     """Require both a Stop acknowledgement and fresh, quiet joint feedback."""
 
-    def __init__(self, started):
+    def __init__(self, started, *, normal_release=False):
         """Start timing before the Stop write, excluding earlier feedback."""
         self.started = started
+        self.normal_release = normal_release
         self.quiet_since = None
 
     def complete(self, now, received, frame, acknowledged):
@@ -110,7 +113,7 @@ class StopCheck:
             acknowledged: Whether the matching Stop reply was successful.
 
         Returns:
-            True only after the controller is idle and reports sustained low speed.
+            True on acknowledged idle feedback, with sustained low speed for fault stops.
 
         Raises:
             Interlock: If motion persists or confirmation exceeds its deadline.
@@ -119,7 +122,7 @@ class StopCheck:
             self.quiet_since = None
         elif self.quiet_since is None:
             self.quiet_since = received
-        quiet = self.quiet_since is not None and received - self.quiet_since >= STILL_TIME
+        quiet = self.quiet_since is not None and (self.normal_release or received - self.quiet_since >= STILL_TIME)
         if now - self.started >= STOP_MOTION_TIMEOUT and not quiet:
             raise Interlock("STOP MOTION")
         if now - self.started >= STOP_REPLY_TIMEOUT:
@@ -142,33 +145,51 @@ def target_positions(names, points, *, period=PERIOD):
     return tuple(by_name[name] for name in JOINTS)
 
 
+def validate_joints(angles):
+    """Reject malformed feedback without blocking management commands at a travel limit."""
+    if len(angles) != 6 or not all(map(math.isfinite, angles)):
+        raise Interlock("INVALID JOINTS")
+
+
+def check_positions(angles, limits, *, measured=None):
+    """Check absolute targets, allowing inward ServoP estimates from outside a bound."""
+    validate_joints(angles)
+    if len(limits) != 6:
+        raise Interlock("INVALID JOINTS")
+    if measured is not None:
+        validate_joints(measured)
+    for i, (angle, (low, high)) in enumerate(zip(angles, limits)):
+        if low <= angle <= high:
+            continue
+        if measured is not None and (measured[i] < angle < low or high < angle < measured[i]):
+            continue
+        raise MotionStop(f"J{i+1} LIMIT")
+
+
 def check_step(actual, target, limits, previous=None, elapsed=PERIOD, *, percent=START_PERCENT, period=PERIOD):
-    """Reject wraparound, excessive steps, tracking errors and out-of-range angles.
+    """Check ServoJ targets for wraparound, step size, tracking and joint limits.
 
     Args:
         actual: Measured angles in joint order, in radians.
         target: Absolute, unwrapped Servo target angles in radians.
-        limits: Six inclusive URDF joint ranges in radians, in controller order.
+        limits: Six inclusive joint ranges in radians, in controller order.
         previous: Last accepted target in this stream, or None for the first point.
         elapsed: Monotonic seconds since the previous accepted point.
-        percent: Selected hardware preset before temporary precision scaling.
+        percent: Selected hardware preset.
         period: Selected backend's point duration in seconds.
 
     Raises:
         Interlock: If the complete six-axis sample cannot be accepted.
     """
-    if not (len(actual) == len(target) == len(limits) == 6 and
-            all(math.isfinite(v) for v in (*actual, *target))):
-        raise Interlock("INVALID JOINTS")
+    validate_joints(actual)
+    check_positions(target, limits)
     if previous is not None and (not 0 < elapsed <= SERVO_TIMEOUT or len(previous) != 6
                                  or not all(map(math.isfinite, previous))):
         raise Interlock("TIMING FAULT")
     joint_speed = joint_limit(percent)
-    for i, (q, goal, (low, high)) in enumerate(zip(actual, target, limits)):
-        if not (low <= q <= high and low <= goal <= high):
-            raise MotionStop(f"J{i+1} LIMIT")
+    for i, (q, goal) in enumerate(zip(actual, target)):
         if abs(goal - q) > joint_speed * period + 1e-7:
-            raise Interlock(
+            raise MotionStop(
                 f"J{i+1} STEP",
                 detail=(f"measured_deg={math.degrees(q):.5f} target_deg={math.degrees(goal):.5f} "
                         f"delta_deg={math.degrees(goal-q):.5f} limit_deg={math.degrees(joint_speed*period):.5f} "
@@ -199,15 +220,19 @@ class ArmModel:
         self.data = mj.MjData(self.model)
         if tuple(self.model.joint(i).name for i in range(self.model.nq)) != JOINTS:
             raise ValueError("Expected the bare Nova 5 joint order.")
+        self.model.jnt_range[:] = HARDWARE_LIMITS
         self.limits = self.model.jnt_range
         self.flange = self.data.body("Link6")
+        self.arm_geoms = {self.model.geom(f"{name}_collision").id for name in
+                          ("base_link", "Link1", "Link2", "Link3", "Link4", "Link5", "Link6")}
 
     def pose(self, angles):
-        """Check the point against static geometry and return flange XYZ and WXYZ."""
+        """Reject bare-arm self-contact and return flange XYZ and WXYZ."""
         self.data.qpos[:] = angles
         self.mj.mj_forward(self.model, self.data)
-        if self.data.ncon:
-            raise Interlock("MODEL CONTACT")
+        for contact in self.data.contact:
+            if contact.geom1 in self.arm_geoms and contact.geom2 in self.arm_geoms:
+                raise Interlock("MODEL CONTACT")
         return self.flange.xpos.copy(), self.flange.xquat.copy()
 
     def measure(self, frame, *, stopping=False, percent=START_PERCENT, compare_tcp=True):
@@ -229,19 +254,14 @@ class ArmModel:
             raise Interlock("CHECK FRAME", detail=getattr(frame, "frame_issue", "Invalid TCP reference"))
         if (frame.paused or frame.mode == 10) and not stopping:
             raise Interlock("QUEUE PAUSED")
-        if not frame.unloaded:
+        if bare_arm_conflict(frame):
             raise Interlock("CHECK PAYLOAD")
-        if max(map(abs, frame.velocity)) > 1.5 * joint_limit(percent):
-            raise Interlock("OVERSPEED")
-        try:
-            check_step(frame.position, frame.position, self.limits)
-        except MotionStop:
-            # The stop monitor must still receive frames at a joint boundary.
-            if not stopping:
-                raise
+        validate_joints(frame.position)
         xyz, quat = self.pose(frame.position)
         if not compare_tcp:
             return xyz, quat
+        if max(map(abs, frame.velocity)) > 1.5 * joint_limit(percent):
+            raise Interlock("OVERSPEED")
         xyzw = (*quat[1:], quat[0])
         dot = abs(sum(a*b for a, b in zip(xyzw, frame.tcp[3:])))
         if math.dist(xyz, frame.tcp[:3]) > 0.003 or dot < math.cos(math.radians(0.5) / 2):

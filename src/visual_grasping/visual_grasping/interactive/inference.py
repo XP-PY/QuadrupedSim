@@ -5,6 +5,7 @@ import socket
 import msgpack
 import zmq
 
+from visual_grasping.configuration import SERVO_STRATEGIES
 from visual_grasping.perception.grasp_generation import anygrasp
 
 
@@ -57,7 +58,7 @@ def pending_service(node, pipeline):
                 "/gripper_controller/gripper_cmd", "/nova5_gripper/gripper_cmd"}
     if not required.issubset(actions) or not node.count_publishers("/wrist_camera/depth"):
         return "simulator"
-    if pipeline.get("control_strategy") == "visual_servoing":
+    if pipeline.get("control_strategy") in SERVO_STRATEGIES:
         if "/servo_node/start_servo" not in dict(node.get_service_names_and_types()):
             return "MoveIt Servo"
     for name, port in endpoints(pipeline).items():

@@ -1,6 +1,8 @@
 """Dispatch the selected controller independently of the grasp generator."""
 
-from . import open_loop, staged_closed_loop, visual_servoing
+from functools import partial
+
+from . import direct, mpc_control, open_loop, staged_closed_loop, visual_servoing
 from ..planner import NoPlan
 from .feedback import Approach, ClearanceError, Pick, RejectedPick, tracking
 
@@ -9,6 +11,13 @@ CONTROLLERS = {
     "open_loop": open_loop.execute,
     "staged_closed_loop": staged_closed_loop.execute,
     "visual_servoing": visual_servoing.execute,
+    "hybrid_servoing": visual_servoing.execute,
+    "full_servoing": visual_servoing.execute,
+    "ik_interp": direct.execute,
+    "curobo": direct.execute,
+    "ik_interp_mpc": mpc_control.execute,
+    "mpc": mpc_control.execute,
+    "curobo_mpc": mpc_control.execute,
 }
 
 __all__ = ["Approach", "Pick", "execute_approach"]
@@ -34,7 +43,6 @@ def run_tracked(ctx, feedback, execute):
             if ctx.report["stage"] == "servo":
                 ctx.stage("approach")
             feedback.pick = ctx.pick = seed
-            ctx.opening = seed.candidate.opening_m
             feedback.log["seed_tcp"] = seed.candidate.pose.tolist()
 
 
@@ -48,6 +56,12 @@ def execute_approach(ctx, observation, target, scene, mesh, registration):
                 registration[0].finish()
             return execute(ctx, None)
         with tracking(ctx, observation, target, scene, mesh, registration) as feedback:
+            if strategy in ("curobo", "curobo_mpc"):
+                from .curobo import Retargeter, worker
+
+                with worker() as request:
+                    corrector = Retargeter(ctx, feedback, request)
+                    return run_tracked(ctx, feedback, partial(execute, corrector=corrector))
             return run_tracked(ctx, feedback, execute)
     except (Exception, KeyboardInterrupt):
         ctx.planner.finger_contact(False)

@@ -10,5 +10,8 @@ install(PROGRAMS d1_max_slam/lidar_fusion.py DESTINATION lib/${PROJECT_NAME} REN
 install(PROGRAMS d1_max_slam/static_lidar_tf.py DESTINATION lib/${PROJECT_NAME} RENAME static_lidar_tf)
 install(PROGRAMS d1_max_slam/algorithms/kiss/slam_node.py DESTINATION lib/${PROJECT_NAME} RENAME kiss_slam)
 install(PROGRAMS d1_max_slam/algorithms/fast_lio/input_node.py DESTINATION lib/${PROJECT_NAME} RENAME fast_lio_input)
+install(PROGRAMS d1_max_slam/algorithms/fast_lio_localization/node.py DESTINATION lib/${PROJECT_NAME} RENAME fast_lio_localization_adapter)
+install(PROGRAMS d1_max_slam/algorithms/pct_planner/node.py DESTINATION lib/${PROJECT_NAME} RENAME pct_planner_adapter)
+install(PROGRAMS d1_max_slam/algorithms/scan_planner/node.py DESTINATION lib/${PROJECT_NAME} RENAME scan_planner_adapter)
 install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
 ament_package()

@@ -1,205 +1,387 @@
-"""Select two CTAG2F120D presets with an Xbox while the arm stays disabled."""
+"""Operate a standalone CTAG2F120D with Xbox gestures and absolute endpoint targets."""
 
 from collections import deque
+from dataclasses import asdict
 import math
 import time
 
-from .dashboard import Dashboard, Rejected
-from .guard import FEEDBACK_TIMEOUT, STILL_SPEED
-from .mapping import B, EXIT, LB, REQUEST, GamepadActions, Teleop, valid_sample
-
-
-class GripperChannel(Dashboard):
-    """Limit the V4 command socket to one TCP request and explicit DO1 writes."""
-
-    def __init__(self, address):
-        """Open the bounded SDK transport without acquiring robot motion authority."""
-        super().__init__(address)
-        self.authorized = False
-
-    def _exchange(self, command):
-        """Forbid arm commands, timed pulses, other outputs and automatic retries."""
-        if not self.authorized and command == "RequestControl()":
-            self._call(command, 2.)
-            self.authorized = True
-        elif self.authorized and command in ("DOInstant(1,0)", "DOInstant(1,1)"):
-            self._call(command, .5)
-        else:
-            raise Rejected("Command outside the gripper test interface.")
-
-    def select(self, value):
-        """Change only DO1, leaving DO2 and all other cabinet outputs untouched."""
-        self._api.DOInstant(1, value)
-
-
-def inhibit(frame):
-    """Return the first reason this sample cannot authorize a preset change."""
-    if frame.error or frame.collision or not frame.safety_stops_released:
-        return "alarm"
-    if (frame.mode != 4 or frame.enabled or not frame.inactive or frame.paused
-            or max(map(abs, frame.velocity)) > STILL_SPEED):
-        return "arm"
-    if frame.digital_outputs & 2:
-        return "do2"
-    return ""
+from .gripper_rtu import GripperChannel, IncompleteFeedback, SPEED, TORQUE
+from .mapping import B, CLEAR, EXIT, LB, REQUEST, GamepadActions, Teleop, valid_sample
 
 
 class GripperSession:
-    """Consume fresh pad edges and confirm DO changes independently of DI semantics."""
+    """Combine fresh feedback and held Xbox gestures without queuing motion."""
 
-    def __init__(self, settings, address, *, channel=GripperChannel, clock=time.monotonic):
-        """Start with no command connection and no assumed I/O levels."""
+    def __init__(self, settings, port, direction, *, speed=SPEED, mode='hold',
+                 channel=GripperChannel, clock=time.monotonic):
+        """Start read-only until the open endpoint and a deliberate local hold are known."""
+        if direction not in ("observe", "min", "max"):
+            raise ValueError("Invalid open endpoint.")
+        if speed not in (SPEED, 50):
+            raise ValueError("Choose 10% for commissioning or 50% for the vendor example.")
+        if mode not in ("hold", "once"):
+            raise ValueError("Choose hold or once for gripper motion.")
+        self.mode = mode
+        self.speed = speed
+        self.port, self.direction = port, direction
+        self.channel, self.clock = channel, clock
         self.pad = Teleop(settings)
         self.timeout = settings["input_timeout_s"]
-        self.actions = GamepadActions(settings["deadzone"], self.timeout)
-        self.exit_keys = GamepadActions(settings["deadzone"], self.timeout)
-        self.address, self.channel, self.clock = address, channel, clock
+        self.deadzone = settings["deadzone"]
+        shortcuts = {REQUEST: 0.5, CLEAR: 0.5}
+        self.actions = GamepadActions(self.deadzone, self.timeout, hold_seconds=shortcuts)
+        self.clear_keys = GamepadActions(self.deadzone, self.timeout, hold_seconds=shortcuts)
+        self.clear_deadline = None
+        self.exit_keys = GamepadActions(self.deadzone, self.timeout)
         self.events = deque(maxlen=8)
-        self.frame = self.link = self.pending = self.io = None
-        self.epoch = self.expected = None
-        self.last_pad = self.ignore_until = -math.inf
+        self.link = self.frame = self.limits = None
+        self.last_pad = self.last_read = self.next_read = -math.inf
         self.buttons = (False, 0., 0.)
-        self.sticks_centered = False
-        self.block = "feedback"
-        self.fault = ""
-        self.stopping = False
+        self.control = self.stopping = False
+        self.target = self.intent = None
+        self.replay_target = None
+        self.completed = None
+        self.torque_stop = False
+        self.active = False
+        self.yield_to_pad = False
+        self.checked_at = -math.inf
+        self.block, self.fault = "port", ""
 
     def event(self, kind, value=""):
-        """Record only observations and actual transactions, never estimated positions."""
+        """Keep only recent state changes and actual transactions."""
         self.events.appendleft((time.strftime("%H:%M:%S"), kind, value))
 
-    def disconnect(self, fault=""):
-        """Revoke writes without resetting a latched output or moving the gripper."""
+    def _cancel(self, *, rearm=False):
+        """Stop the active move and optionally keep tracking both controls in hold mode."""
+        self.target = self.intent = None
+        if self.active:
+            self.active = False
+            try:
+                self.link.stop()
+                self.event("stop")
+            except (OSError, ValueError) as error:
+                self.control = False
+                self.actions.reset()
+                self.fault = "unknown"
+                self.event("error", str(error)[:140])
+
+        if rearm and self.mode == "hold" and self.control:
+            self.checked_at = self.next_read = self.clock()
+        else:
+            self.pad.invalidate()
+            self.replay_target = None
+            self.completed = None
+            self.torque_stop = False
+
+    def revoke(self):
+        """Drop authorization, including any partial Menu+X hold."""
+        self._cancel()
+        self.actions.reset()
+        if self.control:
+            self.event("disconnect", self.fault)
+        self.control = False
+
+    def close(self):
+        """Revoke movement before releasing the USB descriptor."""
+        self.revoke()
         if self.link:
             self.link.close()
             self.link = None
-            self.event("disconnect", fault)
-        self.expected = self.pending = None
-        self.actions.reset()
-        self.pad.invalidate()
-        if fault:
-            self.fault = fault
 
-    def observe(self, sample):
-        """Monitor fresh feedback even when no gamepad messages arrive.
+    def _failed(self, error):
+        """Discard old observations and never replay a transaction after a fault."""
+        self.clear_keys.reset()
+        if self.clear_deadline is not None:
+            self.clear_deadline = None
+            self.fault = "reset_unknown"
+        state = "feedback" if self.link else "port"
+        if isinstance(error, IncompleteFeedback):
+            state = "partial"
+        if self.target is not None:
+            self.fault = "unknown" if self.active else "prepare"
+        if self.block != state or not self.events:
+            self.event("error", str(error)[:140])
+        self.close()
+        self.block = state
+        self.frame = self.limits = None
+        self.next_read = self.clock() + .8
 
-        Args:
-            sample: Reader epoch, monotonic receipt time and latest V4 frame, or None.
-                The reader advances its epoch on any gap or unsafe frame.
-        """
+    def observe(self):
+        """Poll even with the Xbox asleep and stop motion on lost or unsafe input."""
         now = self.clock()
-        fresh = sample is not None and 0 <= now - sample[1] < FEEDBACK_TIMEOUT
-        self.frame = sample[2] if fresh else None
-        self.block = inhibit(self.frame) if fresh else "feedback"
-        if self.block or self.epoch != sample[0]:
-            self.disconnect()
-            self.epoch = sample[0] if fresh else None
-        if not fresh:
-            self.io = None
-        else:
-            di, do = self.frame.digital_inputs, self.frame.digital_outputs
-            io = (di & 1, (di >> 1) & 1, do & 1, (do >> 1) & 1)
-            if io != self.io:
-                self.io = io
-                self.event("io", io)
-            if self.pending is not None:
-                target, sent_at = self.pending
-                if sample[1] > sent_at and io[2] == target:
-                    self.pending = None
-                    self.expected = target
-                    self.event("readback", target)
-                elif now - sent_at > .5:
-                    self.disconnect("unconfirmed")
-            elif self.expected is not None and io[2] != self.expected:
-                self.disconnect("changed")
-        if now - max(self.last_pad, self.ignore_until) >= self.timeout:
-            self.disconnect()
-
-    def _transaction(self, target=None):
-        """Consume one gesture and reject all inputs queued during its acknowledgement."""
-        try:
-            if target is None:
-                self.link = self.channel(self.address)
-                self.link.request_control()
-                self.fault = ""
-                self.expected = self.io[2]
-                self.event("control")
-            elif self.io[2] == target:
-                self.event("unchanged", target)
-                return
-            else:
-                self.event("request", target)
-                self.link.select(target)
-                self.pending = (target, self.clock())
-                self.event("ack", target)
-        except (OSError, Rejected) as error:
-            self.event("error", str(error)[:160])
-            self.disconnect("rejected" if isinstance(error, Rejected) else "unknown")
-        finally:
-            self.ignore_until = self.clock()
-            self.actions.reset()
-            self.pad.invalidate()
-
-    def receive(self, axes, buttons, stamp, sample, single_source=True):
-        """Apply one fresh Xbox sample, requiring neutral release after each selection.
-
-        Args:
-            axes: Six SDL axes in game_controller_node order.
-            buttons: SDL buttons after applying the repository's Bluetooth mapping.
-            stamp: Monotonic source time corrected for ROS transport latency.
-            sample: Most recent feedback tuple accepted by observe.
-            single_source: Whether exactly one local controller publishes this topic.
-        """
-        self.observe(sample)
-        if (not single_source or not valid_sample(axes, buttons)
-                or not 0 <= self.clock() - stamp < self.timeout):
-            self.disconnect()
-            self.last_pad = -math.inf
-            self.exit_keys.reset()
+        # The arm loop owns RB and input freshness during linked replay. Serial
+        # transactions can span multiple input samples while that loop stays live.
+        replay = self.replay_target is not None
+        if not replay and (now - self.last_pad >= self.timeout or now - self.last_read >= self.timeout):
+            self.clear_keys.reset()
+            if self.control:
+                self.fault = "pad_gap" if now - self.last_pad >= self.timeout else "feedback_gap"
+            self.revoke()
+        # Yield one spin after serial transactions so a feedback poll cannot starve the Xbox callback.
+        if self.yield_to_pad:
+            self.yield_to_pad = False
             return
-        if stamp <= max(self.ignore_until, self.last_pad):
+        if self.stopping or now < self.next_read:
+            return
+        try:
+            if self.link is None:
+                self.link = self.channel(self.port)
+            frame = self.link.feedback()
+            block = frame.inhibit()
+            if not block and self.limits is None:
+                try:
+                    self.limits = self.link.limits()
+                except OSError as error:
+                    raise IncompleteFeedback(f"Cannot read position profile: {error}") from error
+                except ValueError as error:
+                    if self.block != "profile":
+                        self.event("error", str(error)[:140])
+                    block = "profile"
+            if not block and not self.limits[0] <= frame.position <= self.limits[1]:
+                block = "range"
+            if self.frame is None:
+                self.event("online", frame.position)
+            if frame.drop_warning and not (self.frame and self.frame.drop_warning):
+                self.event("drop_warning", frame.position)
+            if block == "alarm" and (self.frame is None or
+                    (frame.alarm_a, frame.alarm_b) != (self.frame.alarm_a, self.frame.alarm_b)):
+                self.clear_keys.reset()
+                self.event("alarm", (frame.alarm_a, frame.alarm_b, frame.position))
+            if block != "alarm" or frame.speed or frame.homing:
+                self.clear_keys.reset()
+            if self.clear_deadline is not None:
+                if block != "alarm":
+                    self.clear_deadline = None
+                    self.fault = ""
+                    self.event("cleared")
+                elif self.clock() >= self.clear_deadline:
+                    self.clear_deadline = None
+                    self.fault = "reset_failed"
+                    self.event("reset_failed")
+            self.frame, self.block = frame, block
+            self.last_read = self.clock()
+            self.next_read = self.last_read + (.04 if self.control else .06)
+            if block or (not replay and self.last_read - self.last_pad >= self.timeout):
+                if self.control and not block:
+                    self.fault = "pad_gap"
+                self.revoke()
+                if block:
+                    self.limits = None
+            elif self.active:
+                self._check_motion()
+        except (OSError, ValueError) as error:
+            self._failed(error)
+
+    def _check_motion(self):
+        """Apply the torque status bit only to closing and monitor progress in both directions."""
+        distance = abs(self.frame.position - self.target)
+        # Register 0x0401 bit 0 may still refer to the preceding command on the first poll.
+        if distance < self.best_distance or self.frame.speed or not (self.frame.status & 1):
+            self.awaiting_start = False
+        if distance < self.best_distance:
+            self.best_distance = distance
+            self.last_progress = self.clock()
+        contact = self.intent == "close" and self.frame.status & 8
+        replay = self.replay_target is not None
+        arrived = distance == 0 or (replay and not self.awaiting_start and self.frame.status & 1)
+        if arrived and self.frame.speed == 0 and not (contact and replay):
+            self.completed = self.intent
+            self.event("reached", self.frame.position)
+            self.active = False
+            self._cancel(rearm=True)
+        elif contact:
+            self.event("torque", (self.frame.position, self.target))
+            self._cancel(rearm=True)
+            if self.mode == "hold" and self.control:
+                self.completed = "close"
+                self.torque_stop = True
+        elif not replay and self.clock() - self.last_progress > 2.:
+            self.fault = "timeout"
+            self.event(self.fault, (self.frame.position, self.target))
+            self.revoke()
+
+    def _select_endpoint(self, intent):
+        """Choose the verified open or closed endpoint without writing any register."""
+        low, high = self.limits
+        target = high if (intent == "open") == (self.direction == "max") else low
+        if self.frame.position == target:
+            self.completed = intent
+            self.event("limit", target)
+            self._cancel(rearm=True)
+            return
+        self.target, self.intent = target, intent
+        self.selected_at = self.clock()
+
+    def _gesture(self, axes, buttons, stamp):
+        """Accept one endpoint request and ignore subsequent gestures during a one-shot move."""
+        # B, exit, input freshness and feedback interlocks are handled outside this method.
+        if self.mode == "once" and self.active:
+            return
+        if sum(buttons) != buttons[LB]:
+            self._cancel()
+            return
+        was_enabled = self.pad.enabled
+        self.pad.receive(axes, buttons, stamp, adjustable=False, switchable=False)
+        if self.pad.enabled and not was_enabled:
+            # Keep profile reads and the SDK call in different input cycles.
+            if self.link.limits() != self.limits:
+                self.fault = "prepare"
+                raise ValueError("Position limits changed.")
+            self.checked_at = self.clock()
+            self.next_read = self.checked_at
+            self.yield_to_pad = True
+        intent = self.pad.gripper_intent
+        if intent == self.completed:
+            return
+        self.completed = None
+        self.torque_stop = False
+        if self.target is None:
+            if (intent not in ("open", "close") or self.frame.speed != 0
+                    or self.last_read < self.checked_at):
+                return
+            self._select_endpoint(intent)
+            if self.target is None or self.mode == "hold":
+                return
+        if intent != self.intent or (not self.active and self.frame.speed != 0):
+            self._cancel(rearm=intent != self.intent)
+            return
+        if self.active or (self.mode == "hold" and stamp <= self.selected_at):
+            return
+        self._trigger(intent)
+
+    def follow(self, stamp, target):
+        """Update the absolute destination while the previous replay move is in progress."""
+        if (not self.control or self.block or self.stopping or self.mode != "hold"
+                or stamp <= self.last_pad or not self.limits[0] <= target <= self.limits[1]):
+            self.revoke()
             return
         self.last_pad = stamp
+        if self.replay_target == target:
+            return
+        closing = (target > self.frame.position) == (self.direction == "min")
+        if self.torque_stop and (closing or target == self.frame.position):
+            return
+        self.replay_target = target
+        self.completed, self.torque_stop = None, False
+        if target == self.frame.position and not self.active and not self.frame.speed:
+            self.completed = "close" if closing else "open"
+            return
+        self.target = target
+        self.intent = "close" if closing else "open"
+        try:
+            self._trigger(self.intent)
+        except (OSError, ValueError) as error:
+            self._failed(error)
+
+    def _trigger(self, intent):
+        """Issue the selected absolute move and start tracking measured progress."""
+        self.active = True
+        self.last_progress = self.clock()
+        self.awaiting_start = True
+        self.best_distance = abs(self.frame.position - self.target)
+        self.event(intent, self.target)
+        self.link.move(self.target, self.speed)
+        # Back-to-back replay writes must still poll the torque bit.
+        self.yield_to_pad = self.replay_target is None
+        self.event("ack", self.target)
+        self.next_read = self.clock()
+
+    def _reset_gesture(self, axes, buttons, stamp):
+        """Consume one button hold for the same stationary alarm and verify by polling."""
+        self.clear_keys.receive(axes, buttons, stamp)
+        if self.clear_keys.hold != CLEAR or not self.clear_keys.done:
+            return
+        self.clear_keys.reset()
+        self.revoke()
+        try:
+            self.link.verify_model()
+            fresh = self.link.feedback()
+            if (self.stopping or self.clock() - stamp >= self.timeout or fresh.homing or fresh.speed
+                    or (fresh.alarm_a, fresh.alarm_b) != (self.frame.alarm_a, self.frame.alarm_b)):
+                self.event("reset_cancelled")
+                self.next_read = self.clock()
+                return
+            self.clear_deadline = self.clock() + 1.
+            self.link.clear_alarm()
+            self.event("reset_sent")
+            self.next_read = self.clock()
+        except (OSError, ValueError) as error:
+            self._failed(error)
+
+    def receive(self, axes, buttons, stamp, single_source=True, *, linked=False):
+        """Consume fresh input, gating linked writes on a released arm-controller sample."""
+        now = self.clock()
+        if (not single_source or not valid_sample(axes, buttons)
+                or not 0 <= now - stamp < self.timeout or stamp <= self.last_pad):
+            self.revoke()
+            self.clear_keys.reset()
+            self.exit_keys.reset()
+            self.last_pad = -math.inf
+            return
+        if stamp - self.last_pad >= self.timeout:
+            self.revoke()
+        self.last_pad = stamp
         self.buttons = (bool(buttons[LB]), abs(axes[4]), abs(axes[5]))
-        self.sticks_centered = max(map(abs, axes[:4])) <= self.pad.settings["deadzone"]
         if self.exit_keys.receive(axes, buttons, stamp) == EXIT:
             self.stopping = True
-        if self.block or buttons[B] or self.stopping:
-            self.disconnect()
+        if (not linked and self.block == "alarm" and self.direction != "observe" and not self.stopping
+                and self.clear_deadline is None and now - self.last_read < self.timeout
+                and not self.frame.homing and not self.frame.speed):
+            self._reset_gesture(axes, buttons, stamp)
             return
-        if not self.link:
+        self.clear_keys.reset()
+        if (self.block or self.direction == "observe" or self.stopping or buttons[B]
+                or now - self.last_read >= self.timeout):
+            self.revoke()
+            return
+        if linked and not self.control:
+            if (any(buttons) or self.frame.speed
+                    or self.fault not in ("", "pad_gap", "feedback_gap")):
+                return
+            self.fault = ""
+            self.control = True
+            self.event("control")
+        if not self.control:
             self.actions.receive(axes, buttons, stamp)
-            if self.actions.hold == REQUEST and self.actions.done:
-                self._transaction()
+            if self.actions.hold == REQUEST and self.actions.done and self.frame.speed == 0:
+                self.control = True
+                self.fault = ""
+                self.event("control")
+                self.actions.reset()
             return
-        if self.pending is not None:
-            return
-        # An arm shortcut, stick input, or a second trigger cancels this gesture.
-        if (sum(buttons) != buttons[LB] or not self.sticks_centered
-                or min(map(abs, axes[4:])) > self.pad.settings["deadzone"]):
-            self.pad.invalidate()
-            return
-        self.pad.receive(axes, buttons, stamp, adjustable=False, switchable=False)
-        if self.pad.gripper_intent in ("open", "close"):
-            self._transaction(int(self.pad.gripper_intent == "close"))
+        try:
+            self._gesture(axes, buttons, stamp)
+        except (OSError, ValueError) as error:
+            self._failed(error)
 
     def snapshot(self):
-        """Return an immutable-by-convention snapshot for the read-only web page."""
-        online = self.clock() - self.last_pad < self.timeout
-        if self.block:
+        """Return a read-only view of the link, measured data and operator actions."""
+        online = self.replay_target is not None or self.clock() - self.last_pad < self.timeout
+        if self.clear_deadline is not None:
+            state = "reset_pending"
+        elif self.clear_keys.hold == CLEAR:
+            state = "reset_hold"
+        elif self.block:
             state = self.block
+        elif self.direction == "observe":
+            state = "observe"
         elif not online:
             state = "offline"
-        elif not self.sticks_centered:
-            state = "center"
-        elif not self.link:
+        elif self.active and self.mode == "once":
+            state = "moving"
+        elif not self.control:
             state = "holding" if self.actions.hold == REQUEST else "locked"
-        elif self.pending is not None:
-            state = "pending"
-        elif self.pad.enabled and self.pad.grip_ready:
+        elif self.target is not None:
+            state = "moving" if self.active else "confirm"
+        elif self.completed:
+            state = "torque_stop" if self.torque_stop else "reached"
+        elif self.pad.enabled:
             state = "select"
         else:
-            state = "ready" if self.pad.ready and max(self.buttons[1:]) <= self.pad.settings["deadzone"] else "release"
-        return dict(state=state, fault=self.fault, control=bool(self.link),
-                    pad=self.buttons if online else None, io=self.io,
-                    mode=self.frame.mode if self.frame else None, events=list(self.events))
+            state = "ready" if self.pad.ready else "release"
+        return dict(state=state, mode=self.mode, fault=self.fault, control=self.control, port=self.port,
+                    pad=self.buttons if online else None, target=self.target, limits=self.limits,
+                    reached_target=self.replay_target if state == "reached" else None,
+                    drop_warning=bool(self.frame and self.frame.drop_warning),
+                    feedback=asdict(self.frame) if self.frame else None, direction=self.direction,
+                    speed=self.speed, torque=TORQUE, events=list(self.events))

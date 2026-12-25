@@ -1,6 +1,8 @@
 """Check dashboard sensor selection, data isolation and concurrent map export."""
 
+import hashlib
 from importlib.util import find_spec, module_from_spec, spec_from_file_location
+import json
 import os
 from pathlib import Path
 import sys
@@ -49,6 +51,7 @@ class MappingSettingsTest(unittest.TestCase):
             with self.subTest(mode=mode, lidar=lidar), self.assertRaises(ValueError):
                 session.select_algorithms(mode, lidar)
 
+    @patch.dict(os.environ, D1_FAST_LIO_VARIANT="hku")
     def test_parameter_snapshots(self):
         """Give both estimators the same front sensor without rewriting their defaults."""
         with TemporaryDirectory() as root:
@@ -64,7 +67,7 @@ class MappingSettingsTest(unittest.TestCase):
             self.assertEqual(session.read_config(fast / "experiment.yaml"),
                              {"source": "robot", "algorithm": "fast_lio", "lidar": "front"})
             settings = session.read_config(params)["/**"]["ros__parameters"]
-            original = session.read_config(session.CONFIG / "algorithms/fast_lio.yaml")
+            original = session.read_config(session.CONFIG / "algorithms/fast_lio_hku.yaml")
             defaults = original["/**"]["ros__parameters"]
             self.assertTrue(defaults["publish"]["map_en"] and defaults["pcd_save"]["pcd_save_en"])
             defaults["publish"]["map_en"] = False
@@ -75,6 +78,40 @@ class MappingSettingsTest(unittest.TestCase):
             np.testing.assert_allclose(axes @ axes.T, np.eye(3))
             self.assertFalse((fast / "kiss.yaml").exists())
             self.assertEqual(session.read_config(session.CONFIG / "experiments/kiss_slam_robot.yaml")["lidar"], "dual")
+
+    @patch.dict(os.environ, D1_FAST_LIO_VARIANT="tron2")
+    def test_tron2_snapshot(self):
+        """Use native full-frame maps while sampling the web preview in memory."""
+        with TemporaryDirectory() as root:
+            path = Path(root)
+            params, mount = session.prepare_run(path, session.FAST, "front")
+            settings = session.read_config(params)["/**"]["ros__parameters"]
+            self.assertTrue(settings["pcd_save"]["pcd_save_en"])
+            self.assertFalse(settings["publish"]["map_en"])
+            preview = RegisteredMap(path, np.eye(3), preview_only=True)
+            preview.capture(scan(0, [1, 2]))
+            self.assertFalse(preview.index.exists())
+            self.assertFalse(preview.partial.exists())
+            np.testing.assert_equal(preview.preview[:, 0], [1, 2])
+            xyz, heading = session.preview_pose([1, 2, 3], session.Rotation.from_matrix(mount).as_quat(),
+                                                np.eye(3), mount)
+            self.assertAlmostEqual(heading, 0)
+            self.assertEqual(xyz, [1, 2, 3])
+            payload = b"SIZE 4 4 4\nCOUNT 1 1 1\nPOINTS 1\nDATA binary\n" + bytes(12)
+            (path / "odometry.tum").write_text("1 0 0 0 0 0 0 1\n")
+            (path / "map.pcd").write_bytes(payload)
+            pct = path / "map.pct-source.pcd"
+            pct.write_bytes(payload[:-1])
+            with self.assertRaises(RuntimeError):
+                session.check_export(path, session.FAST, dual_map=True)
+            pct.write_bytes(payload)
+            counts = session.check_export(path, session.FAST, dual_map=True)
+            self.assertEqual(counts, {"map.pcd": 1, "map.pct-source.pcd": 1})
+            session.write_pair_manifest(path, settings)
+            pair = json.loads((path / "map.map-pair.json").read_text())
+            self.assertEqual(pair["pct_source_pcd"]["sha256"], hashlib.sha256(payload).hexdigest())
+            self.assertEqual(pair["localization_pcd"]["max_range_m"], 100)
+            self.assertEqual(pair["pct_source_pcd"]["max_range_m"], 15)
 
     def test_preview(self):
         """Read reordered padded fields, skip invalid points and rotate only the display."""
@@ -192,6 +229,9 @@ class MappingLifecycleTest(unittest.TestCase):
 
     def setUp(self):
         """Start a real comparison controller with simulated ROS processes."""
+        variant = patch.dict(os.environ, D1_FAST_LIO_VARIANT="hku")
+        variant.start()
+        self.addCleanup(variant.stop)
         with patch.object(sys, "path", [str(SCRIPTS), *sys.path]), patch.dict(sys.modules, mapping_session=session):
             import robot_web
         root = TemporaryDirectory()
@@ -213,6 +253,24 @@ class MappingLifecycleTest(unittest.TestCase):
         for run in self.mapping.runs.values():
             run.export = Mock()
             run.stop = Mock()
+
+    def test_tron2_save(self):
+        """Trigger native export and reject a single-map response before retrying."""
+        with patch.dict(os.environ, D1_FAST_LIO_VARIANT="tron2"):
+            candidate = type(self.fast)(session.FAST, self.fast.directory.parent / "native", "front")
+        directory = candidate.directory
+        (directory / "odometry.tum").write_text("1 0 0 0 0 0 0 1\n")
+        payload = b"SIZE 4 4 4\nCOUNT 1 1 1\nPOINTS 1\nDATA binary\n" + bytes(12)
+        (directory / "map.pcd").write_bytes(payload)
+        with patch("subprocess.run", return_value=Mock(returncode=0, stdout="success=True", stderr="")) as call:
+            with self.assertRaises(FileNotFoundError):
+                candidate.export()
+            self.assertFalse((directory / "map.map-pair.json").exists())
+            (directory / "map.pct-source.pcd").write_bytes(payload)
+            candidate.export()
+            self.assertIn("/fast_lio/save_map", call.call_args.args[0])
+        self.assertEqual(candidate.status()["saved_maps"]["map.pcd"], 1)
+        self.assertTrue((directory / "map.map-pair.json").exists())
 
     def test_fast_snapshot(self):
         """Save FAST-LIO locally and reject late scans and poses during export."""

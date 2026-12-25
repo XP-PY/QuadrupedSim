@@ -12,6 +12,8 @@ foundationpose:
   # Human2Sim2Robot mask agreement check. Timers use capture timestamps.
   recovery:
     enabled: true
+    # Simulation ablation only. Keep the initial selection and registration checks.
+    log_only: false
     min_iou: 0.4
     mismatch_s: 1.0
     retry_s: 1.0
@@ -22,6 +24,15 @@ foundationpose:
     bottle: {body: bottle}
     meat_can: {body: meat_can}
     mustard: {body: mustard}
+
+# M3T shares the FoundationPose CAD catalog, registration and mask verifier.
+m3t:
+  view_divides: 2
+
+point2pose_model:
+  config: configs/realsense/model_tracking.yaml
+  # Lock a square wrist viewport at the seed mask. Zero keeps the full sensor frame.
+  crop_size_px: 224
 
 point2pose:
   config: configs/realsense/default.yaml

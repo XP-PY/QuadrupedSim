@@ -1,0 +1,17 @@
+# Match every static trial to the same frozen scene with continuous base sway.
+seed: 20261216
+camera_model: gemini305
+routes: [preset]
+cad: texture
+strategies: [ik_interp_mpc, mpc, curobo_mpc]
+motion_conditions: [static, base_combined]
+base_disturbance:
+  translation_amplitude_m: 0.005
+  rotation_amplitude_deg: 1.0
+  frequency_hz: 0.25
+  start: arm_motion
+  end: gripper_closed
+benchmarks:
+  robosuite_pick_place: 2
+  gso_tabletop: 1
+fixtures: paired_v1.json

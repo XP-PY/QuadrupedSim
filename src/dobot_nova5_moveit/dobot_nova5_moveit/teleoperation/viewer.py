@@ -2,6 +2,7 @@
 
 from collections import deque
 import argparse
+import json
 import signal
 import time
 
@@ -23,6 +24,7 @@ from . import JOINTS, panel
 from .cartesian import rpy
 from .dashboard import BACKEND_LABELS
 from .feedback import STALE_S
+from .guard import HARDWARE_LIMITS
 from .mapping import EXIT, FRAME_IDS, LB, RB, SPEED_LEVELS, SPEED_STEP, GamepadActions, valid_sample
 from .singularity import flange_condition, shoulder_distance_mm
 from .speed import REQUEST_TOPIC, STATUS_TOPIC, request_qos
@@ -77,12 +79,18 @@ class Viewer(Node):
         self.window = window
         self.mode = hardware or ("feedback" if mirror else "sim")
         self.model = display_model(path)
+        if hardware or mirror:
+            self.model.jnt_range[:] = HARDWARE_LIMITS
         self.layout = panel.Layout(*glfw.get_framebuffer_size(window), self.mode != "feedback")
         self.speed_drag = False
         self.speed_time = -float("inf")
-        self.speed_values = (None, None, None, False, False)
+        self.speed_values = (None, None, None, False)
         self.reference = self.twist_frame = None
         self.gripper = "idle"
+        self.device = None
+        self.device_time = 0.
+        if hardware:
+            self.create_subscription(String, "/nova5_hardware/gripper", self._gripper, 1)
         if self.layout.speed_height:
             self.set_speed = self.create_publisher(UInt8, REQUEST_TOPIC, request_qos())
             self.create_subscription(DiagnosticStatus, STATUS_TOPIC, self._speed, 1)
@@ -161,8 +169,16 @@ class Viewer(Node):
         self.control_state = msg.data
         self.control_time = time.monotonic()
 
+    def _gripper(self, msg):
+        """Read device status separately from the arm's trigger preview."""
+        try:
+            self.device = panel.gripper_readout(json.loads(msg.data))
+            self.device_time = time.monotonic()
+        except (TypeError, ValueError, KeyError, AttributeError):
+            self.device = panel.gripper_readout({})
+
     def _speed(self, msg):
-        """Display confirmed limits from the active controller, including RB scaling."""
+        """Display confirmed limits from the active controller."""
         values = {item.key: item.value for item in msg.values}
         try:
             percent = int(values["percent"])
@@ -173,15 +189,14 @@ class Viewer(Node):
             if reference not in FRAME_IDS or gripper not in ("idle", "open", "close"):
                 return
             self.reference, self.gripper = reference, gripper
-            self.speed_values = (percent, linear, angular, values["precision"] == "1",
-                                 values["adjustable"] == "1")
+            self.speed_values = (percent, linear, angular, values["adjustable"] == "1")
             self.speed_time = time.monotonic()
         except (KeyError, ValueError):
             return
 
     def _request_speed(self, item, x):
         """Send a bounded preset only while the focused controller accepts changes."""
-        percent, _, _, _, adjustable = self.speed_values
+        percent, _, _, adjustable = self.speed_values
         if (not self.focused or not adjustable or self.lb or self.rb
                 or time.monotonic()-self.speed_time > 0.3):
             self.speed_drag = False
@@ -375,10 +390,13 @@ class Viewer(Node):
                 state = self.state
             pad = now-self.last_pad < 0.15
             reference = self.reference if now-self.speed_time < .3 else None
+            device = self.device
+            if device and now-self.device_time > .4:
+                device = panel.gripper_readout({})
             gripper = self.gripper if pad and self.lb and reference else "idle"
             # An idle hardware node publishes no periodic twists. Only retain a
             # zero readout while its state heartbeat explicitly confirms idle.
-            idle = self.hardware and state in ("READY", "RELEASE LB", "ADJUST POSE", "PAUSED", "MENU+A TO ARM")
+            idle = self.hardware and state in ("READY", "RELEASE LB", "ADJUST POSE", "MENU+A TO ARM")
             twist = self.twist if fresh and (now-self.last_twist < 0.25 or (idle and not self.twist.any())) else None
             if twist is not None and twist.any() and self.twist_frame != FRAME_IDS.get(reference):
                 twist = None
@@ -399,7 +417,7 @@ class Viewer(Node):
             surfaces = {
                 (0, 0): panel.header(ui.width, ui.header, self.mode, controller, self.backend, reference),
                 (0, ui.header): panel.controls(ui.left, ui.body, self.mode, pad,
-                                               pad and self.lb, pad and self.rb, gripper),
+                                               pad and self.lb, pad and self.rb, gripper, device, reference),
                 (ui.left, ui.header): title,
                 (ui.width-ui.right, ui.header): panel.readings(
                     ui.right, ui.body, ui.title, pose, angles, self.model.jnt_range,
@@ -414,7 +432,7 @@ class Viewer(Node):
                     surfaces = {axes[0]: axes[1], **surfaces}
             if ui.speed_height:
                 speed = self.speed_values if fresh and now-self.speed_time < .3 else (
-                    None, None, None, False, False)
+                    None, None, None, False)
                 surfaces[ui.left, ui.speed_top] = panel.speed_bar(
                     ui.center, ui.speed_height, *speed, self.hover)
             active = (self.view, "grid" if self.grid else "", "trail" if self.show_trail else "")

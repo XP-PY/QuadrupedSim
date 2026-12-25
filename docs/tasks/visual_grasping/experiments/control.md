@@ -47,12 +47,13 @@
 启动伺服对照时用 `--shift-on-servo` 将触发条件延后至首条非零平移速度指令发出至少 120 ms 后。仿真真值仍只参与布置、扰动和评分。若在首条指令之前失败，则该次没有施加位移。
 
 ```bash
+# Current builds use a smooth 1 s translation in place of the historical step.
 bash scripts/visual_grasping/run.sh --compare --route preset --scene stock \
   --strategy visual_servoing --shift-on-servo
 bash scripts/visual_grasping/run.sh --compare --route point2pose --scene ycb \
   --strategy visual_servoing --shift-on-servo
 bash scripts/visual_grasping/run.sh --compare --route point2pose --scene ycb \
-  --strategy staged_closed_loop
+  --strategy staged_closed_loop --condition static shift_y20
 ```
 
 ### 13.4 试验结果

@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>三层楼梯间 · 同图定位</title>
+<style>
+*{box-sizing:border-box}
+body{margin:auto;max-width:1240px;padding:28px;background:#f1f5f6;color:#1a3342;font:15px/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+h1,h2,p{margin:0 0 10px}h1{font-size:clamp(23px,4vw,32px)}h2{font-size:18px}
+section{background:white;border:1px solid #dae5e9;border-radius:14px;padding:18px;margin:16px 0}
+header,nav,label{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{justify-content:space-between}
+p,small{color:#506775}a{color:#006d68}small{letter-spacing:.06em}
+select{border:1px solid #b6c9d1;border-radius:7px;padding:7px;background:white;color:inherit;font:inherit}
+table{width:100%;font-size:14px;white-space:nowrap;border-collapse:collapse}
+th,td{padding:9px 8px;text-align:right;border-bottom:1px solid #e8eef1}th{color:#4a6271;background:#f4f7f8}
+td:first-child,th:first-child{text-align:left}tr:hover{background:#f6fafb}
+.scroll{overflow-x:auto;margin:10px 0}.a{color:#027969}.b{color:#bc4e16}
+canvas{width:100%;height:285px;display:block;touch-action:pan-y}
+#readout{background:#f4f7f8;border-radius:6px;padding:10px;margin:8px 0}
+#legend{margin:6px 0}#links{margin-top:8px}
+@media(max-width:700px){body{padding:10px}section{padding:12px}td,th{padding:8px 5px}canvas{height:228px}}
+</style>
+<header>
+<div><small>D1 MAX　/　MVSim · dog_floors　/　228.6 s</small><h1>三层楼梯间同图定位</h1></div>
+<label>先验地图<select id="source"><option value="current">HKU cap 全程地图</option></select></label>
+</header>
+<section>
+<h2>全程跟踪</h2>
+<p>前置 AIRY-96 与 IMU，已知起点。按固定地图坐标比较机身位置，未对齐整段轨迹。每套后端从头运行自己的里程计与全局配准。</p>
+<div class="scroll"><table id="overall"></table></div>
+<p id="common"></p>
+<p id="history" hidden>历史地图来自 TRON2 前 120 秒。与新图相比，建图实现、配置和覆盖范围都变了。</p>
+</section>
+<section>
+<header><h2>逐帧误差</h2>
+<nav><select id="measure" aria-label="指标"><option value="0">全局位置误差</option><option value="1">高度偏差</option><option value="2">局部里程计误差</option></select>
+<select id="stage" aria-label="时间段"><option value="all">全程</option></select></nav></header>
+<nav id="legend"><b class="a">━ FAST_LIO_LOCALIZATION2</b><b class="b">━ TRON2</b></nav>
+<canvas id="curve"></canvas>
+<div id="readout"></div>
+<p>移动指针或触摸曲线查看时刻。阴影为上下楼区间。缺少估计的时刻断开显示。局部里程计只用起点和外参放置到地图坐标系。</p>
+</section>
+<section>
+<h2>相同时间段的表现</h2>
+<p>每列按该后端在区间内的有效输出计算。比较全局位置、垂直方向和同一时刻的局部里程计，单位为米。</p>
+<div class="scroll"><table id="parts"></table></div>
+<p>两行同名阶段的顺序与上表一致。误差超过 0.5 m 的帧数仅用于描述偏差，失跟次数由后端状态统计。</p>
+<nav id="links"><a href="summary.json">完整数字</a><a href="map_input.json">新图来源和坐标变换</a></nav>
+</section>
+<script>
+const data=__LOCALIZATION_DATA__;
+const $=id=>document.getElementById(id), keys=['fast_lio_localization2','tron2'];
+const names=['FAST_LIO_LOCALIZATION2','TRON2'],colors=['#027969','#bc4e16'];
+const stages={start:'一楼去程',up12:'一至二楼',floor2:'二楼',up23:'二至三楼',floor3:'三楼往返',dn32:'三至二楼',landing:'二楼过渡',dn21:'二至一楼',return:'一楼返程'};
+const source=$('source'), stage=$('stage'), curve=$('curve'), measure=$('measure');
+const fmt=(v,n=3)=>v==null?'—':v.toFixed(n);
+if(data.runs.previous)source.add(new Option('历史 TRON2 前 120 秒地图','previous'));
+for(const [id,title] of Object.entries(stages))stage.add(new Option(title,id));
+function table(id,cols,rows){
+ const elem=$(id);elem.replaceChildren();
+ const header=elem.createTHead().insertRow();
+ for(const label of cols){const th=document.createElement('th');th.textContent=label;header.append(th)}
+ const body=elem.createTBody();
+ rows.forEach((row,i)=>{
+   const tr=body.insertRow();for(const item of row)tr.insertCell().textContent=item;
+   tr.cells[id==='overall'?0:1].className=i%2?'b':'a';
+ });
+}
+let focus=1280;
+function draw(){
+ const kind=Number(measure.value), rows=keys.map(k=>data.series[source.value][k][kind]);
+ const [start,end]=stage.value==='all'?[0,228.6]:data.stages[stage.value];
+ const lo=Math.max(0,start*10-1),hi=Math.min(2285,end*10-2+(end===228.6?1:0));
+ focus=Math.max(lo,Math.min(hi,focus));
+ const c=curve.getContext('2d'),w=curve.clientWidth,h=curve.clientHeight,d=devicePixelRatio||1;
+ curve.width=w*d;curve.height=h*d;c.scale(d,d);
+ const values=rows.flatMap(r=>r.slice(lo,hi+1)).filter(v=>v!==null);
+ const max=Math.max(.05,...values.map(Math.abs)), ceil=Math.ceil(max*10)/10;
+ const floor=kind===1?-ceil:0;
+ const X=i=>49+(w-69)*(i-lo)/(hi-lo),Y=v=>h-28-(h-54)*(v-floor)/(ceil-floor);
+ c.font='12px system-ui';c.fillStyle='#4a6271';c.fillText('误差 / m',0,15);c.textAlign='right';c.fillText('时间 / s',w-8,15);
+ for(const name of ['up12','up23','dn32','dn21']){
+  const [a,b]=data.stages[name];const left=Math.max(lo,10*a-1),right=Math.min(hi,10*b-1);
+  if(right>left){c.fillStyle='#e7f0f488';c.fillRect(X(left),26,X(right)-X(left),h-54)}
+ }
+ for(let j=0;j<=4;j++){
+  const v=floor+(ceil-floor)*j/4;
+  c.fillStyle='#4a6271';c.fillText(fmt(v,2),44,Y(v)+4);c.strokeStyle=v===0?'#94acb6':'#d9e4e8';
+  c.beginPath();c.moveTo(49,Y(v));c.lineTo(w-20,Y(v));c.stroke();
+ }
+ c.textAlign='center';
+ for(let j=0;j<=4;j++){const i=lo+(hi-lo)*j/4;c.fillText(fmt((i+1)/10,1),X(i),h-7)}
+ rows.forEach((r,k)=>{
+  c.beginPath();c.strokeStyle=colors[k];c.lineWidth=1.65;let fresh=true;
+  for(let i=lo;i<=hi;i++){if(r[i]===null){fresh=true;continue}if(fresh)c.moveTo(X(i),Y(r[i]));else c.lineTo(X(i),Y(r[i]));fresh=false}
+  c.stroke();
+ });
+ c.lineWidth=1;c.strokeStyle='#355464';c.beginPath();c.moveTo(X(focus),26);c.lineTo(X(focus),h-28);c.stroke();
+ const readout=$('readout');readout.textContent=fmt((focus+1)/10,1)+' s　';
+ rows.forEach((r,i)=>{
+  const text=document.createElement('b');text.className=i?'b':'a';
+  text.textContent=names[i]+'　'+(r[focus]===null?'无输出':fmt(r[focus])+' m')+'　　 ';readout.append(text);
+ });
+ curve.onpointermove=curve.onpointerdown=e=>{focus=Math.round(lo+(hi-lo)*(e.clientX-curve.getBoundingClientRect().left-49)/(w-69));draw()};
+}
+function refresh(){
+ const runs=keys.map(k=>data.runs[source.value][k]);
+ table('overall',['定位后端','匹配 / 真值','位置 RMSE','高度 RMSE','位置 P95','最大误差','失跟','最后误差'],runs.map((r,i)=>{
+  const a=r.all,m=r.metrics;
+  return [names[i],a.samples+' / '+a.expected,...[a.rmse_m,a.z_rmse_m,a.p95_m,a.max_m].map(x=>fmt(x)+' m'),m.lost_count+' 次 / '+fmt(m.lost_s)+' s',fmt(a.last_m)+' m'];
+ }));
+ $('common').textContent='两套后端共同输出 '+runs[0].same_map_common.samples+' 帧，位置 RMSE 按表中顺序为 '+runs.map(r=>fmt(r.same_map_common.rmse_m)+' m').join(' 和 ')+'。';
+ $('history').hidden=source.value==='current';
+ table('parts',['阶段','后端','匹配 / 真值','位置 RMSE','高度 RMSE','局部 RMSE','最大误差','峰值时刻','超过 0.5 m'],Object.entries(stages).flatMap(([key,title])=>runs.map((r,i)=>{
+  const m=r.stages[key];return [title,names[i],m.samples+' / '+m.expected,...[m.rmse_m,m.z_rmse_m,m.local_rmse_m,m.max_m].map(v=>fmt(v)),fmt(m.max_s,1)+' s',m.over_half_m??'—'];
+ })));
+ draw();
+}
+keys.forEach((k,i)=>{const a=document.createElement('a');a.href=k+'/dog_floors/errors.csv';a.textContent=names[i]+' 新图逐帧记录';$('links').append(a)});
+source.onchange=refresh;stage.onchange=measure.onchange=window.onresize=draw;refresh();
+</script>
+</html>

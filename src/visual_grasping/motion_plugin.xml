@@ -1,0 +1,12 @@
+<library path="evaluation_motion">
+  <class name="visual_grasping/EvaluationMotion"
+         type="visual_grasping::EvaluationMotion"
+         base_class_type="mujoco_ros2_control_plugins::MuJoCoROS2ControlPluginBase">
+    <description>Prescribed tabletop motion for simulation benchmarks only.</description>
+  </class>
+  <class name="visual_grasping/PadForces"
+         type="visual_grasping::PadForces"
+         base_class_type="mujoco_ros2_control_plugins::MuJoCoROS2ControlPluginBase">
+    <description>Simulated finger pad loads and closing drive slew limit.</description>
+  </class>
+</library>

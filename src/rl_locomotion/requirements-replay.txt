@@ -1,5 +1,0 @@
-# The video exporter additionally needs FFmpeg with libx264 and a TrueType font.
--r requirements-actuators.txt
-scipy==1.15.3
-fast-simplification==0.2.0
-plotly==6.3.1

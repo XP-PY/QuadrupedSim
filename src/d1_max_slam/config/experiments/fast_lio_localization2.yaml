@@ -1,0 +1,16 @@
+task: localization
+algorithm: fast_lio_localization2
+source: simulation
+lidar: front
+base_frame: base_link
+odom_frame: odom
+publish_tf: true
+map:
+  path: map.pcd
+  frame: map
+  origin: pcd  # Keep the native coordinates of a gravity-aligned prior map.
+initial_pose:
+  mode: manual
+  # Approximate base pose near the front LiDAR at the start of mapping.
+  position: [-0.4043, 0.0, 0.0377]
+  orientation: [0.0, 0.0, 0.0, 1.0]

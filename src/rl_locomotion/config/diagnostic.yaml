@@ -1,0 +1,24 @@
+# Integration test only. These scales and horizons are not a locomotion task.
+task: diagnostic
+seed: 42
+env:
+  profile: legs
+  motion: sport
+  wheel_mode: drive
+  frame_skip: 10
+  episode_steps: 100
+  leg_scale_rad: 0.1
+  wheel_scale_rad_s: 6.2
+training:
+  device: auto
+  n_envs: 1
+  total_timesteps: 1024
+  checkpoint_rollouts: 4
+ppo:
+  n_steps: 128
+  batch_size: 64
+  n_epochs: 4
+  learning_rate: 0.0003
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip_range: 0.2

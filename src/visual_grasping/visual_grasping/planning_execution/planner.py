@@ -124,6 +124,19 @@ def allow_pairs(matrix, pairs, allowed):
         matrix.entry_values[b_id].enabled[a_id] = allowed
 
 
+def nearest_winding(angle, measured, bounds):
+    """Choose the closest equivalent angle inside a bounded revolute joint's limits."""
+    lower, upper = bounds
+    if not all(map(math.isfinite, (angle, measured, lower, upper))):
+        raise NoPlan("Non-finite joint angle or limit.", "invalid_angles")
+    first = math.ceil((lower - angle) / math.tau)
+    last = math.floor((upper - angle) / math.tau)
+    if first > last:
+        raise NoPlan("No bounded joint equivalent for the IK target.", "joint_limit")
+    turns = max(first, min(last, round((measured - angle) / math.tau)))
+    return angle + math.tau * turns
+
+
 class MoveItPlanner:
     """Plan arm trajectories against the shared Nova 5 MoveIt instance."""
 
@@ -136,7 +149,12 @@ class MoveItPlanner:
         self.candidate = {}
         self.frame = config["planning_frame"]
         self.scale = float(config["velocity_scale"])
+        self.goal_options = (config["ik_interp_mpc"] if config.get("control_strategy") == "ik_interp_mpc"
+                             and config["ik_interp_mpc"].get("direct_grasp") else None)
+        if self.goal_options and self.mode != "hybrid":
+            raise ValueError("Direct grasp requires moveit.path_mode=hybrid.")
         self.flange_from_tcp = translated(tool["flange_to_tcp_m"])
+        self.tool = tool
         self.move_group = ActionClient(node, MoveGroup, "/move_action")
         self.cartesian = node.create_client(GetCartesianPath, "/compute_cartesian_path")
         self.apply_service = node.create_client(ApplyPlanningScene, "/apply_planning_scene")
@@ -179,17 +197,29 @@ class MoveItPlanner:
                   for name, position in zip(names, state.joint_state.position)]
         return RobotState(is_diff=True, joint_state=JointState(name=names, position=values))
 
-    def check_opening_change(self, start, initial_m, requested_m, tool):
-        """Check the full robot at gap intervals of at most 2 mm before changing grasp."""
-        steps = max(1, math.ceil(abs(requested_m - initial_m) / 0.002))
-        for gap in np.linspace(initial_m, requested_m, steps + 1):
-            state = self.with_opening(start, gap, tool)
+    def check_closure(self, start, *, preflight):
+        """Check jaw closure at a fixed grasp pose with target finger contact allowed.
+
+        Sample the full stroke at intervals of at most 2 mm since the actual
+        contact width is unknown. Leave finger contact enabled for the grasp.
+
+        Raises:
+            NoPlan: A sampled gripper state is invalid in the current planning scene.
+        """
+        # Restoring the world object after a carry preflight can drop its
+        # collision permissions. Only the two pads may contact the target.
+        self.finger_contact(True)
+        maximum, minimum = self.tool["max_gap_m"], self.tool["min_gap_m"]
+        steps = max(1, math.ceil((maximum - minimum) / 0.002))
+        for gap in np.linspace(maximum, minimum, steps + 1):
+            state = self.with_opening(start, gap, self.tool)
             reply = service(self.node, self.validity, GetStateValidity.Request(robot_state=state))
             if not reply.valid:
-                self._record("opening", "validity", True).update(
-                    success=False, reason="opening", gap_m=float(gap), state=validity_record(reply)
+                self._record("closure", "validity", preflight).update(
+                    success=False, reason="closure", gap_m=float(gap), state=validity_record(reply)
                 )
-                raise NoPlan(f"Changing jaw opening is invalid at {gap * 1000:.1f} mm.", "opening")
+                self.finger_contact(False)
+                raise NoPlan(f"Jaw closure is invalid at {gap * 1000:.1f} mm.", "closure")
 
     def mark_candidate(self, index, change):
         """Identify a library row and its optional local adjustment in later plans."""
@@ -242,7 +272,7 @@ class MoveItPlanner:
 
     def segment(self, name, tcp, start, *, scale=None, tracked=True, preflight=False):
         """Use the same planner policy for candidate screening and live motion."""
-        free = (self.mode == "hybrid" and name in ("pregrasp", "transfer")
+        free = (self.mode == "hybrid" and name in ("pregrasp", "transfer", "grasp")
                 or name == "pregrasp" and not tracked)
         row = self._record(name, "ompl" if free else "cartesian", preflight)
         began = time.monotonic()
@@ -250,6 +280,11 @@ class MoveItPlanner:
             plan = self.pose_to if free else self.straight_to
             trajectory = plan(tcp, start, scale=scale)
             check_cartesian_sweep(trajectory, start)
+            if name == "grasp":
+                from .goal_path import shape_goal_path
+
+                trajectory = shape_goal_path(self, start, trajectory, tcp, self.goal_options, row)
+                check_cartesian_sweep(trajectory, start)
             row.update(success=True, points=len(trajectory.points))
             return trajectory
         except NoPlan as error:
@@ -280,7 +315,9 @@ class MoveItPlanner:
         matrix = service(self.node, self.get_service, GetPlanningScene.Request(
             components=components
         )).scene.allowed_collision_matrix
-        allow_pairs(matrix, [("tabletop", "base_link")], True)
+        static_objects = list(static_objects)
+        support = "arm_pedestal" if any(obj.id == "arm_pedestal" for obj in static_objects) else "tabletop"
+        allow_pairs(matrix, [(support, "base_link")], True)
         self.collision_defaults = matrix
         self.apply(objects=static_objects, matrix=matrix)
 
@@ -396,6 +433,13 @@ class MoveItPlanner:
             check_result(code, f"Collision-checked goal IK returned {code}.", query="ik")
             joints = result.solution.joint_state
             positions = dict(zip(joints.name, joints.position))
+            if getattr(self, "goal_options", None):
+                from .path import path_model
+
+                model = path_model(self)
+                measured = dict(zip(start.joint_state.name, start.joint_state.position))
+                for name, bounds in zip(model.names(), model.position_limits()):
+                    positions[name] = nearest_winding(positions[name], measured[name], bounds)
             return self._motion(Constraints(joint_constraints=[
                 JointConstraint(joint_name=name, position=positions[name],
                                 tolerance_above=0.0002, tolerance_below=0.0002, weight=1.0)

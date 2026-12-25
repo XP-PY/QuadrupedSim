@@ -1,33 +1,18 @@
 # D1 Max 分运动模式辨识执行器增益
 
-[运动控制入口](../README.md) · [电机模型与实机接口](../../../robots/d1_max/actuator_models.md#actuator-data)
+[实验索引](README.md) · [复现命令与评分](../benchmarks/actuator_calibration.md#运动模式增益) · [电机模型与实机接口](../../../robots/d1_max/actuator_models.md#actuator-data)
 
 2026-12-18 用一段 433.45 s 的实机录包检查关节端模型。**匍匐时将四个髋滚转关节的等效位置增益从 90 调到 60。** 其余增益保持不变。这个调整改善了上报 `effort` 的预测，整机连续回放时的轮速误差仍需单独处理。
 
-## 复现步骤
-
-按[第一次运行](../README.md#第一次运行)安装完整回放依赖并生成 D1 Max 模型。以下命令在仓库根目录运行。每段试验需提供原始 `bag/` 和录制端导出的 `ControlServerMcState.txt`。输入为 `/joint_shm_controller/joint_cmd_echo`、`/joint_shm_controller/joint_states` 和 `/robot_control_server/mc_state`。
-
-```bash
-source scripts/env.sh
-trial=trial_20261218_153945_lgmwp9vh
-capture=results/result_from_D1/20261218/d1_max_motor_capture
-python scripts/rl_locomotion/fit_d1_gains.py \
-  --bag "$capture/$trial/bag" \
-  --fit-window 0 122 --fit-window 163 178 --fit-window 210 228 \
-  --fit-window 236 259 --fit-window 351 390 \
-  --output "results/rl_locomotion/d1_max_gains/$trial.json"
-```
-
-每个 `--fit-window` 的起止时间以首个配对反馈的录包接收时间为零点，单位为秒。其余时段用于验证。换录包时按实际动作重新选择时间窗，尽量保留完整的换向、转弯和姿态保持片段。重复运行需指定新的输出文件。[拟合脚本](../../../../scripts/rl_locomotion/fit_d1_gains.py)只输出 JSON，配置由维护者复核后更新。
+实验使用[混合动作录包](../benchmarks/README.md#运动录包清单) `153945`。拟合时间窗以首个配对反馈的录包接收时间为零点，留出其余时段验证。
 
 ## 配对与拟合
 
-1. [录包读取器](../../../../src/rl_locomotion/recordings.py)按关节名称排序，用消息头时间戳精确配对指令和反馈。运控状态没有同源的标准消息头，按录包接收时间取最近的上一条状态，允许开头短暂沿用首帧。时间差超过 100 ms 时跳过。
+1. [录包读取器](../../../../src/rl_locomotion/calibration/recordings.py)按关节名称排序，用消息头时间戳精确配对指令和反馈。运控状态没有同源的标准消息头，按录包接收时间取最近的上一条状态，允许开头短暂沿用首帧。时间差超过 100 ms 时跳过。
 2. 按 [MotionId](../../../robots/d1_max/ros2_rk3588.md#rk-type-robot_common_interface-msg-motionid) 区分常规运动（本次为对膝，13）、匍匐（5）和同膝（8）。跳过卧倒、起身、未识别模式、动作切换和拟合窗口边界前后 0.25 s。只比较相邻且间隔不超过 7.5 ms 的同一姿态样本。
 3. 轮端回显的前馈与目标速度之比分别约为 `1/18` 和 `1/45`，对应 `hold` 和 `drive` 两套增益。名称只标识增益组。四轮均为零且两组都匹配时，无法确定增益，跳过该帧并中断连续回放。
 4. 将四条腿的同类关节合并，使用 SciPy 的 `least_squares` 拟合 `effort - ff = Kp × (q_ref - q) + Kd × (v_ref - v)`。增益约束为非负数，采用 `soft_l1` 损失，尺度为 0.1。轮端固定 `Kp=0`。回显已有前馈，使用原值一次。无数据或矩阵秩不足时返回 `null`。
-5. 分别用前一帧和同帧回显与当前状态比较。JSON 内 `alignments.previous` 和 `alignments.same` 各自列出拟合参数及 `validation_rmse`。其中 `baseline` 使用原始固定增益，`fitted` 使用拟合候选，`configured` 通过当前 [Sim2Motor 适配器](../../../../src/rl_locomotion/actuators.py)逐帧计算。前两项是线性估计，当前配置的延迟、响应时间常数及力矩转速曲线均未启用。
+5. 分别用前一帧和同帧回显与当前状态比较。三种估计方法及报告字段见[评分说明](../benchmarks/actuator_calibration.md#运动模式增益)。
 
 本次配对 86,687 帧，存在 5 处采样间隔超过 7.5 ms。轮端档位不明确的 2,572 帧和运动模式不可用的 3,186 帧有重叠。筛选得到 83,130 组连续样本，去除拟合窗口边界后，41,020 组用于拟合，41,259 组用于验证。两组数据来自同一次试验，尚未跨场地验证。
 
@@ -54,7 +39,7 @@ python scripts/rl_locomotion/fit_d1_gains.py \
 
 上报 `effort` 的物理来源未确认。该结果只衡量控制方程对上报值的解释能力，不能据此确定真实驱动延迟、电机轴力矩或厂商内部参数。
 
-另用[整机轮速回放](../../../../scripts/rl_locomotion/analyze_d1_wheels.py)的原始接地设置和 12 月 16 日的[候选关节映射](../README.md#核对关节坐标并导出视频)对照。在每个连续段开头用实测关节状态初始化，机身水平静止，此后只输入回显。保持轮端参数不变，分别以 `sport` 和 `crawl` 增益调用 `rollout` 回放完整匍匐段，按 `split_pairs` 给出的验证帧统计四轮 RMSE。表中各动作的时间以首个配对反馈的消息头时间戳为零点。
+另用[整机轮速回放](../../../../scripts/rl_locomotion/analyze_d1_wheels.py)的原始接地设置和 12 月 16 日的[候选关节映射](../guides/replay.md#核对关节坐标并导出视频)对照。在每个连续段开头用实测关节状态初始化，机身水平静止，此后只输入回显。保持轮端参数不变，分别以 `sport` 和 `crawl` 增益调用 `rollout` 回放完整匍匐段，按 `split_pairs` 给出的验证帧统计四轮 RMSE。表中各动作的时间以首个配对反馈的消息头时间戳为零点。
 
 | 时段 | 固定 Kp=90（rad/s） | 匍匐 Kp=60（rad/s） |
 | --- | ---: | ---: |

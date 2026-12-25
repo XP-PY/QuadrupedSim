@@ -1,19 +1,24 @@
 """Drive the D1 Max on flat ground with GLFW, Sim2Motor and MuJoCo."""
 
+import argparse
 import os
+import sys
 from collections import deque
 from math import atan2, degrees
+from pathlib import Path
 from time import monotonic, sleep
 
-# The replay helper normally selects an offscreen OpenGL backend.
+# Select the desktop backend before importing MuJoCo.
 os.environ["MUJOCO_GL"] = "glfw"
 
 import glfw
 import mujoco as mj
 import numpy as np
-from replay_d1_motion import scene
 
-from rl_locomotion.drive import ManualDrive
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+from rl_locomotion.simulation.actuators import BODY_PROFILES
+from rl_locomotion.simulation.manual_drive import ManualDrive
+from rl_locomotion.simulation.scene import visual_model
 
 MINT = (0.31, 0.92, 0.77)
 WHITE = (0.94, 0.97, 1.0)
@@ -132,7 +137,7 @@ class Viewer:
         velocity = drive.data.qvel
         speed = velocity[:3] @ drive.base.xmat.reshape(3, 3)[:, 0]
         state = "PAUSED" if self.paused else "DRIVE" if drive.targets.any() else "HOLD"
-        profile = "Original"
+        profile = drive.motors.profile.title()
         if drive.calibrated:
             profile = "Calibrated"
         elif drive.extra_loss:
@@ -154,7 +159,7 @@ class Viewer:
         label(16, 83, f"Speed   {speed:+.2f} m/s")
         label(16, 109, f"Turn      {velocity[5]:+.2f} rad/s")
         label(
-            16, 135, f"Ground    {profile}", GOLD if drive.extra_loss or drive.calibrated else MUTED
+            16, 135, f"Profile    {profile}", GOLD if profile != "Original" else MUTED
         )
         label = panel(width - 300, 16, 284, 150)
         label(16, 28, "rad/s", MUTED)
@@ -187,6 +192,10 @@ class Viewer:
 
 def main() -> None:
     """Start a desktop simulation and release all OpenGL resources on exit."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", choices=BODY_PROFILES, default="original",
+                        help="Initial whole-body actuator and ground profile.")
+    args = parser.parse_args()
     if not glfw.init():
         raise SystemExit(
             "GLFW needs a graphical desktop. Start the viewer from a desktop terminal."
@@ -194,11 +203,8 @@ def main() -> None:
     window = context = None
     try:
         print("Loading the D1 Max visual meshes and Sim2Motor drives...", flush=True)
-        # Reuse the replay mesh simplification and wheel markings. Replay disables
-        # contacts for kinematics, but interactive driving needs the full contact solver.
-        model = scene()
-        model.opt.disableflags &= ~int(mj.mjtDisableBit.mjDSBL_CONTACT)
-        viewer = Viewer(ManualDrive(model))
+        model = visual_model()
+        viewer = Viewer(ManualDrive(model, profile=args.profile))
         screen = glfw.get_video_mode(glfw.get_primary_monitor()).size
         window = glfw.create_window(
             min(1200, screen.width - 60),

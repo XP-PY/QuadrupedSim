@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>楼梯间 · SCAN 版本与参数对照</title>
+<style>
+body{max-width:1240px;margin:28px auto;padding:0 20px 36px;background:#f4f6f8;color:#153048;font:15px/1.55 system-ui,sans-serif}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between}
+h1{font-size:24px;margin:0}h2{font-size:18px;margin:22px 0 6px}
+a{color:#0b5678;text-decoration:none}a:hover{text-decoration:underline}
+p{color:#476174;margin:6px 0 12px;font-size:14px}
+section{overflow:auto;border:1px solid #d5e0e6;border-radius:10px;background:white}
+table{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums;white-space:nowrap}
+th,td{padding:7px 9px;border-bottom:1px solid #e5ebef;text-align:right}
+th{background:#eaf0f4;color:#335269}th:first-child{position:sticky;left:0;text-align:left}
+tr:hover td{box-shadow:inset 0 0 0 999px #18466209}
+td a{display:block;color:inherit}
+.bad{background:#ffe1de;color:#922b23}.ok{background:#def3ed;color:#12664f}.empty{color:#6c7986;background:#ecf0f2}
+select{background:white;padding:5px;border-radius:6px;border:1px solid #abbec9;font:inherit;color:inherit}
+summary{cursor:pointer;font-weight:600;color:#0b5678;padding:8px 0}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:10px}
+iframe{width:100%;height:870px;border:none;border-radius:10px;margin-top:8px}
+@media(max-width:850px){.pair{grid-template-columns:1fr}}
+</style>
+<header><h1>楼梯间 · SCAN 版本与参数对照</h1><nav><a href="index.html">全局路径</a>　<a href="comparison.csv">汇总 CSV</a></nav></header>
+<p>同轮定位、点云和 PCT 路径。按查询计数，排除失跟探针。机身重叠由离线几何检查得到，机器人未执行轨迹。</p>
+<section id="summary"></section>
+<p id="shared"></p>
+<p id="spacing" hidden>路点为目标采样间距。接收统计派发到 SCAN 确认的墙钟秒数，等待统计 PCT 发布到首条预览的仿真秒数。偏离取首条轨迹到原始 PCT 折线的最大三维距离。三项均取中位数。</p>
+<p>首米通过要求首条长度至少 1 m 且前 1 m 无重叠。「前进达标」还要求沿 PCT 投影前进至少 1 m。有效期重叠包含后续重规划，分母为有有效采样的查询。后退指首条终点沿 PCT 的投影比起点退后超过 5 cm。距离与等待为首条中位数。</p>
+<details id="pair"><summary>并排查看同一次查询的两组轨迹</summary>
+<label>查询 <select id="query"></select></label>　两侧各按路径范围缩放，坐标单位为米。
+<div class="pair">
+<label>配置 A <select id="a"></select><iframe title="配置 A 的轨迹" id="left"></iframe></label>
+<label>配置 B <select id="b"></select><iframe title="配置 B 的轨迹" id="right"></iframe></label>
+</div></details>
+<header><h2>逐项检查</h2><select id="metric" aria-label="对照指标">
+<option value="active">有效期内机身重叠</option><option value="meter">首条前 1 m</option>
+<option value="first">首条首次重叠距离 / m</option><option value="advance">首条沿 PCT 前进 / m</option>
+<option value="deviation">首条最大偏离 PCT / m</option><option value="shift">首条起点与 PCT 首点距离 / m</option>
+<option value="points">首发输入点数 / PCT 点数</option><option value="accept">首次派发到接收 / 墙钟秒</option>
+<option value="delay">首条等待 / s</option></select></header>
+<p>点击单元格打开对应轨迹。* 表示曾进入 blocked，† 表示曾进入 failed。PCT 列按整条全局路径统计。</p>
+<section id="grid"></section>
+<script>
+const {rows,cases,common}=__TRIALS__;
+document.getElementById('shared').textContent=common.length?
+ '只比较各组都有有效采样的 '+common.length+' 次查询，出现机身重叠的次数为 '+rows.map(r=>r.name+' '+r.common_hits+' 次').join('，')+'。':
+ '各组没有共同具备有效采样的查询。';
+const names=rows.map(r=>r.name), keys=Object.keys(cases[names[0]]);
+const pair=document.getElementById('pair'), query=document.getElementById('query');
+const a=document.getElementById('a'), b=document.getElementById('b');
+keys.forEach(k=>query.add(new Option(k,k)));
+for(const menu of [a,b])names.forEach(k=>menu.add(new Option(k,k)));
+const [focus,trial,baseline]=location.hash.slice(1).split('/');
+query.value=keys.includes(focus)?focus:keys.includes('down32a')?'down32a':keys[0];
+if(names.includes(baseline))a.value=baseline;
+b.value=[trial,'tron2','s20','h15',names[1],names[0]].find(name=>names.includes(name));
+function compare(){
+ if(!pair.open)return;
+ for(const [id,name] of [['left',a.value],['right',b.value]]){
+  const frame=document.getElementById(id),src='local_'+name+'/index.html#'+query.value;
+  if(frame.getAttribute('src')!==src)frame.src=src;
+ }
+}
+pair.ontoggle=query.onchange=a.onchange=b.onchange=compare;
+if(keys.includes(focus))pair.open=true;
+const fmt=n=>n==null?'—':n.toFixed(2);
+function table(id,labels,lines){
+ document.getElementById(id).innerHTML='<table><thead><tr>'+labels.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+lines.join('')+'</tbody></table>';
+}
+const variants=rows.some(r=>r.algorithm==='scan_planner_tron2');
+const sparse=rows.some(r=>r.spacing>0);
+document.getElementById('spacing').hidden=!sparse;
+const params=variants?['版本','范围 m','重规划 m','速度 m/s','加速度 m/s²']:
+ sparse?['路点 m','范围 m','重规划 m','接收 s','偏离 m']:['范围 m','碰撞权重','拟合权重','间距 m','上膨胀 m'];
+function settings(r){
+ if(variants)return [r.algorithm==='scan_planner_tron2'?'TRON2':'社区版',r.horizon,r.replan,r.max_vel,r.max_acc];
+ if(sparse)return [r.spacing||'原始',r.horizon,r.replan,fmt(r.acceptance_wall_s),fmt(r.deviation_m)];
+ return [r.horizon,r.collision,r.fitness,r.clearance,r.up];
+}
+table('summary',['配置',...params,'有输出','首米通过','前进达标','首条无重叠','有效期重叠','后退','阻塞','失败','拒收','前进 m','等待 s'],
+ rows.map(r=>'<tr><th><a href="local_'+r.name+'/index.html">'+r.name+'</a></th>'+
+ [...settings(r),
+  r.produced+'/'+r.cases,r.clear_meter,r.forward_meter,r.first_base_clear,r.any_active_hit+'/'+r.sampled,r.backwards,r.blocked,r.failed,r.rejected,fmt(r.advance_m),fmt(r.delay_s)].map(v=>'<td>'+v+'</td>').join('')+'</tr>'));
+function cell(name,k,metric){
+ const c=cases[name][k], hit=c.first_hit_m, len=c.length_m;
+ let label='无输出',bad=null;
+ if(c.workers.some(w=>w.rejected))label='拒收路径';
+ else if(c.workers.some(w=>w.no_target))label='无空闲目标';
+ if(len!=null){
+  if(metric==='active'){bad=c.sampled?c.active_hit:null;label=!c.sampled?'无采样':bad?'重叠':'通过'}
+  if(metric==='meter'){bad=hit!=null&&hit<=1?true:len>=1?false:null;label=bad?'重叠':len<1?'不足 1 m':'通过'}
+  if(metric==='first'){bad=hit!=null;label=bad?fmt(hit):'通过'}
+  if(metric==='advance'){bad=c.advance_m<-.05;label=fmt(c.advance_m)}
+  if(metric==='delay')label=fmt(c.delay_s);
+  if(metric==='deviation')label=fmt(c.deviation_m);
+  if(metric==='shift')label=fmt(c.start_shift_m);
+ }
+ const sent=c.dispatches[0];
+ if(metric==='points')label=sent?sent.points+' / '+sent.original:'—';
+ if(metric==='accept')label=sent?fmt(sent.acceptance_wall_s):'—';
+ return '<td class="'+(bad==null?'empty':bad?'bad':'ok')+'"><a href="local_'+name+'/index.html#'+k+'">'+label+(c.blocked?' *':'')+(c.failed?' †':'')+'</a></td>';
+}
+const metric=document.getElementById('metric');
+function update(){
+ table('grid',['查询','PCT',...names],keys.map(k=>{
+  const n=cases[names[0]][k].global_contacts;
+  return '<tr><th>'+k+'</th><td>'+(n==null?'无路径':n?'重叠':'通过')+'</td>'+names.map(name=>cell(name,k,metric.value)).join('')+'</tr>';
+ }));
+}
+metric.onchange=update;update();
+</script>
+</html>

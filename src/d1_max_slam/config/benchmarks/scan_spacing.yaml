@@ -1,0 +1,6 @@
+# Keep the long-horizon reference and compare input density at fixed 2.5 m.
+h75: {}
+h25: {horizon: 2.5}
+s20: {horizon: 2.5, spacing: 0.20}
+s30: {horizon: 2.5, spacing: 0.30}
+s50: {horizon: 2.5, spacing: 0.50}

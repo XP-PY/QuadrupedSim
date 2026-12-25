@@ -44,6 +44,8 @@ class TrackingStatus:
         mask_pixels: Number of foreground pixels in the video mask, if available.
         registration_attempted: Whether recovery invoked global CAD registration.
         registration_iou: Overlap after recovery registration, if a pose was found.
+        mask_check: Diagnostic match, suspect or lost verdict in log-only mode.
+        valid_mask_pixels: Mask pixels with valid depth in log-only mode.
     """
 
     state: str
@@ -51,6 +53,8 @@ class TrackingStatus:
     mask_pixels: int | None = None
     registration_attempted: bool = False
     registration_iou: float | None = None
+    mask_check: str | None = None
+    valid_mask_pixels: int | None = None
 
 
 class TargetTracker(Protocol):

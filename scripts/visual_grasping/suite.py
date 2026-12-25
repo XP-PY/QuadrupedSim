@@ -13,8 +13,10 @@ import subprocess
 import sys
 from importlib.metadata import version
 
+from visual_grasping.configuration import CAD_TRACKERS, STRATEGIES, canonical_strategy
 from visual_grasping.evaluation.fixtures import SUITES, freeze_cases, load_suite
 from visual_grasping.evaluation.matrix import collect, datasets, schedule
+from visual_grasping.evaluation.motion import BASE_CONDITIONS, BASE_SETTINGS
 from visual_grasping.evaluation.protocol import PROMPTS
 from visual_grasping.evaluation.reporting import group, module_dashboard, publish, write_json, write_rows
 
@@ -53,9 +55,11 @@ def record_plan(root, suite, plan, *, include_weights=True):
         files.append(PROMPTS / (suite["prompt_profile"] + ".yaml"))
     base = SUITES.parent.parent
     files.extend(base / filename for filename in (
-        "tabletop.yaml", "interactive.yaml", "wrist_tracking.yaml", "gemini305.yaml"))
+        "tabletop.yaml", "interactive.yaml", "wrist_tracking.yaml", "gemini305.yaml",
+        "servo.yaml", "simulation.yaml"))
     files.extend(SUITES.parent / f"{name}.yaml" for name in suite["benchmarks"])
     files += sorted((base.parent / "visual_grasping").rglob("*.py"))
+    files += sorted((base.parent / "src").glob("*.cpp"))
     files += sorted(Path("scripts/visual_grasping").glob("*.py"))
     manifest = {"suite": suite, "files": {str(p): file_hash(p) for p in files}, "trials": plan,
                 "packages": {k: version(k) for k in ("mujoco", "numpy", "scipy", "Pillow")}}
@@ -81,8 +85,16 @@ def launch_jobs(output, suite, plan):
                "--sampling", "random", "--fixtures", str(SUITES / suite["fixtures"]), "--seed", str(suite["seed"]),
                "--repetitions", str(suite["benchmarks"][row["scene"]]), "--camera-model", row["camera_model"],
                "--strategy", row["strategy"], "--route", row["route"], "--output", str(output / job)]
+        if "condition" in row:
+            cmd.extend(["--condition", row["condition"], "--base-disturbance", json.dumps(suite["base_disturbance"])])
         if row["route"] == "preset":
             cmd.extend(["--cad", suite.get("cad", "stl")])
+            if "tracker" in row:
+                cmd.extend(["--preset-tracker", row["tracker"]])
+            if suite.get("sam2_log_only"):
+                cmd.append("--sam2-log-only")
+            if row.get("fixed_target"):
+                cmd.append("--fixed-target")
         if suite.get("prompt_profile"):
             option = "--prompt-fallback" if suite.get("prompt_fallback") else "--prompt-profile"
             cmd.extend([option, suite["prompt_profile"]])
@@ -129,6 +141,16 @@ def main():
     """Validate CLI options, prepare immutable inputs and select one evaluation phase."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", help="YAML stem under config/benchmarks/suites.")
+    parser.add_argument("--preset-tracker", choices=CAD_TRACKERS,
+                        help="Override the CAD tracker for the preset route only.")
+    parser.add_argument("--sam2-log-only", action="store_true",
+                        help="Log SAM 2.1 checks without intervening in FoundationPose or M3T tracking.")
+    parser.add_argument("--fixed-target", action="store_true",
+                        help="Hold the initial registration in a static preset-only IK-MPC suite.")
+    parser.add_argument("--strategy", nargs="+", type=canonical_strategy, choices=STRATEGIES,
+                        help="Run these strategies on the same fixtures, overriding the suite's strategies.")
+    parser.add_argument("--condition", nargs="+", choices=BASE_CONDITIONS,
+                        help="Select one or more static and sustained base motion conditions.")
     prompts = parser.add_mutually_exclusive_group()
     prompts.add_argument("--prompt-profile", help="Text overrides under config/benchmarks/prompts, without .yaml.")
     prompts.add_argument("--prompt-fallback", help="Use the named profile only on an original prompt miss.")
@@ -147,6 +169,34 @@ def main():
         parser.error("Install ffmpeg before requesting videos.")
     try:
         suite = load_suite(args.suite)
+        if args.preset_tracker:
+            if "preset" not in suite["routes"] or args.freeze or args.selection_only or args.modules_only:
+                parser.error("--preset-tracker requires a physical suite or plan with a preset route.")
+            suite["preset_tracker"] = args.preset_tracker
+        if args.sam2_log_only:
+            if suite.get("preset_tracker") == "point2pose_model":
+                parser.error("--sam2-log-only requires FoundationPose or M3T.")
+            if "preset" not in suite["routes"] or args.freeze or args.selection_only or args.modules_only:
+                parser.error("--sam2-log-only requires a physical suite or plan with a preset route.")
+            suite["sam2_log_only"] = True
+        if args.condition:
+            if args.freeze or args.selection_only or args.modules_only:
+                parser.error("Motion conditions require a physical run, --plan-only or --report-only.")
+            if len(set(args.condition)) != len(args.condition):
+                parser.error("Specify each condition only once.")
+            suite["motion_conditions"] = args.condition
+            suite.setdefault("base_disturbance", BASE_SETTINGS.copy())
+        if args.strategy:
+            if args.freeze or args.selection_only or args.modules_only:
+                parser.error("Strategy selection requires a physical run, --plan-only or --report-only.")
+            if len(set(args.strategy)) != len(args.strategy):
+                parser.error("Specify each strategy only once.")
+            suite["strategies"] = args.strategy
+        if args.fixed_target:
+            if (args.freeze or args.selection_only or args.modules_only or suite["routes"] != ["preset"]
+                    or suite["strategies"] != ["ik_interp_mpc"] or suite.get("motion_conditions") != ["static"]):
+                parser.error("--fixed-target requires a static preset-only suite with ik_interp_mpc.")
+            suite["fixed_target"] = True
         if args.prompt_profile or args.prompt_fallback:
             if args.freeze:
                 parser.error("Choose prompts when running a suite, after freezing the original inputs.")
@@ -173,6 +223,7 @@ def main():
             if (root / "plan.json").is_file():
                 recorded = json.loads((root / "plan.json").read_text(encoding="utf-8"))
                 if (recorded["trials"] != plan or
+                        recorded["suite"].get("sam2_log_only", False) != suite.get("sam2_log_only", False) or
                         recorded["suite"].get("prompt_profile") != suite.get("prompt_profile") or
                         recorded["suite"].get("prompt_fallback", False) != suite.get("prompt_fallback", False) or
                         recorded["suite"].get("cad", "stl") != suite.get("cad", "stl")):
@@ -194,6 +245,13 @@ def main():
             print(f"{job}: {scores['successes']}/{scores['attempted']} strict, "
                   f"{scores['unavailable']} unavailable, {scores['review_errors']} review errors, "
                   f"{scores['video_errors']} video errors.")
+        for label, stats in report.get("motion_pairs", {}).items():
+            print(f"{label}: {stats['paired']} scored pairs, {stats['unpaired']} unavailable.", flush=True)
+            for metric in ("lift", "strict"):
+                scores = stats[metric]
+                drop = f"{scores['drop_pp']:+.1f} pp" if stats["paired"] else "n/a"
+                print(f"  {metric}: {scores['static']} static vs {scores['moving']} moving, drop {drop}, "
+                      f"lost {scores['regressions']}, gained {scores['gains']}.", flush=True)
         if any(code not in (0, 1) for code in codes.values()):
             return 2
         if any("review_error" in r or "video_error" in r for r in rows):

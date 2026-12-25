@@ -39,22 +39,30 @@ class MappingTest(unittest.TestCase):
 
     def test_directions(self):
         """Verify both signs for each independent control axis and button."""
-        for channel, axis in enumerate((1, 0, 3, None, None, 2)):
+        for reference, channels in (("BASE", (1, 0, 2, 4, 3, 5)), ("TOOL", range(6))):
+            self.pad.reference = reference
+            self.check_directions(channels)
+
+    def check_directions(self, channels):
+        """Test up, left, lift, pitch controls and yaw in the selected frame."""
+        for control, axis in enumerate((1, 0, 3, None, None, 2)):
+            channel = channels[control]
+            polarity = -1 if self.pad.reference == "BASE" and control in (1, 4) else 1
             for sign in (-1, 1):
                 self.arm()
                 keys, sticks = [9], [0.] * 4
                 if axis is None:
-                    keys.append((11 if channel == 3 else 13) + int(sign < 0))
+                    keys.append((11 if control == 3 else 13) + int(sign < 0))
                 else:
                     sticks[axis] = sign
                 command = self.sample(keys, sticks)[1]
-                self.assertGreater(sign * command[channel], 0.)
+                self.assertGreater(polarity * sign * command[channel], 0.)
                 self.assertEqual(sum(map(bool, command)), 1)
 
-    def test_norms_ramps_and_precision(self):
+    def test_norms_and_ramps_with_rb(self):
         """Bound diagonal speeds and acceleration in translation and rotation."""
         self.arm()
-        for rb, scale in ((False, 1.), (True, SETTINGS["precision_scale"])):
+        for rb in (False, True):
             keys = [9, 11, 13] + ([10] if rb else [])
             sticks = (1., 1., 1., 1.)
             self.sample([9])
@@ -62,11 +70,11 @@ class MappingTest(unittest.TestCase):
             self.assertAlmostEqual(math.hypot(*first[:3]), SETTINGS["linear_accel_m_s2"]*.02)
             self.assertAlmostEqual(math.hypot(*first[3:]), SETTINGS["angular_accel_rad_s2"]*.02)
             final = self.sample(keys, sticks, count=25)[1]
-            self.assertAlmostEqual(math.hypot(*final[:3]), scale*SETTINGS["linear_speed_m_s"])
-            self.assertAlmostEqual(math.hypot(*final[3:]), scale*SETTINGS["angular_speed_rad_s"])
+            self.assertAlmostEqual(math.hypot(*final[:3]), SETTINGS["linear_speed_m_s"])
+            self.assertAlmostEqual(math.hypot(*final[3:]), SETTINGS["angular_speed_rad_s"])
 
     def test_speed_selector(self):
-        """Scale both velocity norms, including precision, without changing the caps."""
+        """Scale both velocity norms, independently of RB."""
         for percent in (10, 50, 100):
             self.sample()
             self.pad.set_speed(percent, self.now)
@@ -75,7 +83,7 @@ class MappingTest(unittest.TestCase):
                 self.arm()
                 keys = [LB, 11] + ([RB] if rb else [])
                 values = self.sample(keys, (1., 1., 0., 0.), count=25)[1]
-                scale = percent/100 * (SETTINGS["precision_scale"] if rb else 1.)
+                scale = percent/100
                 self.assertAlmostEqual(math.hypot(*values[:3]), scale*SETTINGS["linear_speed_m_s"])
                 self.assertAlmostEqual(math.hypot(*values[3:]), scale*SETTINGS["angular_speed_rad_s"])
                 self.assertEqual(self.sample()[1], ZERO)
@@ -94,12 +102,13 @@ class MappingTest(unittest.TestCase):
         self.pad.set_speed(90, self.now)
         self.sample([LB], (0., 1., 0., 0.))
         self.pad.set_speed(80, self.now)
+        self.assertEqual(self.pad.speed_percent, 40)
         self.sample([], (0., .5, 0., 0.))
         self.pad.set_speed(70, self.now)
         self.sample(inhibit="FOCUS WINDOW")
         self.pad.set_speed(60, self.now)
         self.sample()
-        self.assertEqual(self.pad.speed_percent, 40)
+        self.assertEqual(self.pad.speed_percent, 70)
 
     def test_trigger_steps(self):
         """Require a fresh release and a single distinct pull for each speed change."""
@@ -115,8 +124,9 @@ class MappingTest(unittest.TestCase):
         triggers(0., 0.)
         for left in (-.3, -.7, -1., -.5, -.9):
             triggers(left, 0.)
-        self.assertEqual(self.pad.speed_percent, 90)
+        self.assertEqual(self.pad.speed_percent, 100)
         triggers(0., 0.)
+        self.assertEqual(self.pad.speed_percent, 90)
         triggers(1., 1.)
         triggers(0., 1.)
         triggers(0., 0.)
@@ -127,14 +137,16 @@ class MappingTest(unittest.TestCase):
         self.assertEqual(self.pad.speed_percent, 90)
         triggers(0., 0.)
         triggers(0., 1.)
+        triggers(0., 0.)
         self.assertEqual(self.pad.speed_percent, 100)
         for _ in range(11):
             triggers(0., 0.)
             triggers(1., 0.)
+        triggers(0., 0.)
         self.assertEqual(self.pad.speed_percent, 10)
 
     def test_trigger_roles(self):
-        """Keep a held trigger from crossing between speed and the gripper preview."""
+        """Let LB consume a held trigger without also changing the arm speed."""
         def pull(keys, left, right):
             """Return the intent of one SDL sample with both sticks centered."""
             self.now += .02
@@ -143,21 +155,17 @@ class MappingTest(unittest.TestCase):
             return self.pad.gripper_intent
 
         self.sample()
-        self.assertEqual(pull([], .8, 0.), "idle")
-        self.assertEqual(self.pad.speed_percent, 90)
-        self.assertEqual(pull([LB], .8, 0.), "idle")
-        self.sample([LB])
-        self.assertEqual(pull([LB], .8, 0.), "open")
+        self.pad.set_speed(50, self.now)
+        for lt, rt, action in ((.8, 0., "open"), (0., .8, "close")):
+            self.assertEqual(pull([], lt, rt), "idle")
+            self.assertEqual(pull([LB], lt, rt), action)
+            self.assertEqual(pull([], lt, rt), "idle")
+            self.assertEqual(pull([LB, RB], lt, rt), action)
+            self.assertEqual(pull([], lt, rt), "idle")
+            self.sample()
+            self.assertEqual(self.pad.speed_percent, 50)
         self.assertEqual(pull([LB], .8, .8), "idle")
-        self.assertEqual(pull([LB], 0., .8), "idle")
-        self.sample([LB])
-        self.assertEqual(pull([LB, RB], 0., .8), "close")
-        self.assertEqual(pull([], 0., .8), "idle")
-        self.assertEqual(self.pad.speed_percent, 90)
-        self.sample()
-        self.assertEqual(pull([], 0., .8), "idle")
-        self.assertEqual(self.pad.speed_percent, 100)
-        self.arm()
+        self.assertEqual(pull([LB], 0., .8), "close")
         self.assertEqual(pull([LB], .8, 0.), "open")
         self.pad.tick(self.now + .3)
         self.assertEqual(self.pad.gripper_intent, "idle")
@@ -188,7 +196,7 @@ class MappingTest(unittest.TestCase):
             self.sample(keys)
             self.sample([MENU, Y])
             self.assertEqual(self.pad.reference, "BASE")
-        for axes, stationary in ((ZERO, False), (ZERO[:5]+(.9,), True), ((.8,)+ZERO[1:], True)):
+        for axes, stationary in ((ZERO, False), (ZERO[:5]+(.9,), True)):
             self.sample()
             self.now += .02
             self.pad.receive(axes, [int(i in (MENU, Y)) for i in range(15)], self.now,
@@ -197,29 +205,29 @@ class MappingTest(unittest.TestCase):
             self.assertEqual(self.pad.reference, "BASE")
 
     def test_startup_release_and_interlock(self):
-        """Require neutral and a new press after startup, release or lost feedback."""
-        off_center = (0., 1., 0., 0.)
-        self.assertEqual(self.sample([9]), ("RELEASE LB", ZERO))
-        self.sample()
-        self.assertEqual(self.sample([9], off_center)[1], ZERO)
-        self.assertEqual(self.sample([9])[1], ZERO)
-        self.arm()
-        self.assertNotEqual(self.sample([9], off_center)[1], ZERO)
-        self.assertEqual(self.sample([], off_center)[1], ZERO)
-        self.arm()
-        self.assertEqual(self.sample([9], off_center, "NO FEEDBACK")[1], ZERO)
-        self.assertEqual(self.sample([9], off_center)[1], ZERO)
+        """Require a fresh LB press after startup and faults, regardless of stick position."""
+        stick = (0., 1., 0., 0.)
+        self.assertEqual(self.sample([LB], stick), ("RELEASE LB", ZERO))
+        for _ in range(2):
+            self.assertEqual(self.sample([], stick)[1], ZERO)
+            self.assertGreater(self.sample([LB], stick)[1][1], 0.)
+        self.assertEqual(self.sample([LB], stick, "NO FEEDBACK")[1], ZERO)
+        self.assertEqual(self.sample([LB], stick)[1], ZERO)
+        self.sample([], stick)
+        self.assertGreater(self.sample([LB], stick)[1][1], 0.)
 
-    def test_center_after_stop(self):
-        """Retain precision and LB but ignore direction until a new neutral sample."""
-        self.arm()
-        self.sample([LB, RB, 14])
-        self.sample([LB, RB])
-        self.pad.center_after = self.now + .03
-        self.assertEqual(self.sample([LB, RB]), ("STOPPING", ZERO))
-        self.assertEqual(self.sample([LB, RB, 14]), ("CENTER STICKS", ZERO))
-        self.assertEqual(self.sample([LB, RB]), ("PRECISION", ZERO))
-        self.assertLess(self.sample([LB, RB, 14])[1][4], 0.)
+    def test_direction_before_lb(self):
+        """Accept a held D-pad direction and RB on LB press."""
+        self.assertEqual(self.sample([RB, 14])[1], ZERO)
+        self.assertGreater(self.sample([LB, RB, 14])[1][3], 0.)
+        self.assertEqual(self.sample([LB, RB]), ("ENABLED", ZERO))
+        self.assertGreater(self.sample([LB, RB, 14])[1][3], 0.)
+
+    def test_switch_with_stick(self):
+        """Switch axes while the arm is idle even with deflected sticks."""
+        self.sample([], (.8, 0., 0., 0.))
+        self.sample([MENU, Y], (.8, 0., 0., 0.))
+        self.assertEqual(self.pad.reference, "TOOL")
 
     def test_timeout(self):
         """Reject stale commands and reconnects with LB still down."""
@@ -240,14 +248,12 @@ class MappingTest(unittest.TestCase):
             self.pad.receive(axes, buttons, self.now)
             self.assertEqual(self.sample([9, 11])[1], ZERO)
 
-    def test_pause(self):
-        """Toggle pause only on rising edges and require rearming after resume."""
+    def test_view_does_not_toggle_pause(self):
+        """Leave manual motion available after releasing View."""
         self.arm()
-        self.assertEqual(self.sample([4, 9], count=12), ("PAUSED", ZERO))
-        self.assertEqual(self.sample([9, 13]), ("PAUSED", ZERO))
-        self.sample([4, 9])
-        self.assertEqual(self.sample([9, 13]), ("RELEASE LB", ZERO))
-        self.arm()
+        self.assertEqual(self.sample([4], count=12), ("RELEASE LB", ZERO))
+        self.assertEqual(self.sample(), ("READY", ZERO))
+        self.assertEqual(self.sample([LB, 13])[0], "ENABLED")
 
     def test_menu(self):
         """Require a deliberate neutral hold and release before another reset."""
@@ -290,7 +296,7 @@ class MappingTest(unittest.TestCase):
 
     def test_invalid_parameters(self):
         """Reject unsafe arithmetic before a command can be generated."""
-        for name, value in (("deadzone", 1.), ("precision_scale", 2.),
+        for name, value in (("deadzone", 1.),
                             ("linear_speed_m_s", -1.), ("input_timeout_s", math.inf)):
             with self.assertRaises(ValueError):
                 Teleop({**SETTINGS, name: value})
@@ -316,11 +322,11 @@ class GamepadActionsTest(unittest.TestCase):
         return events
 
     def test_operator_request(self):
-        """Require 1.5 seconds of actual chord samples and release after consumption."""
+        """Require 0.5 seconds of actual chord samples and release after consumption."""
         for face, action in ((A, ENABLE), (X, REQUEST)):
             self.send()
             self.send(MENU, count=30)
-            self.send(MENU, face, count=75)
+            self.send(MENU, face, count=25)
             self.assertEqual(self.keys.hold, action)
             self.assertFalse(self.keys.done)
             self.send(MENU, face, count=2)
@@ -342,13 +348,21 @@ class GamepadActionsTest(unittest.TestCase):
         self.assertEqual(self.keys.hold, ENABLE)
         self.assertTrue(self.keys.done)
 
+    def test_shortcuts_with_stick_deflection(self):
+        """Allow both sticks to move throughout an exclusive Menu chord."""
+        for button, action in ((L3, CLEAR), (X, REQUEST), (A, ENABLE)):
+            self.send(axes=(.9, -.7, .2, .5, 0., 0.))
+            self.send(MENU, button, axes=(-.6, .2, .5, -.4, 0., 0.), count=30)
+            self.assertEqual(self.keys.hold, action)
+            self.assertTrue(self.keys.done)
+
     def test_alarm_chord(self):
-        """Require two seconds of neutral Menu and L3 without any competing action."""
+        """Require 0.5 seconds of neutral Menu and L3 without any competing action."""
         self.send(MENU, L3, count=110)
         self.assertIsNone(self.keys.hold)
         self.send()
         self.send(MENU)
-        self.assertEqual(self.send(MENU, L3, count=100), [])
+        self.assertEqual(self.send(MENU, L3, count=25), [])
         self.assertEqual(self.keys.hold, CLEAR)
         self.assertFalse(self.keys.done)
         self.send(MENU, L3, count=2)
@@ -363,7 +377,8 @@ class GamepadActionsTest(unittest.TestCase):
         self.assertIsNone(self.keys.hold)
         for extra in (LB, RB, B, X, Y, R3, 11):
             self.send()
-            self.send(MENU, A, count=60)
+            self.send(MENU, A, count=20)
+            self.assertFalse(self.keys.done)
             self.send(MENU, A, extra)
             self.send(MENU, A, count=100)
             self.assertIsNone(self.keys.hold)
@@ -377,7 +392,8 @@ class GamepadActionsTest(unittest.TestCase):
         """Require neutral after stale input, drift, release, lost focus or malformed data."""
         for condition in ("gap", "unfocused", "release", "drift", "bad"):
             self.send()
-            self.send(MENU, X, count=50)
+            self.send(MENU, X, count=20)
+            self.assertFalse(self.keys.done)
             if condition == "gap":
                 self.now += .2
             elif condition == "unfocused":

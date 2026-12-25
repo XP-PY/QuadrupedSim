@@ -10,13 +10,58 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from visual_grasping.evaluation.fixtures import SUITES, case_id, load_suite, read_cases
+from visual_grasping.evaluation import matrix
 from visual_grasping.evaluation.metrics import diagnostics, mask_metrics, pose_error, wilson
 from visual_grasping.evaluation.pick_place import configure, reset_poses
-from visual_grasping.evaluation.protocol import apply_prompt_profile, load_protocol, session_prompt
-from visual_grasping.evaluation.reporting import module_dashboard, paired, publish
+from visual_grasping.evaluation.protocol import apply_prompt_profile, layout_fingerprint, load_protocol, session_prompt
+from visual_grasping.evaluation.reporting import module_dashboard, paired, publish, strategy_pairs
 
 
-@pytest.mark.parametrize("name,count", [("paired_v1", 28), ("variation_v1", 240), ("pick_place_open_v1", 8)])
+def test_preset_tracker_preserves_scene_identity(tmp_path, monkeypatch):
+    """Changing the CAD tracker must leave the fixture and the online route untouched."""
+    scene = tmp_path / "scene.xml"
+    scene.write_text("<mujoco/>", encoding="utf-8")
+
+    def scene_path(spec, layout):
+        """Use an asset-free file when hashing the fixed test scene."""
+        return scene
+
+    monkeypatch.setattr(matrix, "scene_path", scene_path)
+    spec = {"layouts": {"table": {"box": {"query": {"text": "box"}}}}}
+    layouts = {"table": [{"box": [0.4, 0, 0]}]}
+    suite = dict(routes=["preset", "point2pose"], camera_model="gemini305", strategies=["ik_interp_mpc"])
+    sets = {"sample": (spec, layouts)}
+    default, online = matrix.schedule(suite, sets)
+    for tracker in ("foundationpose", "m3t"):
+        preset, unchanged = matrix.schedule(dict(suite, preset_tracker=tracker), sets)
+        assert preset == dict(default, tracker=tracker)
+        assert unchanged == online
+    fixed, = matrix.schedule(dict(suite, routes=["preset"], fixed_target=True), sets)
+    assert fixed == dict(default, fixed_target=True)
+
+
+def test_approach_pairs_keep_missing_trials_separate():
+    """Compare controllers within one route without turning missing results into losses."""
+    strategies = load_suite("preset_control_v1")["strategies"]
+    assert strategies == ["ik_interp_mpc", "mpc", "curobo_mpc"]
+    case = dict(scene="gso_tabletop", route="preset", case_id="a", target="dog",
+                layout="group_1", repeat=0, status="scored", outcome="success")
+    rows = [dict(case, strategy=name, lifted=True, success=(i == 0)) for i, name in enumerate(strategies)]
+    assert not strategy_pairs(rows[:1])
+    rows[2]["status"] = "unavailable"
+    pairs = strategy_pairs(rows + [dict(rows[0], route="point2pose")])
+    assert len(pairs) == 3
+    assert [p["lifted"] for p in pairs] == ["both", "unpaired", "unpaired"]
+    assert [p["success"] for p in pairs] == ["first_only", "unpaired", "unpaired"]
+    assert (pairs[0]["first_strategy"], pairs[0]["second_strategy"]) == tuple(strategies[:2])
+    assert strategy_pairs([dict(rows[0], strategy="legacy_mpc"), *rows[1:]]) == pairs
+    with pytest.raises(ValueError, match="Duplicate"):
+        strategy_pairs(rows + rows)
+
+
+@pytest.mark.parametrize("name,count", [
+    ("paired_v1", 28), ("preset_control_v1", 28), ("variation_v1", 240), ("pick_place_open_v1", 8),
+])
 def test_fixtures(name, count):
     """Keep frozen cases readable without downloaded meshes or a simulator."""
     suite = load_suite(name)
@@ -67,6 +112,27 @@ def test_prompt_profile_preserves_frozen_poses_and_other_cues():
         apply_prompt_profile(spec, "../wrist_v1")
 
 
+def test_tabletop_setback_preserves_placements():
+    """Shift nominal, jittered and frozen tabletop placements once and keep the same fixture file."""
+    suite = load_suite("paired_v1")
+    spec = load_protocol("gso_tabletop")
+    path = SUITES / suite["fixtures"]
+    configure(spec, "targeted", "random", suite["seed"])
+    original = dict(spec, base_setback_m=0.0)
+    shifted = dict(spec, base_setback_m=0.05)
+    assert layout_fingerprint(original, "group_1") != layout_fingerprint(shifted, "group_1")
+    frozen = read_cases(path, original, 1)["group_1"][0]
+    moved = read_cases(path, shifted, 1)["group_1"][0]
+    for name, pose in frozen.items():
+        np.testing.assert_allclose(np.subtract(moved[name], pose), [0.05, 0, 0], atol=1e-12)
+    for sampling in ("fixed", "jitter"):
+        configure(spec, "targeted", sampling, 42)
+        before = reset_poses(original, "group_1", 1, None)
+        after = reset_poses(shifted, "group_1", 1, None)
+        for name, pose in before.items():
+            np.testing.assert_allclose(np.subtract(after[name], pose), [0.05, 0, 0], atol=1e-12)
+
+
 def test_tabletop_sampling(tmp_path, monkeypatch):
     """Sample non-overlapping footprints without looking at masks or arm reach."""
     spec = load_protocol("gso_tabletop")
@@ -82,6 +148,7 @@ def test_tabletop_sampling(tmp_path, monkeypatch):
     assert layouts[0] != layouts[1]
     for row in layouts:
         limits = np.array(spec["evaluation"]["random_bounds_m"])
+        limits[:, 0] += spec.get("base_setback_m", 0.0)
         boxes = []
         for x, y, yaw in row.values():
             half = np.abs(Rotation.from_euler("z", yaw, degrees=True).as_matrix()[:2, :2]) @ [0.025, 0.035]

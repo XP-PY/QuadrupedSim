@@ -3,9 +3,11 @@
 from collections import Counter, defaultdict
 import csv
 from html import escape
+from itertools import combinations
 import json
 from statistics import median
 
+from ..configuration import DIRECT_STRATEGIES, MPC_STRATEGIES, canonical_strategy
 from .metrics import wilson
 from .scoring import aggregate
 
@@ -56,13 +58,15 @@ def summarize_job(rows):
                                   for r in valid)
     result["review_errors"] = sum("review_error" in r for r in valid)
     result["video_errors"] = sum("video_error" in r for r in valid)
-    for key in ("frames", "tracking_valid", "tracking_scored", "stale", "lost", "recovered", "replans"):
+    for key in ("frames", "tracking_valid", "tracking_scored", "stale", "lost", "recovered", "replans",
+                "mpc_commands", "direct_actions", "reselection_count"):
         result[key] = sum(r.get(key) or 0 for r in valid)
     keys = ("seconds", "selection_seconds", "seconds_registration", "seconds_generation",
-            "seconds_pick_planning", "seconds_approach", "seconds_grip", "seconds_lift",
+            "seconds_pick_planning", "seconds_approach", "seconds_servo", "seconds_grip", "seconds_lift",
             "seconds_transfer", "seconds_place", "mask_iou", "candidates", "planning_attempts",
             "foreground_rejections", "registration_mm", "registration_deg", "tracking_mm",
-            "tracking_deg", "tracking_latency_ms", "joint_path_rad")
+            "tracking_deg", "tracking_latency_ms", "joint_path_rad", "closure_tcp_mm", "closure_tcp_deg",
+            "replans", "reselection_count", "motion_duration_s")
     result["measurements"] = {key: measurements(valid, key) for key in keys}
     result["success_placement_mm"] = measurements([r for r in valid if r["success"]], "placement_mm")
     result["targets"] = {target: aggregate(items) for target, items in group(rows, "target").items()}
@@ -73,14 +77,15 @@ def paired(rows):
     """Pair unique case IDs within a strategy and scene, excluding missing attempts."""
     groups = defaultdict(dict)
     for row in rows:
-        key = (row["scene"], row["strategy"], row["case_id"])
+        key = (row["scene"], row["strategy"], row["case_id"], row.get("condition", "static"))
         if row["route"] in groups[key]:
             raise ValueError(f"Duplicate case for route {row['route']}.")
         groups[key][row["route"]] = row
     pairs = []
-    for (scene, strategy, case), routes in groups.items():
+    for (_, _, _, condition), routes in groups.items():
         sample = next(iter(routes.values()))
         pair = {k: sample[k] for k in ("scene", "strategy", "case_id", "target", "layout", "repeat")}
+        pair["condition"] = condition
         for route in ("preset", "point2pose"):
             row = routes.get(route, {})
             pair[route] = row["success"] if row.get("status") == "scored" else None
@@ -90,6 +95,50 @@ def paired(rows):
         else:
             pair["outcome"] = ("both" if b else "preset_only") if a else ("point2pose_only" if b else "neither")
         pairs.append(pair)
+    return pairs
+
+
+def strategy_pairs(rows):
+    """Compare lift and strict outcomes within each route on identical fixtures.
+
+    Single-strategy runs have no comparison. In a paired plan, missing scores
+    stay visible as unpaired trials and never become losses for a controller.
+    """
+    strategies = ("staged_closed_loop", "hybrid_servoing", "full_servoing", "visual_servoing",
+                  *MPC_STRATEGIES, *DIRECT_STRATEGIES)
+    present = defaultdict(set)
+    groups = defaultdict(dict)
+    for row in rows:
+        strategy = canonical_strategy(row["strategy"])
+        if strategy not in strategies:
+            continue
+        key = (row["scene"], row["route"], row.get("condition", "static"), row["case_id"])
+        present[key[:3]].add(strategy)
+        if strategy in groups[key]:
+            raise ValueError(f"Duplicate case for strategy {strategy}.")
+        groups[key][strategy] = row
+
+    pairs = []
+    for (scene, route, condition, _), trials in groups.items():
+        names = [s for s in strategies if s in present[scene, route, condition]]
+        for first, second in combinations(names, 2):
+            sample = next(iter(trials.values()))
+            pair = {k: sample[k] for k in ("scene", "route", "case_id", "target", "layout", "repeat")}
+            pair.update(condition=condition, first_strategy=first, second_strategy=second)
+            for side, name in (("first", first), ("second", second)):
+                row = trials.get(name, {})
+                pair[side + "_outcome"] = row.get("outcome", "missing_result")
+                for metric in ("lifted", "success"):
+                    pair[side + "_" + metric] = row[metric] if row.get("status") == "scored" else None
+            for metric in ("lifted", "success"):
+                a, b = pair["first_" + metric], pair["second_" + metric]
+                if a is None or b is None:
+                    pair[metric] = "unpaired"
+                elif a == b:
+                    pair[metric] = "both" if a else "neither"
+                else:
+                    pair[metric] = "first_only" if a else "second_only"
+            pairs.append(pair)
     return pairs
 
 
@@ -207,6 +256,84 @@ def planning_rows(output, rows):
     return segments
 
 
+def motion_pairs(rows):
+    """Match static to each moving condition without pooling controllers or scene layouts."""
+    groups = defaultdict(dict)
+    for row in rows:
+        key = (row["scene"], row["route"], row["strategy"], row["case_id"])
+        condition = row.get("condition", "static")
+        if condition in groups[key]:
+            raise ValueError(f"Duplicate motion condition {condition} for {key}.")
+        groups[key][condition] = row
+
+    pairs = []
+    for trials in groups.values():
+        if "static" not in trials:
+            continue
+        baseline = trials["static"]
+        for condition, motion in trials.items():
+            if condition == "static":
+                continue
+            valid = baseline["status"] == motion["status"] == "scored"
+            pair = {k: motion[k] for k in ("scene", "layout", "target", "repeat", "case_id", "route", "strategy")}
+            pair.update(condition=condition, paired=valid, motion_triggered=motion.get("motion_triggered"),
+                        motion_confirmed=motion.get("motion_confirmed"),
+                        motion_through_closure=motion.get("motion_through_closure"))
+            for label, row in (("static", baseline), ("motion", motion)):
+                for field in ("directory", "status", "outcome", "tracking_mm", "tracking_deg", "closure_tcp_mm",
+                              "closure_tcp_deg", "replans", "reselection_count", "seconds"):
+                    pair[f"{label}_{field}"] = row.get(field)
+                for field in ("lifted", "success"):
+                    pair[f"{label}_{field}"] = row[field] if row["status"] == "scored" else None
+            for metric, field in (("lift", "lifted"), ("strict", "success")):
+                pair[metric + "_regression"] = (baseline[field] and not motion[field]) if valid else None
+            pairs.append(pair)
+    return pairs
+
+
+def motion_summary(pairs):
+    """Compute absolute rate drops in percentage points using only matched, scored pairs."""
+    groups = defaultdict(list)
+    for pair in pairs:
+        groups[f"{pair['route']} / {pair['strategy']} / {pair['condition']}"].append(pair)
+    summary = {}
+    for label, trials in groups.items():
+        valid = [p for p in trials if p["paired"]]
+        n = len(valid)
+        scores = dict(paired=n, unpaired=len(trials) - n,
+                      not_triggered=sum(p["motion_triggered"] is False for p in valid),
+                      through_closure=sum(p["motion_through_closure"] is True for p in valid))
+        for metric, field in (("lift", "lifted"), ("strict", "success")):
+            static = sum(p["static_" + field] for p in valid)
+            moving = sum(p["motion_" + field] for p in valid)
+            regressions = [p for p in valid if p[metric + "_regression"]]
+            scores[metric] = dict(static=static, moving=moving, static_rate=static / n if n else None,
+                                  moving_rate=moving / n if n else None,
+                                  drop_pp=100 * (static - moving) / n if n else None,
+                                  regressions=len(regressions), gains=moving - static + len(regressions),
+                                  failures=dict(Counter(p["motion_outcome"] for p in regressions)))
+        summary[label] = scores
+    return summary
+
+
+def motion_dashboard(summary):
+    """Show paired denominators, net changes, and individual losses independently."""
+    cells = []
+    for name, scores in summary.items():
+        n = scores["paired"]
+        for metric in ("lift", "strict"):
+            stats = scores[metric]
+            drop = f"{stats['drop_pp']:+.1f}" if n else "—"
+            cells.append([escape(name), metric, ratio(stats["static"], n), ratio(stats["moving"], n),
+                          drop, stats["regressions"], stats["gains"], scores["unpaired"],
+                          scores["not_triggered"], scores["through_closure"]])
+    return ["<h2>Base motion</h2><p><a href='motion_pairs.csv'>Per-case results and regressions</a>. "
+            "Drop = static minus moving in percentage points. Both rates use the same scored pairs. "
+            "Pre-motion failures count toward task outcomes but cannot be attributed to sway.</p>",
+            table(["Route / controller / motion", "Metric", "Static", "Moving", "Drop (pp)", "Lost", "Gained",
+                   "Unpaired", "Never started", "Verified through closure"], [list(map(str, row)) for row in cells])]
+
+
 def dashboard(output, report, rows):
     """Render heatmaps, stage counts, timing profiles and links to individual trials."""
     names = list(report["jobs"])
@@ -230,7 +357,7 @@ def dashboard(output, report, rows):
         m = data["measurements"]
         timing = [label]
         for key in ("selection_seconds", "seconds_registration", "seconds_generation",
-                    "seconds_pick_planning", "seconds_approach", "seconds_grip", "seconds",):
+                    "seconds_pick_planning", "seconds_approach", "seconds_servo", "seconds_grip", "seconds",):
             item = m[key]
             timing.append(f"{item['median']:.3f} <small>({item['n']})</small>" if item["n"] else "—")
         times.append(timing)
@@ -242,10 +369,22 @@ def dashboard(output, report, rows):
             module.append(f"{item['median']:.2f} <small>({item['n']})</small>" if item["n"] else "—")
         modules.append(module)
     parts += ["<h2>Physical outcomes</h2>", table(["ID", "Job", "Available", "Lift", "Placed", "In bin",
-              "Strict", "95% Wilson", "Wrong lifts", "Disturbed"], top),
+              "Strict", "95% Wilson", "Wrong lifts", "Other objects moved"], top),
               "<p>Counts use available attempts. Wilson intervals are descriptive only. "
-              "Objects in the same scene share a layout. A dash indicates no observations.</p>",
-              "<h2>Paired decisions</h2>", table(["Scene / strategy", "Both", "Preset only", "Online only",
+              "Objects in the same scene share a layout. A dash indicates no observations.</p>"]
+    if report.get("motion_pairs"):
+        parts += motion_dashboard(report["motion_pairs"])
+    if report.get("strategy_pairs"):
+        decisions = ("both", "first_only", "second_only", "neither", "unpaired")
+        comparisons = [
+            [escape(key), metric, *(counts.get(k, 0) for k in decisions)]
+            for key, scores in report["strategy_pairs"].items()
+            for metric, counts in scores.items()
+        ]
+        parts += ["<h2>Closed-loop strategies</h2><p><a href='strategy_pairs.csv'>Per-case comparison</a></p>",
+                  table(["Scene / route / first vs second", "Metric", "Both", "First only", "Second only", "Neither", "Unpaired"],
+                        comparisons)]
+    parts += ["<h2>Paired routes</h2>", table(["Scene / strategy", "Both", "Preset only", "Online only",
               "Neither", "Unpaired"], [[escape(k), *(v.get(t, 0) for t in ("both", "preset_only",
               "point2pose_only", "neither", "unpaired"))] for k, v in report["pairs"].items()]),
               "<h2>Module diagnostics</h2>", table(["Job", "IoU ≥ 0.5", "Candidates", "Plan", "Reg. mm",
@@ -253,7 +392,7 @@ def dashboard(output, report, rows):
               "<p>Pose and timing cells give the median and sample count. Tracking uses relative motion. "
               "Registration measures the absolute object pose.</p>",
               "<h2>Stage time · seconds</h2>", table(["Job", "Selection", "Registration", "Generation",
-              "Planning", "Approach", "Grip", "Total"], times),
+              "Planning", "Approach", "Servo", "Grip", "Total"], times),
               "<h2>Failure stages</h2>", table(["Job", "Last stage", "Count / available"], failures)]
     for scene, trials in group(rows, "scene").items():
         jobs = list(group(trials, "job"))
@@ -287,12 +426,32 @@ def publish(output, name, rows):
     """Write paired outcomes, machine-readable measures and the offline report."""
     pairs = paired(rows)
     counts = defaultdict(Counter)
+    moving = any(pair["condition"] != "static" for pair in pairs)
     for pair in pairs:
-        counts[f"{pair['scene']} / {pair['strategy']}"][pair["outcome"]] += 1
+        key = f"{pair['scene']} / {pair['strategy']}"
+        if moving:
+            key += " / " + pair["condition"]
+        counts[key][pair["outcome"]] += 1
     report = {"suite": name, "jobs": {k: summarize_job(v) for k, v in group(rows, "job").items()},
               "pairs": counts}
     write_rows(output / "attempts.csv", rows)
     write_rows(output / "pairs.csv", pairs)
+    motions = motion_pairs(rows)
+    if motions:
+        write_rows(output / "motion_pairs.csv", motions)
+        report["motion_pairs"] = motion_summary(motions)
+    comparisons = strategy_pairs(rows)
+    if comparisons:
+        write_rows(output / "strategy_pairs.csv", comparisons)
+        summary = {}
+        for pair in comparisons:
+            key = f"{pair['scene']} / {pair['route']} / {pair['first_strategy']} vs {pair['second_strategy']}"
+            if moving:
+                key += " / " + pair["condition"]
+            scores = summary.setdefault(key, {"lifted": Counter(), "success": Counter()})
+            for metric in scores:
+                scores[metric][pair[metric]] += 1
+        report["strategy_pairs"] = summary
     requests = planning_rows(output, rows)
     report["planning_requests"] = len(requests)
     if requests:

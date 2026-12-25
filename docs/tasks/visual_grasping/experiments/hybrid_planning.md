@@ -85,7 +85,7 @@
 
 ## 复现
 
-按[上轮的场景准备](raised_wrist.md#复现)准备六个布局。按[独立仿真工作区的设置](preset_reselect5.md#复现)准备周向抓法库和 SAM 3 服务。夹爪停滞阈值只在评测安装副本中改为 0.12 rad/s，项目默认仍为 0.010 rad/s。检查 [tabletop.yaml](../../../../src/visual_grasping/config/tabletop.yaml) 中以下字段，保留其余设置。
+按[上轮的场景准备](raised_wrist.md#复现)准备六个布局。按[独立仿真工作区的设置](preset_reselect5.md#复现)准备周向抓法库和 SAM 3 服务。夹爪停滞阈值只在评测安装副本中改为 0.12 rad/s，当时项目默认值为 0.010 rad/s。检查 [tabletop.yaml](../../../../src/visual_grasping/config/tabletop.yaml) 中以下字段，保留其余设置。
 
 ```yaml
 moveit:

@@ -122,6 +122,10 @@ if [[ "$choice" != foundationpose ]]; then
     fetch_source google-deepmind/tapnet ceedd60bb9f6c9f7c74796e4445aff6c6ddf7c9b
     fetch_source cvg/LightGlue 5a650c444718caffc2669dc0094cde908f42dd73
     prepare_env point2pose 3.11 numpy==2.1.3
+    fetch_source NVlabs/nvdiffrast 253ac4fcea7de5f396371124af597e6cc957bfae
+    if ! python -c 'import torch, _nvdiffrast_c' 2>/dev/null; then
+        uv pip install --python "$root/point2pose/bin/python" --no-deps --no-build-isolation ./nvdiffrast
+    fi
     uv pip install --python "$root/point2pose/bin/python" numpy==2.1.3 scipy==1.15.2 \
         trimesh==4.6.9 einops hydra-core omegaconf==2.3.0 numba==0.61.2 matplotlib==3.10.0 \
         gtsam==4.3a0 imageio==2.37.0 imageio-ffmpeg==0.6.0 kornia==0.8.3 absl-py \

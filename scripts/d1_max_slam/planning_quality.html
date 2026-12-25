@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>D1 Max · 楼梯间纯规划评测</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f1f4f7;color:#172f40;font:14px/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1200px;margin:auto;padding:24px 18px}
+h1,h2,p{margin:0}h1{font-size:23px;letter-spacing:.02em}h2{font-size:17px}
+header,nav,.row,.tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+header,.row{justify-content:space-between}header{margin-bottom:15px}
+nav{margin:16px 0 12px}button,select,a{font:inherit;color:inherit}
+button,select{border:1px solid #c7d4df;border-radius:7px;padding:6px 12px;background:white;cursor:pointer}
+button:hover{background:#e5eef4}button.active{background:#17445b;color:white;border-color:#17445b}
+section{background:white;border:1px solid #dce4eb;border-radius:13px;padding:16px;margin-bottom:12px}
+.muted,small{color:#566c7d;font-size:13px}small{display:block;margin-top:7px}
+table{border-collapse:collapse;width:100%;white-space:nowrap}th,td{text-align:right;border-bottom:1px solid #e6edf1;padding:7px 10px}
+th{font-size:12px;color:#516676;font-weight:550}td:first-child,th:first-child{text-align:left}
+tbody tr:last-child td{border:0}td:first-child{font-weight:650}
+.scroll{overflow:auto;margin:6px 0}
+canvas{display:block;width:100%;height:365px;touch-action:none;cursor:grab;background:#f7fafc;border-radius:10px}
+#chart{height:155px;cursor:crosshair;margin:8px 0}#scrub{flex:1;accent-color:#17445b}
+.bad{color:#b3344e;font-weight:600}.ok{color:#007e6b}
+#legend{display:flex;flex-wrap:wrap;gap:14px}#legend label{font-weight:650}
+#reason{margin:8px 0;color:#93421a}#overview{font-size:14px;color:#375a72}
+a{color:#135d87;text-decoration:none}
+@media(max-width:650px){main{padding:12px 8px}section{padding:10px}canvas{height:280px}button,select{padding:6px}select{max-width:100%}h1{font-size:20px}}
+</style>
+<main>
+<header><div><h1>D1 Max · 楼梯间纯规划评测</h1>
+<p class="muted">MVSim / stairwell / dog_floors　·　机身几何检查，未接入跟踪控制</p></div>
+<div class="tools"><a href="summary.json">汇总 JSON</a> · <a href="queries.csv">查询 CSV</a> · <a href="samples.csv">采样 CSV</a></div></header>
+<nav id="tabs"></nav>
+<section>
+<div class="row"><h2 id="coverage"></h2><span id="overview"></span></div>
+<div class="scroll" id="stats"></div>
+<p id="explanation" class="muted"></p>
+</section>
+<section>
+<div class="row"><div class="tools"><button id="prev" aria-label="上一条">←</button><select aria-label="查询" id="query"></select>
+<button id="next" aria-label="下一条">→</button></div>
+<div class="tools"><button id="iso">三维</button><button id="top">俯视</button><button id="side">侧视</button><button id="end">正视</button></div></div>
+<p id="reason"></p>
+<div class="row" style="margin:10px 0"><div id="legend"></div>
+<span class="muted"><b class="bad">红色圆点</b> 机身穿入　·　拖动旋转，滚轮缩放</span></div>
+<canvas id="world" aria-label="选中路径和楼梯几何模型"></canvas>
+<div class="row" style="margin-top:8px">
+<label for="scrub">各自弧长</label><input id="scrub" type="range" min="0" max="1000" value="260"><span id="ratio"></span>
+<select id="metric" aria-label="剖面指标"><option value="6">离地高度偏差 / m</option><option value="8">障碍净空 / m</option>
+<option value="7">机身穿入深度 / m</option><option value="3">地图高度 Z / m</option></select></div>
+<canvas id="chart" aria-label="沿路径的高度偏差、净空或穿入深度"></canvas>
+<p id="probe" class="muted"></p>
+<div class="scroll" id="details"></div>
+<small id="detailnote"></small>
+</section>
+<section><h2>怎么看</h2>
+<small id="method"></small>
+<small>图中灰色部分仅画出踏步、平台和中间隔墙，碰撞计算使用完整场景。彩色线框为选中位置的机身碰撞盒。横轴是各条曲线自身的弧长百分比，同一百分比可能对应不同空间位置。曲线按采样点连接，未做二次平滑。</small>
+<small>障碍净空指到非支撑物的距离。机身碰撞还包括楼板和台阶，因此净空为正也可能碰到台阶。几何通过要求无机身穿入、支撑连续、离地高度偏差不超过阈值。该结果不能说明四足可落脚或机器人能实际通过。</small>
+</section>
+</main>
+<script id="payload" type="application/json">__PLANNING_DATA__</script>
+<script>
+'use strict';
+const D=JSON.parse(document.getElementById('payload').textContent), $=id=>document.getElementById(id);
+const [left,right]=D.names, pal={pct:'#2559c4',[left]:'#008476',[right]:'#ca640a'};
+const labels={['pair_'+right]:'PCT 与 '+right,['pair_'+left]:'PCT 与 '+left,common:'三方同段',full:'完整路径与首条预览'};
+const reasons={missing:'没有输出',short:'投影进度不足',short_common:'共同进度不足',retreat:'投影回退',jump:'投影跳段或歧义',offset:'裁剪端点偏离过大',backwards:'净回退'};
+const fmt=(v,d=3)=>v==null?'—':v.toFixed(d), title=n=>n==='pct'?'PCT':n;
+const node=(tag,content)=>{const e=document.createElement(tag);e.textContent=content;return e};
+const S=D.settings, meta=S.inputs;
+let label,idx,shown,raw,visible={},azimuth=-0.52,elevation=.46,zoom=1,drag;
+function table(id,head,rows){
+ const table=node('table',''),header=table.createTHead().insertRow(),body=table.createTBody();
+ head.forEach(h=>header.append(node('th',h)));
+ for(const [name,...values] of rows){
+   const tr=body.insertRow(),cell=tr.insertCell();cell.textContent=title(name);cell.style.color=pal[name];
+   for(const v of values){let td=tr.insertCell();td.textContent=v;if(td.cellIndex===1&&id==='details')td.className=v==='通过'?'ok':'bad'}
+ }
+ $(id).replaceChildren(table);
+}
+function describe(){
+ const block=D.summary[label], all=label==='full';
+ $('coverage').textContent=(all?'三方都有输出 ':'可同段比较 ')+block.complete+' / '+D.cases.length;
+ $('overview').textContent='按查询等权统计　·　连续数值为中位数';
+ table('stats',['规划器','输出','机身碰撞','其中地形','其他障碍','几何通过','长度 m','平均曲率 1/m','最小净空 m','高度 MAE m'],
+ Object.entries(block.planners).map(([n,s])=>{
+   const c=s.counts,m=s.medians;
+   return [n,s.outputs,c.base_hit??0,c.terrain_hit??0,c.obstacle_hit??0,c.geometric_pass??0,fmt(m.length_m,2),fmt(m.mean_curvature),fmt(m.min_clearance_m),fmt(m.height_mae_m)];
+ }));
+ const c=block.planners.pct.counts;
+ $('explanation').textContent=(all?'PCT 整条路径满足起终点、楼层和几何要求 '+(c.global_pass??0)+' 次。局部首条预览长度不同，不能直接按总数判断优劣。':
+ '仅统计共同 PCT 弧长 ≥ '+S.min_progress_m+' m 且投影可靠的查询。未配对项仍可在下方查看。')+' 地形与其他障碍可能同时碰撞。';
+ for(const b of $('tabs').children)b.classList.toggle('active',b.dataset.key===label);
+ $('query').replaceChildren(...D.cases.map((c,i)=>new Option((i+1)+'. '+c.run+' / '+c.query+(c.windows[label].issues.length?'　· 未配齐':''),i)));
+}
+function choose(i){
+ idx=(i+D.cases.length)%D.cases.length;
+ $('query').value=idx;
+ const c=D.cases[idx],w=c.windows[label];
+ raw=!Object.keys(w.rows).length;
+ shown=(raw?c.windows.full:w).rows;
+ $('reason').textContent=(raw?'无法配对，下面显示完整输出。':'')+w.issues.map(v=>{let a=v.split(':'),k=a.pop();return [...a,reasons[k]||k].join(' ')}).join('　');
+ const entries=Object.entries(shown);
+ $('legend').replaceChildren(...entries.map(([n])=>{
+   const label=node('label',title(n)),box=document.createElement('input');box.type='checkbox';box.checked=visible[n]!==false;
+   box.onchange=()=>{visible[n]=box.checked;draw()};label.prepend(box);label.style.color=pal[n];return label;
+ }));
+ table('details',['当前查询','几何检查','长度 m','平均曲率 1/m','峰值曲率 1/m','最小净空 m','高度 MAE m','最大穿入 m','首次碰撞位置 m'],
+ entries.map(([n,r])=>{
+   const v=r.values;
+   const issues=[!v.continuous&&'支撑中断',!v.height_ok&&'高度超差',v.terrain_hit&&'碰地形',v.obstacle_hit&&'碰障碍'].filter(Boolean);
+   return [n,issues.join('、')||'通过',fmt(v.length_m),fmt(v.mean_curvature),fmt(v.peak_curvature),fmt(v.min_clearance_m),fmt(v.height_mae_m),fmt(v.penetration_m),fmt(v.first_hit_m)];
+ }));
+ const v=shown.pct?.values;
+ $('detailnote').textContent=!v?'没有 PCT 输出':(raw||label==='full'?'PCT 整条路径　端点'+(v.endpoints?'符合':'超差')+'，楼层与台阶'+(v.connected?'连续':'不连续'):'本次比较对应 PCT 原路径弧长 '+fmt(v.start_m)+' 至 '+fmt(v.stop_m)+' m。');
+ zoom=1;draw();
+ history.replaceState(null,'','#'+[label,c.run,c.query].map(encodeURIComponent).join('/'));
+}
+function selectTab(key,i){
+ label=key;describe();
+ const first=D.cases.findIndex(c=>c.query==='up12b'&&!c.windows[label].issues.length);
+ choose(i??(first>=0?first:0));
+}
+function canvas(id){
+ const e=$(id),w=e.clientWidth,h=e.clientHeight,r=window.devicePixelRatio||1;
+ if(e.width!==Math.round(w*r)||e.height!==Math.round(h*r)){e.width=Math.round(w*r);e.height=Math.round(h*r)}
+ const ctx=e.getContext('2d');ctx.setTransform(r,0,0,r,0,0);ctx.clearRect(0,0,w,h);ctx.lineJoin='round';ctx.lineCap='round';return [ctx,w,h];
+}
+function poly(ctx,pts,color,width=1,fill=null){
+ if(!pts.length)return;
+ ctx.beginPath();ctx.moveTo(...pts[0]);for(let i=1;i<pts.length;i++)ctx.lineTo(...pts[i]);
+ if(fill){ctx.closePath();ctx.fillStyle=fill;ctx.fill()}
+ ctx.strokeStyle=color;ctx.lineWidth=width;ctx.stroke();
+}
+function dot(ctx,xy,color,r){ctx.fillStyle=color;ctx.beginPath();ctx.arc(...xy,r,0,2*Math.PI);ctx.fill()}
+function drawWorld(entries,ratio){
+ const [ctx,w,h]=canvas('world'),ca=Math.cos(azimuth),sa=Math.sin(azimuth),ce=Math.cos(elevation),se=Math.sin(elevation);
+ const project=([x,y,z])=>[ca*x-sa*y,-ce*z+se*(sa*x+ca*y)];
+ const tracks=entries.map(([n,r])=>[n,r.trace.map(p=>project(p.slice(1,4)))]);
+ if(!tracks.length)return;
+ let x1=Infinity,y1=Infinity,x2=-Infinity,y2=-Infinity;
+ for(const [,pts] of tracks)for(const [x,y] of pts){x1=Math.min(x1,x);x2=Math.max(x2,x);y1=Math.min(y1,y);y2=Math.max(y2,y)}
+ const scale=zoom*Math.min(w/(x2-x1+1.8),h/(y2-y1+2.0));
+ const pixel=([x,y])=>[(x-(x1+x2)/2)*scale+w/2,(y-(y1+y2)/2-.19)*scale+h/2];
+ const screen=p=>pixel(project(p));
+ function box(shape,color,fill,transform=p=>p){
+   const [x,y,z,a,b,c]=shape;
+   const levels=[-1,1].map(k=>[[-1,-1],[1,-1],[1,1],[-1,1]].map(([u,v])=>screen(transform([x+u*a,y+v*b,z+k*c]))));
+   for(const face of levels)poly(ctx,[...face,face[0]],color,fill?1:1.7,fill);
+   for(let j=0;j<4;j++)poly(ctx,[levels[0][j],levels[1][j]],color,fill?1:1.7);
+ }
+ const zs=entries.flatMap(([,r])=>r.trace.map(p=>p[3]));
+ const zMin=Math.min(...zs),zMax=Math.max(...zs);
+ for(const b of D.boxes){
+   if(b[2]-b[5]>zMax+.4||b[2]+b[5]<zMin-1.2)continue;
+   box(b,b[6]?'#62788f70':'#68849955',b[6]?'#6d81981a':'#76a1bf12');
+ }
+ for(const [n,points] of tracks){
+   const pts=points.map(pixel),trace=shown[n].trace;
+   ctx.setLineDash(n==='pct'?[8,4]:[]);poly(ctx,pts,pal[n],2.8);ctx.setLineDash([]);
+   for(let i=0;i<pts.length;i++)if(trace[i][7]>0)dot(ctx,pts[i],'#d42446',2.6);
+   dot(ctx,pts[0],pal[n],4);dot(ctx,pts.at(-1),pal[n],4);dot(ctx,pts.at(-1),'white',2.4);
+   const p=trace[Math.round(ratio*(trace.length-1))],[x,y,z,q]=p.slice(11);
+   box(D.body,p[7]>0?'#d42446':pal[n],null,([a,b,c])=>[
+    p[1]+(1-2*(y*y+z*z))*a+2*(x*y-z*q)*b+2*(x*z+y*q)*c,
+    p[2]+2*(x*y+z*q)*a+(1-2*(x*x+z*z))*b+2*(y*z-x*q)*c,
+    p[3]+2*(x*z-y*q)*a+2*(y*z+x*q)*b+(1-2*(x*x+y*y))*c]);
+   dot(ctx,screen(p.slice(1,4)),pal[n],4);
+ }
+ const ref=[.1,.2,.5,1,2,5,10].filter(x=>x*scale<100).pop()||.05;
+ ctx.fillStyle='#375a72';ctx.font='12px system-ui';ctx.fillText(ref+' m',18,h-22);
+ poly(ctx,[[18,h-16],[18+scale*ref,h-16]],'#375a72',2);
+}
+function drawChart(entries,ratio){
+ const [ctx,w,h]=canvas('chart'),key=Number($('metric').value);
+ const samples=entries.flatMap(([,r])=>r.trace.map(p=>p[key])).filter(v=>v!=null);
+ let lo=Math.min(key===6?-.35:0,...samples),hi=Math.max(key===6?.35:.02,...samples);
+ if(key===3&&samples.length)lo=Math.min(...samples)-.08;
+ const x=t=>48+t*(w-68),y=v=>12+(hi-v)/(hi-lo)*(h-41);
+ ctx.font='12px system-ui';ctx.fillStyle='#516676';
+ for(let i=0;i<=4;i++){
+   let v=lo+(hi-lo)*i/4;
+   poly(ctx,[[x(0),y(v)],[x(1),y(v)]],'#d7e1eb');
+   ctx.fillText(fmt(v,2),6,y(v)+4);ctx.fillText(i*25+'%',x(i/4)-10,h-8);
+ }
+ if(key===6){
+   for(let v of [-S.height_band_m,S.height_band_m]){
+     ctx.setLineDash([5,5]);poly(ctx,[[x(0),y(v)],[x(1),y(v)]],'#c84656');ctx.setLineDash([]);
+   }
+ }
+ const probe=[];
+ for(const [n,{trace}] of entries){
+   let pts=[];
+   trace.forEach((p,i)=>{
+     if(p[key]==null){poly(ctx,pts,pal[n],2);pts=[]}
+     else pts.push([x(i/(trace.length-1)),y(p[key])]);
+   });
+   poly(ctx,pts,pal[n],2);
+   const p=trace[Math.round(ratio*(trace.length-1))];
+   if(p[key]!=null)dot(ctx,[x(ratio),y(p[key])],pal[n],4);
+   probe.push(title(n)+'　弧长 '+fmt(p[0],2)+' m · 读数 '+fmt(p[key])+' m'+(p[9]>0?' · 地形碰撞':'')+(p[10]>0?' · 障碍碰撞':''));
+ }
+ poly(ctx,[[x(ratio),y(lo)],[x(ratio),y(hi)]],'#516676');
+ $('probe').textContent=probe.join('　　 ');
+}
+function draw(){
+ const ratio=$('scrub').value/1000, entries=Object.entries(shown).filter(([n])=>visible[n]!==false);
+ $('ratio').textContent=(100*ratio).toFixed(1)+'%';
+ drawWorld(entries,ratio);drawChart(entries,ratio);
+}
+for(const [key,text] of Object.entries(labels)){
+ const b=node('button',text);b.onclick=()=>selectTab(key,idx);b.dataset.key=key;$('tabs').append(b);
+}
+$('query').onchange=e=>choose(Number(e.target.value));
+$('prev').onclick=()=>choose(idx-1);$('next').onclick=()=>choose(idx+1);
+$('scrub').oninput=draw;$('metric').onchange=draw;window.onresize=draw;
+for(const [k,a,b] of [['iso',-.52,.46],['top',0,Math.PI/2],['side',0,0],['end',Math.PI/2,0]]){
+ $(k).onclick=()=>{azimuth=a;elevation=b;zoom=1;draw()};
+}
+const world=$('world');
+world.onpointerdown=e=>{world.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY,azimuth,elevation]};
+world.onlostpointercapture=()=>{drag=null};
+world.onpointermove=e=>{
+ if(!drag)return;
+ azimuth=drag[2]+(e.clientX-drag[0])*.009;
+ elevation=Math.max(-1.57,Math.min(1.57,drag[3]+(e.clientY-drag[1])*.009));
+ draw();
+};
+world.addEventListener('wheel',e=>{e.preventDefault();zoom=Math.max(.35,Math.min(5,zoom*Math.exp(-e.deltaY*.001)));draw()},{passive:false});
+function move(e){$('scrub').value=1000*(e.offsetX-48)/($('chart').clientWidth-68);draw()}
+$('chart').onpointerdown=e=>{$('chart').setPointerCapture(e.pointerId);move(e)};
+$('chart').onpointermove=e=>{if(e.buttons)move(e)};
+$('method').textContent='每轮 19 个查询，使用实际发布的机身姿态。按三维弧长每 '+(S.step_m*100)+' cm 或更密采样。站姿高度 '+fmt(meta.standing_height_m)+' m，高度容差 ±'+S.height_band_m+' m。'+D.names.map(n=>{const p=meta.trials[n];return n+' 采用 '+p.horizon+' m 规划范围，'+(p.spacing?p.spacing+' m 目标路点间距':'保留全部路点')}).join('。')+'。';
+const [tab,run,query]=location.hash.slice(1).split('/').map(decodeURIComponent);
+const initial=D.cases.findIndex(c=>c.run===run&&c.query===query);
+selectTab(Object.hasOwn(labels,tab)?tab:'pair_'+right,initial<0?undefined:initial);
+</script>
+</html>

@@ -132,14 +132,18 @@ python3 scripts/visual_grasping/evaluate.py \
 按[仿真说明](../simulation.md)准备依赖和两个场景。先用 [Grasp Editor](../../grasp_editor/README.md) 为四个物体保存位姿库。本轮使用人工筛选后的 34 个预设，方块 5 个、圆瓶 12 个、肉罐头 7 个、芥末瓶 10 个。库和评测结果保存在 `results/`，默认不随源码分发。单独验证在线路线无需预设库。
 
 ```bash
-# Full matrix in an unused ROS domain
-bash scripts/visual_grasping/run.sh --compare
+# Same selection of trials, now with smooth motion instead of the historical step.
+for route in preset point2pose; do
+  bash scripts/visual_grasping/run.sh --compare --route "$route" \
+    --strategy staged_closed_loop --condition static shift_y20
+done
 
 # Repeat only one route and scene
-bash scripts/visual_grasping/run.sh --compare --route preset --scene stock
+bash scripts/visual_grasping/run.sh --compare --route preset --scene stock \
+  --strategy staged_closed_loop --condition static shift_y20
 ```
 
-[评测入口](../../../../scripts/visual_grasping/compare.py)和交互模式共用 [interactive.yaml](../../../../src/visual_grasping/config/interactive.yaml)。`stock` 使用方块和圆瓶的文字提示，`ycb` 使用罐头和芥末瓶的像素提示。每个目标分别静止一次、沿 Y 正方向瞬移 20 mm 一次。目标运动发生在机械臂离开观察位之后。若首轮规划未通过，位移不会触发，不能把这类失败解释为动态跟踪失效。
+[评测入口](../../../../scripts/visual_grasping/compare.py)和交互模式共用 [interactive.yaml](../../../../src/visual_grasping/config/interactive.yaml)。`stock` 使用方块和圆瓶的文字提示，`ycb` 使用罐头和芥末瓶的像素提示。历史实验中每个目标分别静止一次、沿 Y 正方向瞬移 20 mm 一次。当前[桌面回归](../benchmarks/regression.md)使用连续平移。目标运动发生在机械臂离开观察位之后。若首轮规划未通过，位移不会触发，不能把这类失败解释为动态跟踪失效。
 
 每个目录下的 `evaluation.json` 记录实际位移、其他物体的运动和[物理判分](../benchmarks/regression.md#物理评分)。`summary.csv` 的 `selected` 是从 1 开始的候选编号。`tcp_dy_mm` 是完成下降时采用的 TCP 相对锁定抓法的 Y 向修正。`frames`、`stale`、`lost` 和 `recovered` 按跟踪帧计数，`replans` 和 `pauses` 按动作计数。动作结束但放置不合格仍计失败。
 

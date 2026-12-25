@@ -154,6 +154,22 @@ def check_kinematics(model, source):
             "max_rotation_matrix_error": max_rotation_error, "max_axis_error": max_axis_error}
 
 
+def check_standing(model):
+    """Check the shared stance against the flat floor using MuJoCo collision distances."""
+    data = mujoco.MjData(model)
+    mujoco.mj_resetDataKeyframe(model, data, model.key("standing").id)
+    mujoco.mj_forward(model, data)
+    floor = model.geom("ground").id
+    gaps = {}
+    for leg in ("FAR", "FBL", "RAR", "RBL"):
+        wheel = model.geom(f"{leg}_FOOT_LINK_collision")
+        gaps[leg] = mujoco.mj_geomDistance(model, data, floor, wheel.id, 1.0, None)
+    # The vendor meshes differ slightly. Place the lowest rim exactly at zero.
+    assert abs(min(gaps.values())) < 1e-8 and max(gaps.values()) < 1e-4, gaps
+    assert all(c.dist >= -1e-8 for c in data.contact), "The standing pose has a penetration."
+    return {"base_height_m": float(data.qpos[2]), "tire_clearances_m": gaps}
+
+
 def check_actuators(model_dir, source):
     """Verify torque directions, effort saturation, and the joint limits.
 
@@ -443,6 +459,8 @@ def main():
     print("Source parameters: passed", flush=True)
     report["kinematics"] = check_kinematics(model, source)
     print("URDF forward kinematics: passed", flush=True)
+    report["standing"] = check_standing(model)
+    print("Standing pose and tire clearances: passed", flush=True)
     report["actuators"] = check_actuators(model_dir, source)
     print("16 actuator directions, saturation and wheel limits: passed", flush=True)
     save_views_and_sweep(model, args.output_dir, not args.no_video)

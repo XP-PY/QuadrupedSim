@@ -46,7 +46,6 @@ class SpeedControl:
             "percent": self.pad.speed_percent,
             "linear_mm_s": 1000 * self.pad.settings["linear_speed_m_s"] * scale,
             "angular_deg_s": math.degrees(self.pad.settings["angular_speed_rad_s"]) * scale,
-            "precision": int(self.pad.precision),
             "adjustable": int(self.idle and self.pad.can_adjust_speed(time.monotonic())),
             "reference": self.reference,
             "gripper_intent": self.pad.gripper_intent,

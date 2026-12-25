@@ -1,0 +1,8 @@
+# The empty trial uses the repository's D1 Max configuration.
+h75: {}
+h10: {horizon: 1.0}
+h15: {horizon: 1.5}
+h20: {horizon: 2.0}
+h25: {horizon: 2.5}
+h30: {horizon: 3.0}
+h50: {horizon: 5.0}

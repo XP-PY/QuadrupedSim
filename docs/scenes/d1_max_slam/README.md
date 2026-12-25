@@ -1,8 +1,8 @@
 # D1 Max SLAM 场景与内置小房间
 
-[场景总览](../README.md) · [小房间配置](../../../sim/scenes/d1_max_slam/config.yaml) · [MVSim 办公室](MVSim-SLAM-Bench/office.md) · [双雷达仿真](../../tasks/d1_max_slam/simulation.md)
+[场景总览](../README.md) · [小房间配置](../../../sim/scenes/d1_max_slam/config.yaml) · [MVSim 办公室](MVSim-SLAM-Bench/office.md) · [MVSim 三层楼梯间](MVSim-SLAM-Bench/stairwell.md) · [双雷达仿真](../../tasks/d1_max_slam/simulation.md)
 
-默认场景在 D1 Max 平地模型上加入围墙、立柱、低矮箱体和隔板。机器狗保持 `home` 关节姿态和站立高度，沿矩形轨迹移动，在四个转角处原地转向，每圈 28.8 秒。用相同路径比较前雷达、后雷达和双雷达的建图结果。
+默认场景在 D1 Max 平地模型上加入围墙、立柱、低矮箱体和隔板。机器狗保持 [`standing` 对膝站姿](../../robots/d1_max/simulation.md#对膝站姿)，沿矩形轨迹移动，在四个转角处原地转向，每圈 28.8 秒。用相同路径比较前雷达、后雷达和双雷达的建图结果。
 
 ## 生成场景
 
@@ -13,18 +13,18 @@ source scripts/d1_max_slam/env.sh --local
 ros2 launch d1_max_slam simulation.launch.py
 ```
 
-省略 `scene_config` 时，[启动文件](../../../src/d1_max_slam/launch/simulation.launch.py)读取 `sim/scenes/d1_max_slam/config.yaml`。切换到[办公室](MVSim-SLAM-Bench/office.md#生成场景)时，先生成办公室几何和轨迹，再指定相应配置。
+省略 `scene_config` 时，[启动文件](../../../src/d1_max_slam/launch/simulation.launch.py)读取 `sim/scenes/d1_max_slam/config.yaml`。切换到[办公室](MVSim-SLAM-Bench/office.md#生成场景)或[三层楼梯间](MVSim-SLAM-Bench/stairwell.md#生成场景)时，先生成对应的几何和轨迹，再指定相应配置。
 
 ## 查看与验证
 
-另开终端并加载相同 ROS 环境。检查前后雷达是否都在发布点云，也可以在 RViz 里将固定坐标系设为 `base_link`，分别显示两颗雷达的点云。IMU、仿真时钟和参考位姿见[仿真话题表](../../tasks/d1_max_slam/simulation.md#构建和运行)。
+另开终端并加载相同 ROS 环境。检查前后雷达是否都在发布点云，也可以在 RViz 里将固定坐标系设为 `base_link`，分别显示两颗雷达的点云。IMU、仿真时钟和参考位姿见[仿真话题表](../../tasks/d1_max_slam/simulation.md#启动传感器仿真)。
 
 ```bash
 source scripts/d1_max_slam/env.sh --local
 ros2 topic hz /front_lidar
 ```
 
-将话题换成 `/rear_lidar` 检查后雷达。要在小房间手动驾驶，将[手动建图配置](../../tasks/d1_max_slam/manual_mapping.md#选择场景和算法)中的 `scene` 设为 `sim/scenes/d1_max_slam/config.yaml`，此时只取第一个路点作为起始位姿。
+将话题换成 `/rear_lidar` 检查后雷达。要在小房间手动驾驶，将[手动建图配置](../../tasks/d1_max_slam/guides/manual_mapping.md#选择场景和算法)中的 `scene` 设为 `sim/scenes/d1_max_slam/config.yaml`，此时只取第一个路点作为起始位姿。
 
 ## 场景配置
 

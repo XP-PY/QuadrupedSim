@@ -1,0 +1,6 @@
+environment: scene.xml
+repeat: false
+boxes: {}
+trajectory_tum: dog_floors.gt_200hz.tum
+# Both flights and the mid-landing of the first ascent, in the full replay clock.
+replay_range_s: [24.0, 48.0]

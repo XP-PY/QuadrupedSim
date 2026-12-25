@@ -2,6 +2,7 @@
 
 import json
 import math
+import time
 from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,11 +14,11 @@ import yaml
 from dobot_nova5_moveit.teleoperation import JOINTS, alarms
 from dobot_nova5_moveit.teleoperation.dashboard import AlarmChannel, Dashboard, Rejected, SERVO_P_PERIOD
 from dobot_nova5_moveit.teleoperation.guard import (
-    ArmModel, FEEDBACK_TIMEOUT, Interlock, MAX_ANGULAR, MAX_LINEAR, MotionStop, SERVO_INPUT_TIMEOUT,
+    ArmModel, FEEDBACK_TIMEOUT, HARDWARE_LIMITS, Interlock, MAX_ANGULAR, MAX_LINEAR, MotionStop, SERVO_INPUT_TIMEOUT,
     START_PERCENT, StopCheck, TeachExit,
-    check_step, joint_limit, target_positions,
+    check_positions, check_step, joint_limit, target_positions,
 )
-from dobot_nova5_moveit.teleoperation.mapping import A, B, LB, L3, MENU, Y, GamepadActions, Teleop
+from dobot_nova5_moveit.teleoperation.mapping import A, B, LB, L3, MENU, RB, VIEW, X, Y, GamepadActions, Teleop
 from dobot_nova5_moveit.teleoperation.singularity import (
     condition_limits, flange_condition, shoulder_distance_mm,
 )
@@ -77,6 +78,16 @@ class SingularityTest(unittest.TestCase):
         self.assertTrue(any(pad.tick(.12)[1]))
 
     @unittest.skipUnless(find_spec("numpy") and find_spec("PIL"), "Requires the viewer dependencies.")
+    def test_linked_gripper_readout(self):
+        """Distinguish observed feedback from pending and granted linked control."""
+        from dobot_nova5_moveit.teleoperation import panel
+
+        report = dict(feedback={"position": 123}, limits=[0, 12000])
+        for state, label in (("observe", "只读预检"), ("locked", "等待联动"), ("ready", "就绪")):
+            report.update(state=state, control=state == "ready")
+            self.assertEqual(panel.gripper_readout(report), (label, 123, 0, 12000, False))
+
+    @unittest.skipUnless(find_spec("numpy") and find_spec("PIL"), "Requires the viewer dependencies.")
     def test_pose_readout(self):
         """Keep singularities distinguishable from directional stops at every boundary."""
         from dobot_nova5_moveit.teleoperation import panel
@@ -123,26 +134,53 @@ class SingularityTest(unittest.TestCase):
 class ServoStreamTest(unittest.TestCase):
     """Exercise the hardware preview loop without constructing a ROS node."""
 
-    def test_continuous_input_limit(self):
-        """Stop fresh input at 3000 seconds while keeping the short stream watchdog."""
+    def test_linked_gripper_gate(self):
+        """Forward simultaneous stick and trigger input only during owned live operation."""
+        from dobot_nova5_moveit.teleoperation import hardware
+
+        config = Path(__file__).resolve().parents[1] / "config/teleoperation/xbox.yaml"
+        pad = Teleop(yaml.safe_load(config.read_text(encoding="utf-8")))
+        node = hardware.Hardware.__new__(hardware.Hardware)
+        vars(node).update(pad=pad, live=True, gripper=Mock(), grip_sample=None, continuous_servop=False,
+                          dashboard=SimpleNamespace(owned=True),
+                          disable_requested=False, failure="", arm_deadline=None, stopping=False,
+                          stop_check=None, teach_exit=None, resume_after=0., stopped_at=0.,
+                          actions=GamepadActions(), exit_actions=GamepadActions(), speed=Mock(idle=True),
+                          _halt=Mock(), _can_switch_frame=Mock(return_value=False))
+        with patch.object(hardware, "message_age", return_value=0.):
+            for stick, held, trigger in [(0., False, 0.), (0., True, 0.), (.6, True, .8)]:
+                msg = SimpleNamespace(axes=(stick, 0., 0., 0., 0., trigger),
+                                      buttons=[int(i == LB and held) for i in range(15)])
+                node._joy(msg)
+        self.assertEqual(pad.gripper_intent, "close")
+        self.assertTrue(any(pad.direction))
+        node._sync_gripper("ENABLED", pad.received)
+        node.gripper.submit.assert_called_once_with(pad.received, True, 0., .8)
+        for key, value in [("live", False), ("disable_requested", True), ("failure", "FAULT"),
+                           ("teach_exit", True), ("dashboard", None), ("stop_check", True)]:
+            with self.subTest(key=key), patch.object(node, key, value):
+                node.gripper.reset_mock()
+                node._sync_gripper("ENABLED", pad.received)
+                node.gripper.inhibit.assert_called_once()
+                node.gripper.submit.assert_not_called()
+        node._sync_gripper("ENABLED", pad.received + 1.)
+        node.gripper.submit.assert_not_called()
+
+    def test_continuous_input_duration(self):
+        """Allow long holds with fresh targets and stop a stalled stream."""
         from dobot_nova5_moveit.teleoperation import hardware
 
         node = hardware.Hardware.__new__(hardware.Hardware)
         vars(node).update(since=None, live=False, cartesian=True, pad=Mock(), _tool_motion=Mock(),
                           _show=Mock(), _halt=Mock())
         frame = SimpleNamespace(mode=4, velocity=ZERO)
-        for now in (10., 40., 3009.999):
+        for now in (10., 40., 3009.999, 3010.):
             node.last_candidate_time = now
             node._motion(now, frame, joints(.005))
             node._tool_motion.assert_called_once()
             node._tool_motion.reset_mock()
         node._halt.assert_not_called()
-        node._motion(3010., frame, joints(.005))
-        node._tool_motion.assert_not_called()
-        node.pad.invalidate.assert_called_once_with()
-        node._halt.assert_called_once_with("continuous input limit")
-        node._show.assert_called_once_with("RELEASE LB")
-        with self.assertRaisesRegex(Interlock, "SERVO TIMEOUT"):
+        with self.assertRaisesRegex(MotionStop, "SERVO TIMEOUT"):
             node._motion(3010.2, frame, joints(.005))
 
     def test_idle_and_restart_after_release(self):
@@ -186,11 +224,7 @@ class ServoStreamTest(unittest.TestCase):
         tick(.08)
         tick(ready-.001, True)
         tick(ready+.01, True, joints(.5))
-        self.assertIsNone(node.since)
-        self.assertEqual(node._send_twist.call_count, 2)
-        tick(ready+.02)
-        tick(ready+.04, True)
-        tick(ready+.06, True, joints(.5))
+        self.assertIsNotNone(node.since)
         node._point(point(), old_stamp)
         self.assertIsNone(node.candidate)
         self.assertEqual(node._send_twist.call_count, 3)
@@ -325,13 +359,15 @@ class AfterFaultTest(unittest.TestCase):
         node = self.node
         node.failure = "DISABLE REPLY"
         vars(self.frame).update(mode=9, enabled=True, error=True, paused=False, inactive=True,
-                                collision=False, unloaded=True, tcp=ZERO)
+                                collision=False, unloaded=True, tcp=ZERO, safety_stops_released=True)
         with patch.object(alarms.AlarmReader, "poll", return_value=("Alarm", ALARM, True)), \
                 patch.object(alarms, "AlarmChannel") as channel:
             for _ in range(25):
                 self.tick()
-            for _ in range(110):
-                self.tick(MENU, L3)
+            # Change simulated feedback immediately after the clear transaction.
+            for _ in range(35):
+                if self.tick(MENU, L3) == "CLEARING":
+                    break
             channel.return_value.clear_error.assert_called_once_with()
             self.assertIsNone(node.dashboard)
             self.frame.mode, self.frame.error = 5, False
@@ -429,7 +465,7 @@ class MonitoredPauseTest(unittest.TestCase):
             epoch=1, last_frame=self.frame, pad=pad, model=model, live=True, cartesian=True, stopping=False,
             status=0, failure="", dashboard=self.channel, teach_exit=None, period=SERVO_P_PERIOD, limited=False,
             recovery=None, alarm_text="", exit_actions=GamepadActions(), speed=Mock(idle=False),
-            continuous_servop=False, previous_pose=None,
+            continuous_servop=False, previous_pose=None, pending_point=None,
             disable_requested=False, arm_deadline=None, since=1, stop_check=None, stop_hint="",
             resume_after=0., stopped_at=-math.inf, next_stream=-math.inf, actions=GamepadActions(),
             _show=Mock(), _motion=Mock(), _send_twist=Mock(), _check_sources=Mock(), get_logger=Mock())
@@ -491,6 +527,244 @@ class MonitoredPauseTest(unittest.TestCase):
             node._tick()
         return node._show.call_args.args[0]
 
+    def test_teach_gripper_and_record(self):
+        """Record measured hand guidance and real serial-loop feedback without arm commands."""
+        from dataclasses import replace
+        from tempfile import TemporaryDirectory
+        from dobot_nova5_moveit.teleoperation.gripper import GripperSession
+        from dobot_nova5_moveit.teleoperation.gripper_rtu import Feedback
+        from dobot_nova5_moveit.teleoperation.linked_gripper import LinkedGripper
+        from dobot_nova5_moveit.teleoperation.recording import Recorder
+
+        node = self.node
+        node.since, node.grip_sample, node.label, node.last_report = None, None, "", 0.
+        node.display, node.gripper_status = Mock(), Mock()
+        node._show.side_effect = lambda label: self.hardware.Hardware._show(node, label)
+        self.channel.moving = self.channel.stop_pending = False
+        self.frame.mode = 5
+        link = Mock()
+        link.feedback.return_value = Feedback(0x8015, 0, 0, 0, 500, 0, 0)
+        link.limits.return_value = (0, 12000)
+        now = 1.
+        node.gripper = LinkedGripper(GripperSession(
+            node.pad.settings, "mock", "min", channel=lambda port: link, clock=lambda: now))
+        node.gripper._poll()
+
+        def tick(*keys, axes=ZERO, count=1):
+            """Advance hand, serial and arm inputs at 50 Hz."""
+            nonlocal now
+            for _ in range(count):
+                now += .02
+                self.input_tick(now, *keys, axes=axes)
+                node.gripper._poll()
+
+        with TemporaryDirectory() as folder:
+            node.recorder = Recorder(LIMITS, Mock(), folder)
+            tick(count=5)
+            tick(MENU, VIEW)
+            tick()
+            self.frame.mode = 6
+            tick(count=6)
+            self.assertEqual(node.label, "TEACH RECORDING")
+            self.frame.position = joints(.2)
+            self.frame.velocity = joints(.05)
+            tick(LB, axes=(1., 0., 0., 0., 0., 1.), count=8)
+            link.move.assert_called_once_with(12000, 10)
+            link.feedback.return_value = replace(link.feedback.return_value, position=4321, status=0x803c)
+            tick(LB, axes=(*ZERO[:5], 1.), count=6)
+            tick(LB, count=4)
+            tick(LB, axes=(*ZERO[:4], 1., 0.), count=6)
+            self.assertEqual(link.move.call_args.args, (0, 10))
+            self.assertTrue(any(row[1:] == (joints(.2), 4321) for row in node.recorder.data["samples"]))
+            tick(count=5)
+            tick(VIEW)
+            for _ in range(100):
+                if not node.recorder.saving:
+                    break
+                time.sleep(.005)
+            self.assertIsNotNone(node.recorder.latest)
+            tick()
+            tick(RB)
+            tick(RB, VIEW)
+            self.assertIsNone(node.recorder.play)
+            tick()
+            tick(MENU, VIEW)
+            tick()
+            self.assertIsNotNone(node.recorder.data)
+            self.frame.mode, self.frame.velocity = 5, ZERO
+            node.previous_pose = (100.,) * 6
+            tick(LB, axes=joints(.5), count=32)
+            self.assertIsNotNone(node.teach_exit)
+            tick(axes=(*ZERO[:5], 1.))
+            self.assertIsNotNone(node.teach_exit)
+            tick(count=5)
+            self.assertIsNone(node.teach_exit)
+            self.assertIsNone(node.previous_pose)
+            self.assertEqual(node.label, "RECORDING")
+            self.assertIsNotNone(node.recorder.data)
+            node._motion.assert_not_called()
+            self.channel.disable.assert_not_called()
+            self.channel.enable.assert_not_called()
+            self.channel.move.assert_not_called()
+            self.channel.move_pose.assert_not_called()
+            tick(LB, axes=joints(.5))
+            node._motion.assert_called_once()
+
+    def test_normal_teach_exit(self):
+        """Recover a ready session at rest and accept B without resending enable."""
+        node = self.node
+        self.channel.moving = False
+        node.since = None
+        self.frame.mode = 6
+        self.input_tick(1.)
+        self.input_tick(1.02, B)
+        self.channel.disable.assert_not_called()
+        self.frame.mode = 5
+        for i in range(30):
+            state = self.input_tick(1.04+i*.02)
+        self.assertEqual(state, "READY")
+        self.assertIsNone(node.teach_exit)
+        self.channel.enable.assert_not_called()
+        self.channel.disable.assert_not_called()
+        self.input_tick(1.68, B)
+        self.channel.disable.assert_called_once_with()
+
+    def test_teach_gap_never_resumes(self):
+        """Keep the existing disable-only path after interrupted backdrive feedback."""
+        node = self.node
+        node.since = None
+        self.channel.moving = False
+        self.frame.mode = 6
+        self.input_tick(1.)
+        node._interrupt_teach()
+        self.frame.mode = 5
+        for i in range(35):
+            state = self.input_tick(1.02+i*.02)
+        self.assertEqual(state, "B TO DISABLE")
+        self.input_tick(1.74, LB, axes=joints(.5))
+        node._motion.assert_not_called()
+        self.assertTrue(node.teach_exit.interrupted)
+
+    def test_record_and_replay_linked(self):
+        """Run Xbox, serial worker and MuJoCo checks against simulated device feedback."""
+        from dataclasses import replace
+        from tempfile import TemporaryDirectory
+        from dobot_nova5_moveit.teleoperation.gripper import GripperSession
+        from dobot_nova5_moveit.teleoperation.gripper_rtu import Feedback as Grip
+        from dobot_nova5_moveit.teleoperation.linked_gripper import LinkedGripper
+        from dobot_nova5_moveit.teleoperation.recording import Recorder
+
+        node = self.node
+        node.since, node.grip_sample, node.label, node.last_report = None, None, "", 0.
+        node.display, node.gripper_status = Mock(), Mock()
+        node._show.side_effect = lambda label: self.hardware.Hardware._show(node, label)
+        node.payload = (1.712, 0., 2.6, 115.9)
+        scene = Path(__file__).resolve().parents[3] / "sim/robots/dobot_nova5/scene.xml"
+        node.model = ArmModel(scene)
+        start = tuple(map(math.radians, [23.251, -64.9196, 75.5651, -2.6245, -8.0784, 186.609]))
+        self.frame.position, self.frame.mode = start, 5
+        link = Mock()
+        link.feedback.return_value = Grip(0x8015, 0, 0, 0, 500, 0, 0)
+        link.limits.return_value = (0, 12000)
+        now = 1.
+        node.gripper = LinkedGripper(GripperSession(node.pad.settings, "mock", "min",
+            channel=lambda port: link, clock=lambda: now))
+        node.gripper._poll()
+        self.channel.move.side_effect = lambda q: setattr(self.frame, "position", q)
+        self.channel.moving = False
+
+        def tick(*keys, rt=0., count=1):
+            """Advance fresh 50 Hz input and serial polling on one simulated clock."""
+            nonlocal now
+            for _ in range(count):
+                now += .02
+                self.input_tick(now, *keys, axes=(*ZERO[:5], rt))
+                node.gripper._poll()
+
+        with TemporaryDirectory() as folder:
+            node.recorder = Recorder(node.model.limits, Mock(), folder)
+            tick(count=5)
+            tick(MENU, count=6)
+            tick(MENU, VIEW, count=2)
+            tick(MENU)
+            self.assertIsNotNone(node.recorder.data)
+            tick(count=3)
+            tick(LB, rt=1., count=10)
+            link.move.assert_called_once_with(12000, 10)
+            link.feedback.return_value = replace(link.feedback.return_value, status=0x803c, position=6667)
+            tick(LB, rt=1., count=5)
+            link.feedback.return_value = replace(link.feedback.return_value, status=0x8015)
+            for i in range(1, 11):
+                self.frame.position = (start[0]+.003*i, *start[1:])
+                tick()
+            tick(VIEW)
+            for _ in range(200):
+                if not node.recorder.saving:
+                    break
+                time.sleep(.005)
+            self.assertIsNotNone(node.recorder.latest)
+            tick(count=5)
+            tick(RB)
+            tick(RB, VIEW)
+            self.assertIsNotNone(node.recorder.play)
+            tick(RB, count=6)
+            self.channel.move.assert_not_called()
+            self.assertEqual(link.move.call_args.args, (500, 10))
+            for _ in range(150):
+                link.feedback.return_value = replace(link.feedback.return_value,
+                                                      position=link.move.call_args.args[0])
+                tick(RB)
+                if not node.recorder.play:
+                    break
+            self.assertIsNone(node.recorder.play)
+            self.assertEqual(node.label, "REPLAY COMPLETE")
+            self.assertEqual([m.args[0] for m in link.move.call_args_list], [12000, 500, 6667])
+            self.assertAlmostEqual(self.frame.position[0], start[0]+.03, places=2)
+            self.channel.disable.assert_not_called()
+
+    def test_play_gesture_and_abort(self):
+        """Drive the real input and stop path with no real command or serial socket."""
+        from tempfile import TemporaryDirectory
+        from dobot_nova5_moveit.teleoperation.recording import Recorder, Take
+
+        node = self.node
+        node.gripper, node.grip_sample = Mock(), None
+        node.since = None
+        node.payload = (1., 0., 0., 100.)
+        self.frame.mode = 5
+        report = dict(control=True, state="ready", fault="", feedback=dict(speed=0, position=100),
+                      direction="min", limits=(0, 12000), target=None, speed=10, torque=25)
+        node.gripper.status.return_value = report
+        with TemporaryDirectory() as folder:
+            node.recorder = Recorder(LIMITS, Mock(), folder)
+            node.recorder.latest = Take(dict(samples=[(0., joints(.1), 100, None, False), (.05, ZERO, 100, None, False)]), LIMITS)
+            self.input_tick(1.)
+            self.input_tick(1.02, RB)
+            self.input_tick(1.04, RB, VIEW)
+            self.input_tick(1.06, RB, A, axes=(.8, -.7, 0., 0., 0., 0.))
+            self.assertIsNotNone(node.recorder.play)
+            self.assertTrue(self.channel.move.called)
+            self.assertFalse(node.pad.enabled)
+            first_play = node.recorder.play
+            self.input_tick(1.08)
+            self.assertIsNone(node.recorder.play)
+            self.channel.stop.assert_called_once_with()
+            node.gripper.inhibit.assert_called()
+            self.input_tick(1.10, RB)
+            self.assertIsNone(node.recorder.play)
+            self.input_tick(1.14)
+            self.input_tick(1.16)
+            self.input_tick(1.18, RB)
+            self.input_tick(1.20, RB, VIEW)
+            self.assertIsNotNone(node.recorder.play)
+            self.assertIsNot(node.recorder.play, first_play)
+            self.assertEqual(node.recorder.play.index, 0)
+            self.input_tick(1.23, RB)
+            self.assertEqual(node.recorder.play.phase, "RETURN START")
+            self.input_tick(1.25, RB, axes=(*ZERO[:5], .8))
+            self.assertIsNone(node.recorder.play)
+            node._motion.assert_not_called()
+
     def test_reference_requires_idle(self):
         """Reject a chord entered while braking or moving without replaying it."""
         self.input_tick(1.)
@@ -523,13 +797,13 @@ class MonitoredPauseTest(unittest.TestCase):
             self.assertEqual(self.input_tick(1.02+i*.02, LB), "STOPPING")
         self.channel.poll_stop.return_value = True
         self.frame.mode = 5
-        self.assertEqual(self.input_tick(1.52, LB), "CENTER STICKS")
-        self.assertEqual(self.input_tick(1.53, LB, age=.015), "CENTER STICKS")
+        self.assertEqual(self.input_tick(1.52, LB), "STOPPING")
+        self.assertEqual(self.input_tick(1.53, LB, age=.015), "STOPPING")
         self.assertEqual(self.input_tick(1.54, LB), "ENABLED")
         self.node._motion.assert_not_called()
         self.input_tick(1.56, LB, axes=joints(-.7))
         self.node._motion.assert_called_once()
-        self.assertLess(self.node._motion.call_args.args[2][1], 0.)
+        self.assertGreater(self.node._motion.call_args.args[2][0], 0.)
         self.channel.stop.assert_called_once_with()
         self.channel.disable.assert_not_called()
         self.node._send_twist.assert_called_once_with()
@@ -541,7 +815,7 @@ class MonitoredPauseTest(unittest.TestCase):
         self.channel.stop_pending = False
         self.assertEqual(self.input_tick(1., LB), "HOLD POSE")
         self.assertEqual(self.node._motion.call_args.args[2], ZERO)
-        self.assertIsNone(self.node.pad.center_after)
+        self.assertTrue(self.node.pad.enabled)
         self.channel.stop.assert_not_called()
 
     def test_continuous_direction_changes(self):
@@ -550,10 +824,10 @@ class MonitoredPauseTest(unittest.TestCase):
         for i in range(1, 32):
             self.assertEqual(self.input_tick(1.+i*.02, LB), "HOLD POSE")
         self.input_tick(1.64, LB, axes=joints(-.8))
-        self.assertLess(self.node._motion.call_args.args[2][1], 0.)
+        self.assertGreater(self.node._motion.call_args.args[2][0], 0.)
         self.assertEqual(self.input_tick(1.66, LB), "HOLD POSE")
         self.input_tick(1.68, LB, 11)
-        self.assertGreater(self.node._motion.call_args.args[2][3], 0.)
+        self.assertGreater(self.node._motion.call_args.args[2][4], 0.)
         self.channel.stop.assert_not_called()
         self.input_tick(1.70, LB)
         self.input_tick(1.72)
@@ -604,37 +878,57 @@ class MonitoredPauseTest(unittest.TestCase):
         self.channel.disable.assert_called_once_with()
         self.node._motion.assert_called_once()
 
+    def test_management_beyond_joint_limit(self):
+        """Allow both management chords with an out-of-range encoder reading."""
+        node = self.node
+        node.since = None
+        self.channel.owned = self.channel.moving = False
+        self.frame.mode, self.frame.enabled = 4, False
+        self.frame.position = joints(6.281)
+        for start, key in ((1., X), (2., A)):
+            self.input_tick(start)
+            for i in range(1, 27):
+                self.input_tick(start+i*.02, MENU, key)
+        self.channel.request_control.assert_called_once_with()
+        self.channel.enable.assert_called_once_with()
+        node._motion.assert_not_called()
+
     def test_continuous_joint_limit(self):
-        """Keep the original monitored stop on a measured limit during a hold."""
+        """Stop a held goal that would drive farther beyond a measured limit."""
         self.start_continuous()
         self.frame.position = joints(6.281)
+        self.node._motion.side_effect = lambda now, frame, values: check_positions(
+            joints(6.282), LIMITS, measured=frame.position)
         self.assertEqual(self.input_tick(1.02, LB), "J1 LIMIT")
         self.assertIsNone(self.node.previous_pose)
         self.channel.stop.assert_called_once_with()
         self.channel.disable.assert_not_called()
 
     def test_no_delayed_motion_from_braking(self):
-        """Ignore a direction pressed during stopping until it is released and pressed again."""
+        """Discard direction samples released before the next fresh input."""
         self.input_tick(1., LB)
         self.input_tick(1.02, LB, 11)
         self.frame.mode = 5
-        self.assertEqual(self.input_tick(1.08, LB, 11), "CENTER STICKS")
-        self.assertEqual(self.input_tick(1.10, LB, 11), "CENTER STICKS")
+        self.assertEqual(self.input_tick(1.03, LB, 11), "STOPPING")
+        self.input_tick(1.04, LB)
         self.node._motion.assert_not_called()
-        self.input_tick(1.12, LB)
-        self.input_tick(1.14, LB, 11)
+        self.input_tick(1.06, LB, 11)
         self.node._motion.assert_called_once()
 
-    def test_lb_release_cancels_centered_stop(self):
-        """Do not carry a second LB press across the pending stop."""
-        self.input_tick(1., LB)
-        self.input_tick(1.02)
-        self.input_tick(1.04, LB)
+    def test_repress_with_stick_during_stop(self):
+        """Track LB during Stop and start on the first fresh sample without a dwell."""
+        self.channel.poll_stop.return_value = False
+        self.input_tick(1., axes=joints(.5))
         self.frame.mode = 5
-        self.assertEqual(self.input_tick(1.08, LB), "RELEASE LB")
-        self.input_tick(1.10, LB)
-        self.input_tick(1.12, LB, axes=joints(.5))
+        self.input_tick(1.01, LB, axes=joints(.5))
         self.node._motion.assert_not_called()
+        self.channel.poll_stop.return_value = True
+        self.input_tick(1.02, LB, axes=joints(.5))
+        self.assertIsNone(self.node.stop_check)
+        self.input_tick(1.03, LB, axes=joints(-.5))
+        self.node._motion.assert_called_once()
+        self.assertGreater(self.node._motion.call_args.args[2][0], 0.)
+        self.channel.stop.assert_called_once_with()
 
     def test_input_gap_during_centered_stop(self):
         """Require a fresh LB press after losing the pad while braking."""
@@ -655,7 +949,7 @@ class MonitoredPauseTest(unittest.TestCase):
     def test_measured_limit(self):
         """Keep the stop monitor running even when the encoder remains beyond the model."""
         self.frame.position = joints(6.281)
-        self.check_pause()
+        self.check_pause(hand=False)
 
     def test_predicted_limit(self):
         """Stop rather than dispatch the first predicted out-of-range step."""
@@ -665,14 +959,59 @@ class MonitoredPauseTest(unittest.TestCase):
         self.channel.disable.assert_not_called()
         self.channel.move_pose.assert_not_called()
 
+    def test_servop_dispatch_timing(self):
+        """Accept delayed replies and discard stale computations without revoking LB."""
+        self.node.sample = (1, 1., self.frame)
+        self.node.last_input = 1.
+        self.node.checked = Mock()
+        self.node.checked_pose = Mock()
+        self.frame.received_ns = 1000000000
+        self.frame.device_ms = 1000
+        with patch.object(self.hardware.time, "monotonic", return_value=1.015):
+            self.node._dispatch(1., self.frame, ZERO, ZERO, ZERO)
+        self.channel.move_pose.assert_called_once_with(ZERO)
+        self.channel.poll_pose.side_effect = [False, True]
+        self.node.checked.assert_not_called()
+        for now in (1.020, 1.079):
+            with patch.object(self.hardware.time, "monotonic", return_value=now):
+                self.hardware.Hardware._motion(self.node, now, self.frame, ZERO)
+        self.node.checked.publish.assert_called_once()
+        self.assertEqual(self.node.previous_time, 1.079)
+        self.node._motion.side_effect = lambda now, frame, values: self.node._dispatch(
+            now - SERVO_P_PERIOD - .001, frame, ZERO, ZERO, ZERO)
+        self.node.pad.receive(joints(.7), [int(i == LB) for i in range(15)], 1.07)
+        self.tick(1.14, hold=True)
+        self.assertTrue(self.node.pad.enabled)
+        self.assertEqual(self.node.last_candidate_time, 1.079)
+        self.channel.move_pose.assert_called_once_with(ZERO)
+        self.channel.stop.assert_not_called()
+        self.channel.disable.assert_not_called()
+        self.node._motion.side_effect = lambda *args: self.hardware.Hardware._motion(self.node, *args)
+        self.assertEqual(self.tick(1.181, hold=True), "SERVO TIMEOUT")
+        self.channel.stop.assert_called_once_with()
+        self.channel.disable.assert_not_called()
+
+    def test_unanswered_pose(self):
+        """Stop once on a lost response and never publish an unconfirmed point."""
+        self.node.pending_point = (1., self.frame, ZERO, ZERO, ZERO)
+        self.node.last_candidate_time = 1.
+        self.node._motion.side_effect = lambda *args: self.hardware.Hardware._motion(self.node, *args)
+        self.node.pad.receive(joints(.7), [int(i == LB) for i in range(15)], 1.06)
+        self.assertEqual(self.tick(1.101, hold=True), "SERVO TIMEOUT")
+        self.assertIsNone(self.node.pending_point)
+        self.channel.stop.assert_called_once_with()
+        self.channel.disable.assert_not_called()
+        self.channel.move_pose.assert_not_called()
+
     def test_limit_during_processing(self):
-        """Reject a motion point if a newer measured pose has crossed a limit."""
+        """Reject a formerly inward estimate when newer feedback makes it outward."""
         latest = SimpleNamespace(**vars(self.frame))
+        self.frame.position = joints(-6.283)
         latest.position = joints(-6.281)
         self.node.sample = (1, 1., latest)
         with patch.object(self.hardware.time, "monotonic", return_value=1.), \
                 self.assertRaisesRegex(MotionStop, "J1 LIMIT"):
-            self.node._dispatch(1., self.frame, ZERO, ZERO, ZERO)
+            self.node._dispatch(1., self.frame, joints(-6.282), ZERO, ZERO)
         self.channel.move_pose.assert_not_called()
 
     def test_alarm_during_pause(self):
@@ -689,8 +1028,9 @@ class MonitoredPauseTest(unittest.TestCase):
         """Escalate a failed stop even with the gamepad offline."""
         self.tick(1., hand=False)
         self.frame.velocity = joints(.01)
+        self.assertEqual(self.tick(1.441, hand=False), "STOPPING")
         with self.assertRaisesRegex(Interlock, "STOP MOTION"):
-            self.tick(1.41, hand=False)
+            self.tick(1.81, hand=False)
 
 
 class GuardTest(unittest.TestCase):
@@ -698,7 +1038,7 @@ class GuardTest(unittest.TestCase):
 
     def test_pre_teach_target_rejected(self):
         """Report both angles and the startup step limit for a stale first point."""
-        with self.assertRaisesRegex(Interlock, "^J1 STEP$") as fault:
+        with self.assertRaisesRegex(MotionStop, "^J1 STEP$") as fault:
             check_step(joints(math.radians(23.251)), joints(math.radians(-.6038)), LIMITS,
                        period=SERVO_P_PERIOD)
         for field in ("measured_deg=23.25100", "target_deg=-0.60380", "delta_deg=-23.85480",
@@ -708,10 +1048,10 @@ class GuardTest(unittest.TestCase):
     def test_hardware_presets(self):
         """Start at half the tool speed range without changing per-preset joint caps."""
         self.assertEqual(START_PERCENT, 50)
-        self.assertAlmostEqual(MAX_LINEAR * START_PERCENT / 100, .050)
-        self.assertAlmostEqual(math.degrees(MAX_ANGULAR * START_PERCENT / 100), 15.)
-        self.assertAlmostEqual(MAX_LINEAR, .10)
-        self.assertAlmostEqual(math.degrees(MAX_ANGULAR), 30.)
+        self.assertAlmostEqual(MAX_LINEAR * START_PERCENT / 100, .400)
+        self.assertAlmostEqual(math.degrees(MAX_ANGULAR * START_PERCENT / 100), 120.)
+        self.assertAlmostEqual(MAX_LINEAR, .80)
+        self.assertAlmostEqual(math.degrees(MAX_ANGULAR), 240.)
         for percent, degrees in ((10, 5), (20, 5), (50, 12.5), (100, 25)):
             limit = joint_limit(percent)
             self.assertAlmostEqual(math.degrees(limit), degrees)
@@ -779,9 +1119,25 @@ class GuardTest(unittest.TestCase):
                     outside[i] = math.nextafter(limit, math.copysign(math.inf, limit))
                     check_step(inside, edge, LIMITS)
                     check_step(edge, inside, LIMITS)
-                    for actual, goal in ((edge, outside), (outside, edge)):
-                        with self.assertRaisesRegex(Interlock, f"J{i+1} LIMIT"):
-                            check_step(actual, goal, LIMITS)
+                    check_step(outside, edge, LIMITS)
+                    with self.assertRaisesRegex(MotionStop, f"J{i+1} LIMIT"):
+                        check_step(edge, outside, LIMITS)
+
+    def test_hardware_recovery_direction(self):
+        """Allow recovery at either end of every axis, including partial inward steps."""
+        for i, degrees in enumerate((360, 180, 160, 360, 360, 360)):
+            for sign in (-1, 1):
+                edge = list(ZERO)
+                edge[i] = sign * math.radians(degrees)
+                outside, farther = edge.copy(), edge.copy()
+                outside[i] += sign * .0001
+                farther[i] += sign * .0002
+                check_positions(edge, HARDWARE_LIMITS)
+                check_positions(outside, HARDWARE_LIMITS, measured=farther)
+                check_positions(edge, HARDWARE_LIMITS, measured=outside)
+                for q in (edge, outside):
+                    with self.assertRaisesRegex(MotionStop, f"J{i+1} LIMIT"):
+                        check_positions(farther, HARDWARE_LIMITS, measured=q)
 
     def test_tracking_and_rate(self):
         """Enforce step size against feedback as well as elapsed time and last command."""
@@ -808,6 +1164,24 @@ class GuardTest(unittest.TestCase):
             with self.assertRaises(Interlock):
                 model.measure(SimpleNamespace(**{**frame, **change}))
 
+    def test_tool_payload_is_telemetry(self):
+        """Keep tool feedback out of the motion gate, including single-precision echoes."""
+        model = ArmModel.__new__(ArmModel)
+        model.limits = LIMITS
+        model.pose = Mock(return_value=((0., 0., 0.), (1., 0., 0., 0.)))
+        frame = SimpleNamespace(tcp=ZERO, mode=4, enabled=False, error=False, collision=False,
+                                paused=False, velocity=ZERO, position=ZERO, unloaded=True,
+                                payload=(0.,)*4, expected_payload=(1.712, 0., 2.6, 115.9))
+        model.measure(frame, compare_tcp=False)
+        frame.mode, frame.enabled = 5, True
+        model.measure(frame, compare_tcp=False)
+        frame.payload = (1.7120000123977661, 0., 2.5999999046325684, 115.9000015258789)
+        frame.unloaded = False
+        model.measure(frame, compare_tcp=False)
+        frame.mode = 7
+        frame.payload = (1.712, 0., -2.6, 115.9)
+        model.measure(frame, compare_tcp=False)
+
     def test_servop_measurement(self):
         """Keep measured limits and alarm checks independent of absolute FK bias."""
         model = ArmModel.__new__(ArmModel)
@@ -818,10 +1192,17 @@ class GuardTest(unittest.TestCase):
         model.measure(frame, compare_tcp=False)
         with self.assertRaisesRegex(Interlock, "FK MISMATCH"):
             model.measure(frame)
+        frame.velocity = joints(math.radians(24.))
+        model.measure(frame, percent=10, compare_tcp=False)
+        with self.assertRaisesRegex(Interlock, "OVERSPEED"):
+            model.measure(frame, percent=10)
+        frame.velocity = ZERO
         frame.position = joints(6.281)
-        with self.assertRaisesRegex(MotionStop, "J1 LIMIT"):
-            model.measure(frame, compare_tcp=False)
+        model.measure(frame, compare_tcp=False)
         model.measure(frame, stopping=True, compare_tcp=False)
+        frame.position = joints(math.nan)
+        with self.assertRaisesRegex(Interlock, "INVALID JOINTS"):
+            model.measure(frame, compare_tcp=False)
         frame.error = True
         with self.assertRaisesRegex(Interlock, "ROBOT ALARM"):
             model.measure(frame, stopping=True, compare_tcp=False)
@@ -962,11 +1343,20 @@ class StopCheckTest(unittest.TestCase):
         self.assertTrue(self.stop.complete(.072, .072, self.frame, True))
 
     def test_movement_deadline(self):
-        """Trip at 400 ms despite a successful Stop reply if motion continues."""
+        """Trip at 800 ms despite a successful Stop reply if motion continues."""
         self.frame.velocity = joints(math.radians(.2))
-        self.assertFalse(self.stop.complete(.390, .390, self.frame, True))
+        self.assertFalse(self.stop.complete(.799, .799, self.frame, True))
         with self.assertRaisesRegex(Interlock, "STOP MOTION"):
-            self.stop.complete(.400, .400, self.frame, True)
+            self.stop.complete(.800, .800, self.frame, True)
+
+    def test_delayed_settling(self):
+        """Allow a stop to settle after the former deadline without delaying success."""
+        self.frame.velocity = joints(.01)
+        self.assertFalse(self.stop.complete(.441, .441, self.frame, False))
+        self.frame.velocity = ZERO
+        self.frame.mode = 5
+        self.assertFalse(self.stop.complete(.520, .520, self.frame, False))
+        self.assertTrue(self.stop.complete(.591, .591, self.frame, True))
 
     def test_movement_after_quiet(self):
         """Keep checking the encoders during the entire wait for a reply."""
@@ -974,7 +1364,7 @@ class StopCheckTest(unittest.TestCase):
         self.stop.complete(.090, .090, self.frame, False)
         self.frame.velocity = joints(-.003)
         with self.assertRaisesRegex(Interlock, "STOP MOTION"):
-            self.stop.complete(.500, .500, self.frame, False)
+            self.stop.complete(.850, .850, self.frame, False)
 
     def test_missing_reply_or_idle(self):
         """Distinguish silence from a controller that remains in running mode."""
@@ -1041,6 +1431,32 @@ class CartesianTest(unittest.TestCase):
         with self.assertRaisesRegex(Interlock, "CHECK FRAME"):
             stream.step(frame, ZERO, None, 50, .5, reference="unknown")
 
+    def test_j3_near_hardware_boundary(self):
+        """Validate the observed Nova 5 pose and both Cartesian directions at J3."""
+        import numpy as np
+
+        scene = Path(__file__).resolve().parents[3] / "sim/robots/dobot_nova5/scene.xml"
+        arm = ArmModel(scene)
+        stream = self.cart.ToolStream(arm)
+        q = np.radians([-302.58444, -93.47906, 159.86076, -114.65164, 55.6087, 219.16838])
+        np.testing.assert_allclose(np.degrees(arm.limits[:, 1]), [360, 180, 160, 360, 360, 360])
+        check_positions(q, arm.limits)
+        for angle in (159.86076, 160., 160.001):
+            q[2] = math.radians(angle)
+            xyz, quat = arm.pose(q)
+            frame = SimpleNamespace(tcp=(*xyz, *quat[1:], quat[0]), rpy_deg=self.cart.rpy(self.cart._rotation(quat)),
+                                    position=q, velocity=ZERO, mode=5, collision=False, error=False,
+                                    paused=False, unloaded=True)
+            arm.measure(frame, compare_tcp=False)
+            jac = np.empty((6, 6))
+            arm.mj.mj_jacBody(arm.model, arm.data, jac[:3], jac[3:], arm.flange.id)
+            twist = jac[:, 2] * .05
+            _, predicted, _ = stream.step(frame, -twist, None, 50, .5, reference="BASE")
+            self.assertLess(predicted[2], q[2])
+            if angle >= 160.:
+                with self.assertRaisesRegex(MotionStop, "J3 LIMIT"):
+                    stream.step(frame, twist, None, 50, .5, reference="BASE")
+
     def test_fixed_target_with_feedback_jitter(self):
         """Check a fixed wire pose and a fresh residual estimate without encoder drift."""
         import numpy as np
@@ -1068,12 +1484,40 @@ class CartesianTest(unittest.TestCase):
             with self.assertRaisesRegex(Interlock, "INVALID HOLD"):
                 stream.step(frame, twist, previous, 50, .5, hold=True)
         frame.tcp = (xyz[0]+.01, *frame.tcp[1:])
-        with self.assertRaisesRegex(Interlock, "TCP STEP"):
-            stream.step(frame, ZERO, target, 50, .5, hold=True)
-        frame.tcp = (*xyz, *frame.tcp[3:])
-        with patch.object(arm.mj, "mj_geomDistance", return_value=.009):
-            with self.assertRaisesRegex(Interlock, "COLLISION"):
+        held, predicted, _ = stream.step(frame, ZERO, target, 50, .5, hold=True)
+        self.assertEqual(held, target)
+        self.assertGreater(max(abs(a - b) for a, b in zip(predicted, angles)), math.radians(.375))
+        check_positions(predicted, arm.limits)
+        with patch.object(np.linalg, "lstsq", return_value=(np.full(6, math.nan),)):
+            with self.assertRaisesRegex(MotionStop, "NO JOINT ESTIMATE"):
                 stream.step(frame, ZERO, target, 50, .5, hold=True)
+
+    def test_self_contact_only(self):
+        """Ignore floor contacts but still reject simultaneous link contacts."""
+        arm = ArmModel(Path(__file__).resolve().parents[3] / "sim/robots/dobot_nova5/scene.xml")
+        arm.pose((0., 2.4, 1.2, -2.7, -1.8, 0.))
+        floor = arm.model.geom("floor").id
+        self.assertTrue(arm.data.ncon)
+        self.assertTrue(all(floor in contact.geom for contact in arm.data.contact))
+        for angles in ((0., 1.8, -1.5, 2.4, -2.4, 0.), (0., 2.7, 1.2, .9, .3, 0.)):
+            with self.assertRaisesRegex(Interlock, "MODEL CONTACT"):
+                arm.pose(angles)
+
+    def test_close_links_without_contact(self):
+        """Accept sub-centimeter link clearance for both moving and held targets."""
+        arm = ArmModel(Path(__file__).resolve().parents[3] / "sim/robots/dobot_nova5/scene.xml")
+        angles = (0., 1.8, -1.5, 2.4, -2.08, 0.)
+        xyz, quat = arm.pose(angles)
+        gap = arm.mj.mj_geomDistance(arm.model, arm.data, arm.model.geom("Link3_collision").id,
+                                     arm.model.geom("Link6_collision").id, .02, None)
+        self.assertTrue(0. < gap < .01)
+        frame = SimpleNamespace(tcp=(*xyz, *quat[1:], quat[0]), rpy_deg=self.cart.rpy(self.cart._rotation(quat)),
+                                position=angles, velocity=ZERO, mode=5, collision=False, error=False,
+                                paused=False, unloaded=True)
+        stream = self.cart.ToolStream(arm)
+        target, _, _ = stream.step(frame, joints(.001), None, 50, .5)
+        held, _, _ = stream.step(frame, ZERO, target, 50, .5, hold=True)
+        self.assertEqual(held, target)
 
     def test_simultaneous_twist(self):
         """Use the measured body rotation for translation and angular velocity."""
@@ -1102,9 +1546,9 @@ class CartesianTest(unittest.TestCase):
             np.testing.assert_allclose(self.cart.quaternion(angles), expected, rtol=0., atol=1e-14)
 
     def test_tool_speed_presets(self):
-        """Apply the startup, maximum and precision scales to a full-period tool step."""
+        """Apply the startup, maximum and minimum scales to a full-period tool step."""
         frame = self.feedback((0., 0., 0.))
-        for scale, mm, degrees in ((.5, 1.5, .45), (1., 3., .90), (.1, .3, .09)):
+        for scale, mm, degrees in ((.5, 12., 3.60), (1., 24., 7.20), (.1, 2.4, .72)):
             twist = (MAX_LINEAR * scale, 0., 0., MAX_ANGULAR * scale, 0., 0.)
             pose = self.cart.servo_pose(frame, twist, None, scale)
             self.assertEqual(pose, (121. + mm, -250., 470., degrees, 0., 0.))
@@ -1133,27 +1577,27 @@ class CartesianTest(unittest.TestCase):
                 check_step(angles, forecast, arm.limits, period=SERVO_P_PERIOD, percent=100)
                 self.assertEqual(pose, self.cart.servo_pose(frame, bounded, None, 1.))
         self.assertTrue(limited)
-        with patch.object(arm.mj, "mj_geomDistance", return_value=.009):
-            with self.assertRaisesRegex(Interlock, "COLLISION"):
-                stream.step(frame, twist, None, 100, 1.)
 
     def test_reference_and_speed(self):
-        """Check measured and successive targets, including the RB speed fraction."""
-        for previous in ((120., -250., 470., 0., 0., 90.2), (121., -250., 470., 0., 0., 90.5)):
-            with self.assertRaisesRegex(Interlock, "TCP STEP"):
-                self.cart.servo_pose(self.frame, ZERO, previous, .2)
-        for target in (joints(.005), (0., 0., 0., 0., 0., math.radians(1.5))):
-            self.cart.servo_pose(self.frame, target, None, .2)
-            with self.assertRaisesRegex(Interlock, "TCP STEP"):
-                self.cart.servo_pose(self.frame, target, None, .04)
+        """Accept changes in speed and prior target while rejecting invalid wire values."""
+        for previous in ((119., -250., 470., 0., 0., 90.2), (121., -250., 470., 0., 0., 90.8)):
+            self.assertEqual(self.cart.servo_pose(self.frame, ZERO, previous, .1),
+                             self.cart.servo_pose(self.frame, ZERO, None, .1))
+        for target in (joints(.01), (0., 0., 0., 0., 0., math.radians(3.))):
+            self.assertEqual(self.cart.servo_pose(self.frame, target, None, .1),
+                             self.cart.servo_pose(self.frame, target, None, .02))
+        with self.assertRaisesRegex(Interlock, "INVALID SPEED"):
+            self.cart.servo_pose(self.frame, joints(math.nan), None, .1)
+        with self.assertRaisesRegex(Interlock, "CHECK FRAME"):
+            self.cart.servo_pose(self.frame, ZERO, joints(math.inf), .1)
         for field in ("tcp", "rpy_deg"):
             frame = self.feedback((0., 0., 0.))
             setattr(frame, field, None)
             with self.assertRaisesRegex(Interlock, "CHECK FRAME"):
-                self.cart.servo_pose(frame, ZERO, None, .2)
+                self.cart.servo_pose(frame, ZERO, None, .1)
 
     def test_wrist_directions(self):
-        """Use direction feasibility instead of excluding a fixed J5 interval."""
+        """Allow finite least-squares estimates even at a rank-deficient wrist."""
         import numpy as np
 
         scene = Path(__file__).resolve().parents[3] / "sim/robots/dobot_nova5/scene.xml"
@@ -1165,21 +1609,12 @@ class CartesianTest(unittest.TestCase):
             frame = SimpleNamespace(tcp=(*xyz, *quat[1:], quat[0]), rpy_deg=self.cart.rpy(self.cart._rotation(quat)),
                                     position=q, velocity=ZERO, mode=4, collision=False, error=False,
                                     paused=False, unloaded=True)
-            allowed = 0
             for axis in range(6):
                 for sign in (-1, 1):
                     twist = np.eye(6)[axis] * sign * (MAX_LINEAR if axis < 3 else MAX_ANGULAR) * .5
-                    try:
-                        _, estimate, _ = stream.step(frame, twist, None, 50, .5)
-                    except MotionStop as exc:
-                        self.assertEqual(str(exc), "NO JOINT ESTIMATE")
-                    else:
-                        allowed += 1
-                        check_step(q, estimate, arm.limits, percent=50, period=SERVO_P_PERIOD)
-            if wrist:
-                self.assertEqual(allowed, 12)
-            else:
-                self.assertTrue(0 < allowed < 12)
+                    _, estimate, bounded = stream.step(frame, twist, None, 50, .5)
+                    self.assertGreater(sign * bounded[axis], 0.)
+                    check_positions(estimate, arm.limits)
 
     def test_euler_boundaries(self):
         """Follow the short physical rotation across either Euler wrap direction."""
@@ -1212,6 +1647,39 @@ class CartesianTest(unittest.TestCase):
         self.assertAlmostEqual(math.degrees(2 * math.acos(dot)), .45, places=5)
 
 
+class SessionProfileTest(unittest.TestCase):
+    """Check payload selection without accessing the operator's home directory."""
+
+    def test_missing_profile(self):
+        """Keep preview and bare-arm support but never enable a linked arm unconfigured."""
+        from tempfile import TemporaryDirectory
+        from dobot_nova5_moveit.teleoperation.payload import session_profile
+
+        with TemporaryDirectory() as directory, patch.object(Path, "home", return_value=Path(directory)):
+            self.assertEqual(session_profile("", linked=False, live=True), "")
+            self.assertEqual(session_profile("", linked=True, live=False), "")
+            with self.assertRaisesRegex(ValueError, "Missing calibrated"):
+                session_profile("", linked=True, live=True)
+
+    def test_local_profile(self):
+        """Select calibrated data by default and still validate overrides and simulation files."""
+        from tempfile import TemporaryDirectory
+        from dobot_nova5_moveit.teleoperation.payload import load_payload, session_profile
+
+        with TemporaryDirectory() as directory, patch.object(Path, "home", return_value=Path(directory)):
+            profile = Path(directory) / ".config/dobot_nova5/ctag2f120d_418_01.yaml"
+            profile.parent.mkdir(parents=True)
+            profile.write_text("source: commissioned\nmass_kg: 1.2\ncenter_mm: [1, 2, 3]\n")
+            for live in (True, False):
+                selected = session_profile("", linked=True, live=live)
+                self.assertEqual(load_payload(selected, live), (1.2, 1., 2., 3.))
+            self.assertEqual(session_profile("other.yaml", linked=True, live=True), "other.yaml")
+            self.assertEqual(session_profile("", linked=False, live=True), "")
+            profile.write_text(profile.read_text().replace("commissioned", "simulation"))
+            with self.assertRaisesRegex(ValueError, "Simulation"):
+                load_payload(session_profile("", linked=True, live=True), True)
+
+
 class AlarmTest(unittest.TestCase):
     """Check the SDK alarm transport and recovery guard without contacting hardware."""
 
@@ -1225,16 +1693,16 @@ class AlarmTest(unittest.TestCase):
         self.recovery = alarms.AlarmRecovery("localhost", self.actions)
         self.recovery.reader.poll = Mock(return_value=("Alarm", ALARM, True))
         self.frame = SimpleNamespace(mode=9, enabled=True, error=True, inactive=True, paused=False,
-                                     unloaded=True, tcp=ZERO, velocity=ZERO, collision=False)
+                                     unloaded=True, tcp=ZERO, velocity=ZERO, collision=False, safety_stops_released=True)
         self.check = Mock()
         self.now = 1.
 
-    def tick(self, *keys, count=1, available=True):
+    def tick(self, *keys, count=1, available=True, axes=ZERO):
         """Advance both the controller and the Xbox by the same number of frames."""
         buttons = [int(i in keys) for i in range(15)]
         for _ in range(count):
             self.now += .02
-            self.actions.receive(ZERO, buttons, self.now, available)
+            self.actions.receive(axes, buttons, self.now, available)
             with patch.object(alarms.time, "monotonic", return_value=self.now):
                 state = self.recovery.update(self.now, self.now, self.frame, self.check)
         return state
@@ -1242,7 +1710,7 @@ class AlarmTest(unittest.TestCase):
     def hold(self):
         """Complete exactly one manual confirmation up to the final alarm lookup."""
         self.assertEqual(self.tick(count=22), "ALARM READY")
-        self.assertEqual(self.tick(MENU, L3, count=99), "HOLD MENU+L3")
+        self.assertEqual(self.tick(MENU, L3, count=25), "HOLD MENU+L3")
         self.connect.assert_not_called()
         for _ in range(5):
             if self.tick(MENU, L3) == "ALARM CHECK":
@@ -1251,7 +1719,7 @@ class AlarmTest(unittest.TestCase):
         self.socket.sendall.assert_not_called()
 
     def test_read_only_details(self):
-        """Never change language or infer clearance from empty, mixed or unsafe alarms."""
+        """Reject incomplete snapshots without changing the controller language."""
         with patch.object(alarms, "HTTPConnection") as http:
             response = http.return_value.getresponse.return_value
             response.status = 200
@@ -1259,8 +1727,8 @@ class AlarmTest(unittest.TestCase):
             self.assertEqual(alarms.read_alarm("localhost"), ("预处理规划位置接近肩奇异点", ALARM))
             http.return_value.request.assert_called_once_with("GET", "/protocol/getAlarm")
             http.return_value.close.assert_called_once()
-            for entries in ([], [ALARM, ALARM], [dict(ALARM, mode="安全报警")],
-                            [dict(ALARM, description="急停")], [dict(ALARM, timestamp=None)], [None]):
+            for entries in ([], [ALARM, None], [dict(ALARM, id="1")], [dict(ALARM, description="")],
+                            [dict(ALARM, timestamp=None)], [None]):
                 response.read.return_value = json.dumps({"errMsg": entries}).encode()
                 self.assertIsNone(alarms.read_alarm("localhost")[1])
             response.read.return_value = b"{}"
@@ -1269,19 +1737,66 @@ class AlarmTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 alarms.read_alarm("localhost")
 
-    def test_button_alarm_identity(self):
-        """Allow only a timestamped single alarm matching the button code and category."""
+    def test_alarm_snapshot(self):
+        """Keep mixed alarm records intact, including the non-leading identities."""
         with patch.object(alarms, "HTTPConnection") as http:
             response = http.return_value.getresponse.return_value
             response.status = 200
-            response.read.return_value = json.dumps({"errMsg": [ESTOP]}).encode()
-            self.assertEqual(alarms.read_alarm("localhost"), (ESTOP["description"], ESTOP))
-            for entries in ([ESTOP, ALARM], [ESTOP, ESTOP], [dict(ESTOP, id=1538)],
-                            [dict(ESTOP, date=None)], [dict(ESTOP, mode="算法错误")],
-                            [dict(ESTOP, description="防护停止")], [dict(ESTOP, id="1537")],
-                            [dict(ESTOP, description="急停按钮被拍下,目标点位:其他报警")]):
-                response.read.return_value = json.dumps({"errMsg": entries}).encode()
-                self.assertIsNone(alarms.read_alarm("localhost")[1])
+            response.read.return_value = json.dumps({"errMsg": [ESTOP, ALARM]}).encode()
+            title, records = alarms.read_alarm("localhost")
+            self.assertIn("共 2 条", title)
+            self.assertEqual(records, (ESTOP, ALARM))
+            response.read.return_value = json.dumps({"errMsg": [dict(ESTOP, date=None)]}).encode()
+            self.assertIsNone(alarms.read_alarm("localhost")[1])
+
+    def test_disabled_general_clear(self):
+        """Accept 134 once while disabled and never enable or resume the robot."""
+        fault = dict(ALARM, id=134, description="机器人无法保持静止")
+        self.recovery.reader.poll.return_value = ("134", fault, True)
+        self.assertEqual(self.tick(count=22), "ALARM ONSITE")
+        self.frame.enabled = False
+        self.hold()
+        self.socket.recv.return_value = b"0,{},ClearError();"
+        self.assertEqual(self.tick(MENU, L3), "CLEARING")
+        self.frame.mode, self.frame.error = 4, False
+        self.assertEqual(self.tick(), "")
+        self.socket.sendall.assert_called_once_with(b"ClearError()")
+
+    def test_pending_payload_clear(self):
+        """Allow one manual 134 clear before EnableRobot has installed the tool data."""
+        fault = dict(ALARM, id=134, description="机器人无法保持静止")
+        self.recovery.reader.poll.return_value = ("134", fault, True)
+        self.frame.enabled = False
+        self.frame.expected_payload = (1.712, 0., 2.6, 115.9)
+        self.frame.payload = (0.,) * 4
+        self.hold()
+        self.assertTrue(alarms.stationary(self.frame))
+        self.socket.recv.return_value = b"0,{},ClearError();"
+        self.assertEqual(self.tick(MENU, L3), "CLEARING")
+        self.frame.mode, self.frame.error = 4, False
+        self.assertEqual(self.tick(), "")
+        self.socket.sendall.assert_called_once_with(b"ClearError()")
+
+    def test_mixed_clear(self):
+        """Require disabled drives and released stops before clearing a batch."""
+        self.recovery.reader.poll.return_value = ("Mixed", (ALARM, ESTOP), True)
+        self.assertEqual(self.tick(count=22), "ALARM ONSITE")
+        self.frame.enabled = self.frame.safety_stops_released = False
+        self.assertEqual(self.tick(MENU, L3, count=35), "CHECK SAFETY")
+        self.frame.safety_stops_released = True
+        self.hold()
+        self.socket.recv.return_value = b"0,{},ClearError();"
+        self.assertEqual(self.tick(MENU, L3), "CLEARING")
+        self.socket.sendall.assert_called_once_with(b"ClearError()")
+
+    def test_changed_batch(self):
+        """Cancel the gesture when only the second alarm changes."""
+        self.frame.enabled = False
+        self.recovery.reader.poll.return_value = ("Mixed", (ESTOP, ALARM), True)
+        self.hold()
+        self.recovery.reader.poll.return_value = ("Mixed", (ESTOP, dict(ALARM, timestamp=999)), True)
+        self.tick(MENU, L3, count=35)
+        self.socket.sendall.assert_not_called()
 
     def released_button(self):
         """Simulate a latched button alarm after physical release with drives disabled."""
@@ -1371,6 +1886,17 @@ class AlarmTest(unittest.TestCase):
         with self.assertRaises(Rejected):
             self.recovery.channel.disable_after_clear()
 
+    def test_clear_with_deflected_sticks(self):
+        """Keep counting Menu+L3 when clicking the stick changes its position."""
+        self.frame.enabled = False
+        self.assertEqual(self.tick(count=22, axes=joints(.7)), "ALARM READY")
+        self.tick(MENU, axes=joints(.8))
+        self.tick(MENU, L3, count=25, axes=joints(-.5))
+        self.socket.sendall.assert_not_called()
+        self.socket.recv.return_value = b"0,{},ClearError();"
+        self.tick(MENU, L3, count=5, axes=(.8, .5, -.4, .3, 0., 0.))
+        self.socket.sendall.assert_called_once_with(b"ClearError()")
+
     def test_disabled_alarm(self):
         """Skip disable when the controller reports that drives are already off."""
         self.frame.enabled = False
@@ -1392,10 +1918,93 @@ class AlarmTest(unittest.TestCase):
             self.tick(MENU, L3, count=105)
             setattr(self.frame, key, saved)
         self.tick(count=22)
-        self.tick(MENU, L3, count=80)
+        self.tick(MENU, L3, count=20)
         self.tick(MENU, L3, available=False)
         self.tick(MENU, L3, count=130)
         self.connect.assert_not_called()
+
+    def test_pause_before_l3(self):
+        """Preserve neutral readiness across a pause between Menu and L3."""
+        self.assertEqual(self.tick(count=22), "ALARM READY")
+        self.tick(MENU, count=3)
+        self.frame.paused = True
+        self.assertEqual(self.tick(MENU), "ALARM WAIT")
+        self.assertEqual(self.tick(MENU, L3), "ALARM STABILIZING")
+        self.frame.paused = False
+        self.assertEqual(self.tick(MENU, L3, count=24), "HOLD MENU+L3")
+        self.connect.assert_not_called()
+        self.assertEqual(self.tick(MENU, L3), "ALARM CHECK")
+        self.socket.recv.return_value = b"0,{},ClearError();"
+        self.assertEqual(self.tick(MENU, L3), "CLEARING")
+        self.socket.sendall.assert_called_once_with(b"ClearError()")
+
+    def test_menu_prefix_expires(self):
+        """Do not accept L3 after a prolonged pause with only Menu held."""
+        self.tick(count=22)
+        self.frame.paused = True
+        self.tick(MENU, count=60)
+        self.frame.paused = False
+        self.assertEqual(self.tick(MENU, L3, count=45), "ALARM RELEASE")
+        self.connect.assert_not_called()
+
+    def test_initial_pause_blocks_chord(self):
+        """Reject a chord started before the first confirmed quiet interval."""
+        self.frame.paused = True
+        self.tick(count=22)
+        self.tick(MENU, L3, count=3)
+        self.frame.paused = False
+        self.assertEqual(self.tick(MENU, L3, count=45), "ALARM RELEASE")
+        self.connect.assert_not_called()
+
+    def test_pause_during_hold(self):
+        """Keep the original hold time across a brief pause without sending early."""
+        self.tick(count=22)
+        self.tick(MENU, L3, count=2)
+        self.frame.paused = True
+        self.assertEqual(self.tick(MENU, L3), "ALARM STABILIZING")
+        self.frame.paused = False
+        self.assertEqual(self.tick(MENU, L3, count=22), "HOLD MENU+L3")
+        self.connect.assert_not_called()
+        self.assertEqual(self.tick(MENU, L3), "ALARM CHECK")
+        self.socket.sendall.assert_not_called()
+
+    def test_pause_during_lookup(self):
+        """Requalify the queue and repeat the lookup before a single clear."""
+        self.hold()
+        self.frame.paused = True
+        self.assertEqual(self.tick(MENU, L3), "ALARM STABILIZING")
+        self.socket.close.assert_called_once()
+        self.frame.paused = False
+        self.assertEqual(self.tick(MENU, L3, count=15), "ALARM STABILIZING")
+        self.assertEqual(self.tick(MENU, L3), "ALARM CHECK")
+        self.assertEqual(self.connect.call_count, 2)
+        self.recovery.reader.poll.return_value = ("Alarm", ALARM, False)
+        self.assertEqual(self.tick(MENU, L3), "ALARM CHECK")
+        self.socket.sendall.assert_not_called()
+        self.recovery.reader.poll.return_value = ("Alarm", ALARM, True)
+        self.socket.recv.return_value = b"0,{},ClearError();"
+        self.assertEqual(self.tick(MENU, L3), "CLEARING")
+        self.socket.sendall.assert_called_once_with(b"ClearError()")
+
+    def test_pause_cancellation(self):
+        """Prevent delayed clears after release, movement or a sustained pause."""
+        for reason in ("release", "motion", "timeout"):
+            with self.subTest(reason=reason):
+                self.tick(count=22)
+                self.tick(MENU, L3, count=23)
+                self.frame.paused = True
+                self.assertEqual(self.tick(MENU, L3, count=5), "ALARM STABILIZING")
+                if reason == "release":
+                    self.tick()
+                elif reason == "motion":
+                    self.frame.inactive = False
+                    self.tick(MENU, L3)
+                    self.frame.inactive = True
+                else:
+                    self.tick(MENU, L3, count=55)
+                self.frame.paused = False
+                self.assertEqual(self.tick(MENU, L3, count=45), "ALARM RELEASE")
+                self.connect.assert_not_called()
 
     def test_changed_alarm(self):
         """Drop the entire chord when the controller reports another incident."""
@@ -1449,6 +2058,19 @@ class DashboardTest(unittest.TestCase):
         self.client.disable()
         self.assertFalse(self.client.owned)
         self.assertEqual([call.args[0] for call in self.sock.sendall.call_args_list], commands)
+
+    def test_checked_payload(self):
+        """Verify all five arguments through the real SDK against a mock socket."""
+        from dobot_nova5_moveit.teleoperation.payload import load_payload
+
+        profile = Path(__file__).resolve().parents[1] / "config/teleoperation/ctag2f120d_418_01.yaml"
+        with self.assertRaises(ValueError):
+            load_payload(profile, live=True)
+        values = load_payload(profile, live=False)
+        command = b"EnableRobot(1.712000,0.000000,2.600000,115.900000,1)"
+        self.sock.recv.return_value = b"0,{}," + command + b";"
+        self.client.enable(values)
+        self.sock.sendall.assert_called_once_with(command)
 
     def test_official_sdk_never_replays(self):
         """Exercise Dobot's real ServoP method while forbidding SDK reconnection."""
@@ -1507,11 +2129,49 @@ class DashboardTest(unittest.TestCase):
                 self.client.move_pose(invalid)
         self.sock.recv.side_effect = [b"0,{},", command + b";", b"0,{},Stop();"]
         self.client.move_pose(pose)
+        self.assertTrue(self.client.poll_pose())
         self.client.stop()
         with self.assertRaises(OSError):
             self.client.move_pose(pose)
         self.assertTrue(self.client.poll_stop())
         self.assertEqual([c.args[0] for c in self.sock.sendall.call_args_list], [command, b"Stop()"])
+
+    def test_late_pose_before_stop(self):
+        """Drain exactly the pending echo even across partial and coalesced reads."""
+        self.client.owned = True
+        self.client.move_pose(ZERO)
+        point = self.sock.sendall.call_args.args[0]
+        self.sock.recv.side_effect = [b"0,{392},Ser", BlockingIOError(),
+                                     point[3:] + b";", BlockingIOError(), b"0,{},Stop();"]
+        self.assertFalse(self.client.poll_pose())
+        with self.assertRaises(OSError):
+            self.client.move_pose(ZERO)
+        self.client.stop()
+        self.assertFalse(self.client.poll_stop())
+        self.assertTrue(self.client.poll_stop())
+        self.assertEqual(self.sock.sendall.call_count, 2)
+
+    def test_disable_with_outstanding_pose(self):
+        """Send urgent Stop and disable before waiting for the delayed ServoP."""
+        self.client.owned = True
+        self.client.move_pose(ZERO)
+        point = self.sock.sendall.call_args.args[0]
+        self.client.stop()
+        self.sock.recv.assert_not_called()
+        self.sock.recv.return_value = b"0,{392}," + point + b";0,{},Stop();0,{},DisableRobot();"
+        self.client.disable()
+        self.assertFalse(self.client.owned)
+        self.assertEqual([c.args[0] for c in self.sock.sendall.call_args_list],
+                         [point, b"Stop()", b"DisableRobot()"])
+
+    def test_wrong_late_pose(self):
+        """Never treat an unrelated response as the outstanding command."""
+        self.client.owned = True
+        self.client.move_pose(ZERO)
+        self.client.stop()
+        self.sock.recv.return_value = b"0,{},ServoP(123);0,{},Stop();"
+        with self.assertRaisesRegex(OSError, "Unmatched Stop"):
+            self.client.poll_stop()
 
     def test_cartesian_failure(self):
         """Never replay, fall back to joints or assume an unacknowledged point stopped."""
@@ -1519,8 +2179,9 @@ class DashboardTest(unittest.TestCase):
         for result in (b"", TimeoutError(), b"0,{},ServoJ();", b"-1,{},ServoP(" + b"0.000000," * 6 + b"t=0.030000);"):
             self.sock.reset_mock()
             self.sock.recv.side_effect = [result, b"0,{},Stop();"]
+            self.client.move_pose(ZERO)
             with self.assertRaises((OSError, Rejected)):
-                self.client.move_pose(ZERO)
+                self.client.poll_pose()
             self.assertTrue(self.client.moving)
             self.client.stop()
             self.assertTrue(self.client.poll_stop())

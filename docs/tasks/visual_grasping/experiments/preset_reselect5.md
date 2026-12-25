@@ -67,7 +67,7 @@
 
 ## 复现
 
-在独立的仿真工作区准备[周向预设库](../guides/cad_presets.md)。保留 [tabletop.yaml](../../../../src/visual_grasping/config/tabletop.yaml) 的 `preset.max_reselections: 5`，在该工作区的 [simulation.yaml](../../../../src/visual_grasping/config/simulation.yaml) 中将 `gripper_controller.ros__parameters.stall_velocity_threshold` 设为 `0.12`。按[构建 ROS 包](../simulation.md#构建-ros-包)安装，再按[批量评测准备](../benchmarks/paired.md)启动 SAM 3。本次运行使用临时安装副本，常规工作区仍使用 0.010 rad/s。
+在独立的仿真工作区准备[周向预设库](../guides/cad_presets.md)。保留 [tabletop.yaml](../../../../src/visual_grasping/config/tabletop.yaml) 的 `preset.max_reselections: 5`，在该工作区的 [simulation.yaml](../../../../src/visual_grasping/config/simulation.yaml) 中将 `gripper_controller.ros__parameters.stall_velocity_threshold` 设为 `0.12`。按[构建 ROS 包](../simulation.md#构建-ros-包)安装，再按[批量评测准备](../benchmarks/paired.md)启动 SAM 3。本次运行使用临时安装副本，当时常规工作区使用 0.010 rad/s。
 
 ```bash
 out="results/visual_grasping/benchmarks/preset_reselect5_stall012_$(date +%Y%m%d_%H%M%S)"

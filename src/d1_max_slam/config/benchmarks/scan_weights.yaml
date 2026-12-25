@@ -1,0 +1,8 @@
+# Compare individual changes against the short horizon and a combined setting.
+h75: {}
+h15: {horizon: 1.5}
+c4: {horizon: 1.5, collision: 4.0}
+f4: {horizon: 1.5, fitness: 4.0}
+d30: {horizon: 1.5, clearance: 0.30}
+z20: {horizon: 1.5, up: 0.20}
+mix: {horizon: 1.5, collision: 4.0, fitness: 4.0, clearance: 0.30, up: 0.20}

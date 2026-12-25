@@ -6,6 +6,24 @@
 
 | 主题 | 直接查看 |
 | --- | --- |
+| [IK 插值 MPC 的完整静止组对照](ik_static_optimized.md) | [抓起与抓放](ik_static_optimized.md#抓起与抓放) · [失败分析](ik_static_optimized.md#失败分析) · [复现](ik_static_optimized.md#复现) |
+| [IK 插值 MPC 的四个失败摆位复测](ik_targeted.md) | [分项结果](ik_targeted.md#分项结果) · [组合复测](ik_targeted.md#组合复测) · [复现](ik_targeted.md#复现) |
+| [FoundationPose 与 M3T 静止对照](tracker_static.md) | [抓起与抓放](tracker_static.md#抓起与抓放) · [跟踪误差与耗时](tracker_static.md#跟踪误差与耗时) · [失败分析](tracker_static.md#失败分析) · [复现](tracker_static.md#复现) |
+| [已知 CAD 的三种跟踪器](cad_trackers.md) | [五个失跟摆位](cad_trackers.md#结果) · [M3T 仅记录校验](cad_trackers.md#b-线仅记录-sam-21-校验) · [原失败路径回放](cad_trackers.md#原失败路径上的连续跟踪) · [复现](cad_trackers.md#复现) |
+| [IK 插值修正 MPC 的静止抓取](ik_static.md) | [完整静止评测](ik_static.md#完整静止评测) · [单次闭爪、闭爪期间跟随与目标预测](ik_static.md#逐项对照) · [复现](ik_static.md#复现) · [带物退出](ik_static.md#五个静止失败用例复测) · [单目标进近复测](ik_static.md#单目标进近复测) · [轴对称跟踪复测](ik_static.md#轴对称跟踪复测) · [终点评分复测](ik_static.md#抓取终点评分复测) · [重规划与抓法重选复测](ik_static.md#重规划与抓法重选复测) · [进近视野与指尖净空复测](ik_static.md#进近视野与指尖净空复测) |
+| [无 MPC 的两条抓取路线](direct_motion.md) | [试验条件](direct_motion.md#试验条件) · [抓起与抓放](direct_motion.md#抓起与抓放) · [失败分析](direct_motion.md#失败分析) |
+| [MPC 进近和指令超时](mpc_timeouts.md) | [底座接触对照](mpc_timeouts.md#底座接触对照) · [指令超时复测](mpc_timeouts.md#指令超时复测) · [复测命令](mpc_timeouts.md#复测命令) |
+| [球面预设抓法与向基座收回的抬升](spherical_presets.md) | [方向覆盖](spherical_presets.md#方向覆盖) · [初始规划与静止执行](spherical_presets.md#初始规划与静止执行) · [复测条件](spherical_presets.md#复测条件) |
+| [静止场景闭爪超时](gripper_contact.md) | [物理参数对照](gripper_contact.md#物理参数对照) · [ROS 控制器复测](gripper_contact.md#ros-控制器复测) · [复现](gripper_contact.md#复现) |
+| [24 个物体的静止与持续底座扰动对照](preset_motion.md) | [抓起与抓放](preset_motion.md#条件与计数) · [扰动组失败](preset_motion.md#扰动组的失败位置) · [静止组失败](preset_motion.md#静止组的失败位置) · [初始规划失败](preset_motion.md#初始规划失败复核) · [后续验证](preset_motion.md#不可用与后续验证) |
+| [夹爪停滞速度阈值对照](gripper_stall.md) | [抓放结果](gripper_stall.md#抓放结果) · [固定姿态闭爪](gripper_stall.md#固定姿态闭爪) · [复现](gripper_stall.md#复现) |
+| [三种 MPC 的抓取实验](mpc.md) | [连续平移与底座扰动](mpc.md#连续平移与底座扰动) · [历史瞬移对照](mpc.md#端到端结果) · [cuRobo](mpc.md#curobo-路径修正) · [控制器检查](mpc.md#控制器检查) · [复现](mpc.md#复现) |
+| [FoundationPose 跟踪时仅记录 SAM 2.1 校验](sam2_log_only.md) | [抓起与抓放](sam2_log_only.md#抓起与抓放) · [跟踪误差](sam2_log_only.md#跟踪误差) · [复现与结果](sam2_log_only.md#复现与结果) |
+| [路径引导、候选评分与伺服停滞恢复](path_recovery.md) | [抓起与抓放](path_recovery.md#抓起与抓放) · [失败复核](path_recovery.md#失败复核) · [复现与结果](path_recovery.md#复现与结果) |
+| [Nova 5 初始观察姿态与进近遮挡](observation_pose.md) | [首帧视野](observation_pose.md#首帧视野) · [进近试验](observation_pose.md#进近试验) · [底座后移 50 mm](observation_pose.md#底座后移-50-mm) · [桌外斜视](observation_pose.md#桌外斜视) · [夹爪与前臂间隙](observation_pose.md#增大夹爪与前臂的间隙) · [后移 310 mm 的抓放评测](observation_pose.md#后移-310-mm-的抓放评测) · [复现候选姿态](observation_pose.md#复现候选姿态) |
+| [FoundationPose 全开进近复测](full_open_approach.md) | [抓起与抓放](full_open_approach.md#抓起与抓放) · [失败复核](full_open_approach.md#失败复核) · [腕部遮挡](full_open_approach.md#腕部遮挡) · [复现与结果](full_open_approach.md#复现与结果) |
+| [按抓法调节开口的三种进近策略](approach_strategies.md) | [抓起与抓放](approach_strategies.md#抓起与抓放) · [腕部视野](approach_strategies.md#腕部视野) · [进近与交接](approach_strategies.md#进近与交接) · [复现与结果](approach_strategies.md#复现与结果) |
+| [旧版近距离伺服与分阶段闭环对照](visual_servoing.md) | [抓起与抓放](visual_servoing.md#抓起与抓放) · [伺服阶段复核](visual_servoing.md#伺服阶段复核) · [复现与结果](visual_servoing.md#复现与结果) |
 | [FoundationPose 进近时的旋转漂移](foundationpose_drift.md) | [在线记录](foundationpose_drift.md#在线记录) · [固定画面与轮廓验证](foundationpose_drift.md#固定画面与轮廓验证) · [视角对照](foundationpose_drift.md#视角对照) · [跟踪初值对照](foundationpose_drift.md#跟踪初值对照) |
 | [首帧修正阈值仅记日志后的抓取复测](motion_logging.md) | [抓起与抓放](motion_logging.md#抓起与抓放) · [上轮触发旋转保护的四例](motion_logging.md#上轮触发旋转保护的四例) · [复现](motion_logging.md#复现) |
 | [Gemini 305 安装角 0° 的抓取评测](wrist_zero.md) | [抓起与抓放](wrist_zero.md#抓起与抓放) · [失败复核](wrist_zero.md#失败复核) · [遮挡对照](wrist_zero.md#遮挡对照) · [复现](wrist_zero.md#复现) |
@@ -37,6 +55,7 @@
 
 | 验证内容 | 已观察到的结果 |
 |---|---|
+| [球面抓法与抬升路径](spherical_presets.md) | 28 个物体共 4,279 个抓法。原 11 例规划失败均通过预检，其中 6 例静止记录实际抓起 5 次 |
 | [Gemini 305 支架抬高 32°](raised_wrist.md) | 相同的 28 例中，持续跟踪丢失从 5 例降至 0 例。抓起从 18 次增至 19 次，严格抓放从 16 次增至 17 次 |
 | [最多重选五次与合爪停滞阈值](preset_reselect5.md) | 28 例抓起从 13 次增至 18 次，严格抓放从 12 次增至 16 次。3 例完成重选，单例最多使用 2 次机会 |
 | [CAD 网格与周向抓法](cad_presets.md) | 28 个物体共 720 个抓法。原先 4 次抬升或撤回失败均恢复，另有 6 次由成功转为失败，严格成功从 14/28 变为 12/28 |

@@ -271,7 +271,9 @@ function renderMapping(map) {
   const mode = choice('algorithm'), frontOnly = mode !== 'kiss_slam';
   $('lidar').disabled = locked || busy || !online || frontOnly;
   $('frontDetail').textContent = frontOnly ? '前置 AIRY 与内置 IMU' : '仅使用前置 AIRY';
-  $('algorithmNote').textContent = !map.fast_available ? '板端未安装 FAST-LIO，当前可使用 KISS-SLAM。' :
+  $('algorithmNote').textContent = !map.fast_available ? '板端未安装所选版本的 FAST-LIO，当前可使用 KISS-SLAM。' :
+    frontOnly && map.fast_variant === 'TRON2' ?
+    'TRON2 使用前置雷达，保存定位图和 PCT 源点云。请静止等待 IMU 初始化。' :
     mode === 'compare' ? '两套算法共用前置雷达，分别保存地图和轨迹。请静止等待 IMU 初始化。' :
     mode === 'fast_lio' ? '使用前置雷达与内置 IMU，初始化时请保持静止。' : '';
   $('algorithmNote').hidden = !$('algorithmNote').textContent;
@@ -300,7 +302,14 @@ function renderMapping(map) {
   }
   if (failed) notes.push('建图进程异常，请检查板端日志。');
   for (const [name,out] of outputs) {
-    if (out.map_scans) notes.push('FAST-LIO 地图 · '+out.map_scans+' 帧 · '+out.map_points.toLocaleString()+' 点');
+    if (out.tron2 && out.phase === 'saved') {
+      notes.push('定位图 · '+out.saved_maps['map.pcd'].toLocaleString()+' 点 · PCT 源点云 · '+
+                 out.saved_maps['map.pct-source.pcd'].toLocaleString()+' 点');
+    } else if (out.tron2 && out.map_scans) {
+      notes.push('TRON2 预览 · '+out.map_scans+' 帧 · 保存时使用全部配准帧');
+    } else if (out.map_scans) {
+      notes.push('FAST-LIO 地图 · '+out.map_scans+' 帧 · '+out.map_points.toLocaleString()+' 点');
+    }
     if (out.trajectory_incomplete) notes.push(algorithms[name]+' 轨迹文件异常，请检查存储空间。');
   }
   if (map.phase === 'save_error') notes.push('请检查存储空间后重试。已保存的地图不会重复写入。');

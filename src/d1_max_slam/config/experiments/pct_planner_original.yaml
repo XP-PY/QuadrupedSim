@@ -1,0 +1,12 @@
+task: global_planning
+algorithm: pct_planner_original
+use_sim_time: false
+map:
+  path: map.pickle  # Override with map_path:=... for a trusted, precomputed tomogram.
+  frame: map
+base_frame: base_link
+start:
+  mode: localization
+  max_age_s: 1.0
+goal:
+  mode: topic

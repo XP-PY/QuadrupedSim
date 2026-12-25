@@ -18,7 +18,9 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 import yaml
 
-from visual_grasping.configuration import CAMERA_MODELS, load_interactive, resolve_camera_model
+from visual_grasping.configuration import (
+    CAMERA_MODELS, SERVO_STRATEGIES, force_closure, load_interactive, resolve_camera_model,
+)
 from visual_grasping.interactive.inference import endpoints, healthy, listening
 from visual_grasping.simulation import tool_dimensions
 
@@ -129,9 +131,13 @@ def setup(context):
     ])
     arguments = {
         "scene": str(settings["scene"]), "headless": str(not options["mujoco"]).lower(),
-        "servo": str(pipeline["control_strategy"] == "visual_servoing").lower(),
+        "servo": str(pipeline["control_strategy"] in SERVO_STRATEGIES).lower(),
         "rviz": str(options["rviz"]).lower(),
         "camera_model": camera_model,
+        "motion_tests": LaunchConfiguration("motion_tests"),
+        "force_closure": str(force_closure(pipeline)).lower(),
+        "contact_force_n": str(pipeline.get("ik_interp_mpc", {}).get("contact_force_n", 2.)),
+        "contact_hold_s": str(pipeline.get("ik_interp_mpc", {}).get("contact_hold_s", .06)),
     }
     if options["rviz"]:
         layout = rviz_layout(package / "config/visual_grasping.rviz", options,
@@ -159,5 +165,6 @@ def generate_launch_description():
         DeclareLaunchArgument("camera_model", default_value="", choices=["", *CAMERA_MODELS]),
         DeclareLaunchArgument("strategy", default_value=""),
         DeclareLaunchArgument("evaluation", default_value="false", choices=["true", "false"]),
+        DeclareLaunchArgument("motion_tests", default_value="false", choices=["true", "false"]),
         OpaqueFunction(function=setup),
     ])

@@ -1,0 +1,20 @@
+# Display-only offline fit from the 2026-12-16 replay, in hardware name order.
+# q_mjcf = sign * q_encoder + offset_rad. Never apply this fit to motor commands.
+status: offline_candidate
+axes:
+  fr1_hip_roll:   {joint: FAR_ABAD_JOINT, sign: -1, offset_rad: 0.5235987755982988}
+  fr2_hip_pitch:  {joint: FAR_HIP_JOINT,  sign:  1, offset_rad: 2.443460952792061}
+  fr3_knee_pitch: {joint: FAR_KNEE_JOINT, sign: -1, offset_rad: -2.792526803190927}
+  fr4_foot:       {joint: FAR_FOOT_JOINT, sign:  1, offset_rad: 0.0}
+  fl1_hip_roll:   {joint: FBL_ABAD_JOINT, sign: -1, offset_rad: -0.5235987755982988}
+  fl2_hip_pitch:  {joint: FBL_HIP_JOINT,  sign: -1, offset_rad: 2.443460952792061}
+  fl3_knee_pitch: {joint: FBL_KNEE_JOINT, sign:  1, offset_rad: -2.792526803190927}
+  fl4_foot:       {joint: FBL_FOOT_JOINT, sign: -1, offset_rad: 0.0}
+  br1_hip_roll:   {joint: RAR_ABAD_JOINT, sign:  1, offset_rad: 0.5235987755982988}
+  br2_hip_pitch:  {joint: RAR_HIP_JOINT,  sign:  1, offset_rad: -2.443460952792061}
+  br3_knee_pitch: {joint: RAR_KNEE_JOINT, sign: -1, offset_rad: 2.792526803190927}
+  br4_foot:       {joint: RAR_FOOT_JOINT, sign:  1, offset_rad: 0.0}
+  bl1_hip_roll:   {joint: RBL_ABAD_JOINT, sign:  1, offset_rad: -0.5235987755982988}
+  bl2_hip_pitch:  {joint: RBL_HIP_JOINT,  sign: -1, offset_rad: -2.443460952792061}
+  bl3_knee_pitch: {joint: RBL_KNEE_JOINT, sign:  1, offset_rad: 2.792526803190927}
+  bl4_foot:       {joint: RBL_FOOT_JOINT, sign: -1, offset_rad: 0.0}

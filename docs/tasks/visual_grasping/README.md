@@ -13,6 +13,8 @@
 | `point2pose` | GraspGen-X 或 AnyGrasp 从当前点云生成候选，闭环进近时由 Point2Pose 跟踪 | [用像素点指定肉罐头](dynamic_grasping.md#示例一-在线生成抓法并抓取肉罐头) |
 | `preset` | FoundationPose 定位目标，将[离线筛选的抓法](guides/cad_presets.md)变换到当前场景，MoveIt 按 CAD 网格避碰 | [用文字指定红色方块](dynamic_grasping.md#示例二-用预设抓法抓取方块) |
 
+当前优先优化 [IK 插值修正 MPC 的静止抓取](experiments/ik_static.md)，其他控制器保留用于[对照](guides/mpc.md)。用 `bash scripts/visual_grasping/run.sh --compare --scene ycb --target mustard` 在同一目标上测试静止、连续平移和三种底座扰动。交互演示和历史复现仍支持其他控制器。
+
 ## 选择操作
 
 | 想做什么 | 从哪里开始 |
@@ -20,11 +22,13 @@
 | 理解首帧选抓法、跟踪物体和修正轨迹 | [两条路线的流程图与 Demo](dynamic_grasping.md) |
 | 建立已知物体的抓法库 | [从 CAD 批量生成](guides/cad_presets.md) · [在网页中手动编辑](../grasp_editor/README.md) |
 | 切换场景、控制策略或相机，查看结果 | [交互操作与 RViz](guides/interactive.md) |
+| 同时跟踪物体位姿和规划路径 | [模型预测路径跟随](guides/mpc.md) · [cuRobo 路径修正](guides/mpc.md#curobo-路径修正) · [实测记录](experiments/mpc.md) |
 | 手动启动节点、查看接口或更换算法 | [ROS 2 调试与源码](guides/ros.md) · [AnyGrasp 接入](guides/anygrasp.md) |
-| 对比静止和横移 20 mm 的抓放结果 | [四物体回归评测](benchmarks/regression.md) · `run.sh --compare` |
+| 对比 24 个物体在静止与底座晃动时的抓起率 | [多物体配对评测](benchmarks/paired.md#静止与底座扰动对照) · `run.sh --suite preset_motion_v1` |
+| 对比目标连续平移和底座晃动下的抓放结果 | [四物体回归评测](benchmarks/regression.md) · `run.sh --compare` |
 | 测试双料箱分拣或扫描物体抓放 | [PickPlace](benchmarks/README.md#pickplace) · [GSO 桌面](benchmarks/README.md#gso-桌面) · `run.sh --benchmark` |
 | 用相同摆放比较两条路线，查看分割和失败回放 | [固定用例与批量报告](benchmarks/paired.md) · [配对基线](experiments/paired.md) · `run.sh --suite` |
-| 按优先级改进抓取成功率 | [P0–P3 优化清单](benchmarks/roadmap.md#抓取成功率优化清单) · [失败原因复核](experiments/paired.md#失败原因复核) |
+| 按优先级改进抓取成功率 | [三种 MPC 优化计划](benchmarks/roadmap.md#当前控制优化范围) · [失败原因复核](experiments/paired.md#失败原因复核) |
 | 查找测试条件、结果和失败原因 | [实验索引](experiments/README.md) · [后续评测计划](benchmarks/roadmap.md) |
 
 ## 场景与物体

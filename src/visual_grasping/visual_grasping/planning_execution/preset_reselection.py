@@ -2,9 +2,10 @@
 
 import numpy as np
 
-from .candidate_checks import foreground_clear, grasp_options, lowest_finger_z
+from .candidate_checks import direct_grasp, foreground_clear, grasp_options, lowest_finger_z
 from .control_strategies.feedback import Pick, pose_error
 from .planner import NoPlan
+from .path import PathRanking
 from .preset_refinement import ContactCheck, refined_options
 
 
@@ -13,12 +14,13 @@ def candidate_record(index, candidate, opening, change=None):
     return {
         "index": index, "score": candidate.score, "source": candidate.source,
         "planned_tcp": candidate.pose.tolist(), "opening_m": opening,
+        "suggested_opening_m": candidate.opening_m,
         "adjustment": change, "approach_m": candidate.approach_m,
         "initial_tcp": candidate.pose.tolist(),
     }
 
 
-def alternatives(ctx, current, candidates, observation, excluded, contact, event):
+def alternatives(ctx, current, candidates, observation, excluded, contact, event, ranking):
     """Rank other library rows that clear the support at both estimates.
 
     All seed TCPs remain in the first observation's frame. Apply the current
@@ -58,7 +60,7 @@ def alternatives(ctx, current, candidates, observation, excluded, contact, event
             yield index, seed, moved, None
         else:
             event["rejected"].append(f"{index}: CAD contact check failed")
-    if not ctx.config.get("preset_refinement", {}).get("enabled"):
+    if not ranking.allow_refinement() or not ctx.config.get("preset_refinement", {}).get("enabled"):
         return
     for index, candidate, gap, pregrasp, change in refined_options(
         candidates, ctx.pick.center_m, observation, ctx.tool, ctx.config, contact, event, excluded
@@ -69,7 +71,7 @@ def alternatives(ctx, current, candidates, observation, excluded, contact, event
 
 
 def switch_preset(ctx, error, candidates, observation, scene, validate_path, observer):
-    """Preflight a replacement against the current scene, then set its opening.
+    """Preflight a replacement while keeping the gripper fully open.
 
     Args:
         ctx: Stopped closed-loop approach with a live CAD registration.
@@ -85,7 +87,7 @@ def switch_preset(ctx, error, candidates, observation, scene, validate_path, obs
 
     Raises:
         NoPlan: No other validated grasp is feasible from the measured state.
-        RuntimeError: The requested jaw opening cannot be established.
+        RuntimeError: The measured gap no longer matches the fully open collision model.
     """
     current = error.pick
     report = ctx.report
@@ -93,7 +95,7 @@ def switch_preset(ctx, error, candidates, observation, scene, validate_path, obs
     event = {
         "from_index": report["candidate"]["index"], "to_index": None,
         "stamp_ns": current.candidate.stamp_ns,
-        "clearance_m": float(lowest_finger_z(current.candidate.pose, ctx.opening, ctx.tool)
+        "clearance_m": float(lowest_finger_z(current.candidate.pose, ctx.tool["max_gap_m"], ctx.tool)
                              - ctx.config["support_z_m"]),
         "reason": error.reason, "message": str(error),
         "seed_tcp": ctx.pick.candidate.pose.tolist(), "rejected": [],
@@ -105,28 +107,35 @@ def switch_preset(ctx, error, candidates, observation, scene, validate_path, obs
     planner.finger_contact(False)
     planner.apply(objects=[target])
     start = planner.state()
-    actual = ctx.executor.measure(start)
-    contact = ContactCheck(ctx.config["preset_mesh"], scene, ctx.tool, ctx.config["preset_seed"])
+    ctx.executor.require_open(start)
+    opening = ctx.tool["max_gap_m"]
+    planned = planner.with_opening(start, opening, ctx.tool)
+    contact = ContactCheck(ctx.config["preset_mesh"], scene, ctx.tool, ctx.config["preset_seed"],
+                           ctx.config.get("check_axial_contacts", False))
+    ranking = PathRanking(planner, ctx.config, observation, current.mesh, event)
     for index, seed, moved, change in alternatives(
-        ctx, current, candidates, observation, excluded, contact, event
+        ctx, current, candidates, observation, excluded, contact, event, ranking
     ):
-        opening = seed.candidate.opening_m
+        if not ranking.allow(change):
+            break
         try:
             report["planning_attempts"] += 1
             planner.mark_candidate(index, change)
             planner.finger_contact(False)
-            if abs(actual - opening) > 0.002:
-                planner.check_opening_change(start, actual, opening, ctx.tool)
-            planned = planner.with_opening(start, opening, ctx.tool)
-            validate_path(planned, moved, target)
+            paths = validate_path(planned, moved, target)
         except NoPlan as problem:
             event["rejected"].append(f"{index}: {problem}")
             continue
+        if ranking.consider(index, change, (index, seed, moved, change, paths), planned, paths):
+            break
+    if ranking.best is not None:
+        index, seed, moved, change, paths = ranking.best
+        if direct_grasp(ctx.config):
+            # The old path belongs to a rejected grasp, even if the start did not change.
+            ctx.preflight_start = planned
+            ctx.initial_plan = (*paths, None)
+        planner.mark_candidate(index, change)
         planner.finger_contact(False)
-        if abs(actual - opening) > 0.002:
-            measured = ctx.executor.grip(opening)
-            if abs(measured - opening) > 0.002:
-                raise RuntimeError("Could not establish the replacement grasp opening.")
         report["candidate"] = candidate_record(index, seed.candidate, opening, change)
         report["candidate"]["planned_tcp"] = moved.candidate.pose.tolist()
         event["to_index"] = index

@@ -1,1 +1,1 @@
-"""Adapt D1 Max sensor messages for the upstream FAST-LIO ROS 2 node."""
+"""Integrate TRON2 and HKU FAST-LIO mapping with D1 Max sensors."""

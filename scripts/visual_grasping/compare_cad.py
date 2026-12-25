@@ -172,7 +172,8 @@ def score(case, record, settings):
     config.update(preset_seed=equivalent_pose(pose, symmetry), preset_object=key, preset_path=path,
                   preset_symmetry=symmetry, preset_position_tolerance_m=settings["approach"]["position_tolerance_m"])
     grasps = Preset(config, tool).generate(None, obs)
-    heights = [1000 * (lowest_finger_z(g.pose, g.opening_m, tool) - config["support_z_m"]) for g in grasps]
+    heights = [1000 * (lowest_finger_z(g.pose, tool["max_gap_m"], tool) - config["support_z_m"])
+               for g in grasps]
     row.update(min_height_mm=min(heights), max_height_mm=max(heights))
     metrics = geometry_probe("preset", config, tool, obs, mask)
     row.update({k: v for k, v in metrics.items() if k != "generation_seconds"})

@@ -8,23 +8,53 @@ import mujoco
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-from rl_locomotion.actuators import ROBOT_DIR, D1MaxActuators
-from rl_locomotion.recordings import MAX_INTERVAL_NS, Recording, read_recording
+from rl_locomotion.simulation.actuators import D1MaxActuators
+from rl_locomotion.simulation.scene import bench_spec
 
 
-def bench_spec() -> mujoco.MjSpec:
-    """Load the explicit inertias without compiling high-resolution visual meshes."""
-    spec = mujoco.MjSpec.from_file(str(ROBOT_DIR / "robot.xml"))
-    for geom in list(spec.geoms):
-        if geom.meshname and not (geom.contype or geom.conaffinity):
-            spec.delete(geom)
-    used = {geom.meshname for geom in spec.geoms}
-    for mesh in list(spec.meshes):
-        if mesh.name not in used:
-            spec.delete(mesh)
-    spec.option.gravity[:] = 0
-    spec.option.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_CONTACT)
-    return spec
+def check_transfer() -> None:
+    """Check four-leg symmetry, replacement of losses and delayed gain switches."""
+    spec = bench_spec(ground=True)
+    drives = D1MaxActuators(spec.compile(), profile="full")
+    ground = D1MaxActuators(spec.compile(), profile="flat_ground")
+    legs = D1MaxActuators(spec.compile(), profile="legs")
+    hybrid = D1MaxActuators(spec.compile(), profile="hybrid")
+    source = {group: drives.suspended[name] for name, group in
+              zip(drives.hardware_names, drives.groups, strict=True) if name.startswith("fl")}
+    params = [source[group] for group in drives.groups]
+    for field in ("armature", "damping", "frictionloss"):
+        full = np.array([p[field] for p in params])
+        flat = getattr(ground.model, "dof_" + field)[ground.dof_ids]
+        for bank in (drives, legs, hybrid):
+            expected = full.copy()
+            if bank is legs or (bank is hybrid and field != "armature"):
+                expected[bank.wheels] = flat[bank.wheels]
+            np.testing.assert_allclose(getattr(bank.model, "dof_" + field)[bank.dof_ids], expected)
+
+    zero = np.zeros(16)
+    for _ in range(2):
+        drives.reset()
+        expected = zero.copy()
+        for step in range(6):
+            motion, mode = ("sport", "drive") if step == 0 else ("crawl", "hold")
+            scale = 1 if step == 0 else 2
+            out = drives.step(zero, zero, zero + 0.01 * scale, zero + scale, 0.002,
+                              motion=motion, wheel_mode=mode, feedforward=zero)
+            for i, p in enumerate(params):
+                switched = step > p["delay_steps"]
+                group = drives.groups[i]
+                if group == "wheel":
+                    target = drives.wheel_modes["hold" if switched else "drive"]["kd"]
+                else:
+                    gains = drives.motion_gains["crawl" if switched else "sport"][group]
+                    target = 0.01 * gains["kp"] + gains["kd"]
+                if switched:
+                    target *= 2
+                tau = p["response_time"]
+                decay = np.exp(-0.002 / tau) if tau else 0
+                expected[i] = decay * expected[i] + (1 - decay) * target
+            np.testing.assert_allclose(out, expected, atol=1e-10)
+    print("PASS  Whole-body transfer, per-group delays, gain changes and reset")
 
 
 def check_axis(spec: mujoco.MjSpec, drives: D1MaxActuators, axis: int) -> None:
@@ -120,38 +150,10 @@ def rollout(drives: D1MaxActuators) -> np.ndarray:
     return np.asarray(trace)
 
 
-def predict_effort(
-    drives: D1MaxActuators, recording: Recording, indices: np.ndarray, *, previous: bool
-) -> np.ndarray:
-    """Evaluate the configured kernels at measured states, resetting after every gap.
-
-    Indices must be an ordered subset of recording.pairs. The echo alignment
-    describes logging only. Hardware coordinates never enter the MuJoCo model.
-    """
-    predictions = np.empty((len(indices), 16))
-    last = -1
-    for row, now in enumerate(indices):
-        if now - 1 != last:
-            drives.reset()
-        last = now
-        idx = now - 1 if previous else now
-        q, dq, _ = recording.state[now]
-        target, speed, ff = recording.cmd[idx]
-        predictions[row] = drives.step(
-            q,
-            dq,
-            target,
-            speed,
-            (recording.stamps[now] - recording.stamps[now - 1]) * 1e-9,
-            wheel_mode=recording.wheel[idx],
-            motion=recording.motion[idx],
-            feedforward=ff,
-        )
-    return predictions
-
-
 def replay(drives: D1MaxActuators, bag: Path) -> None:
     """Compare same-frame and previous-frame echoes against reported effort."""
+    from rl_locomotion.calibration.recordings import MAX_INTERVAL_NS, predict_effort, read_recording
+
     rec = read_recording(bag, drives)
     pairs = rec.pairs
     if not len(pairs):
@@ -194,6 +196,7 @@ def main() -> None:
     trace = rollout(drives)
     np.testing.assert_array_equal(rollout(drives), trace)
     print(f"PASS  16-axis reversal and reset, {len(trace)} steps at {model.opt.timestep:g} s")
+    check_transfer()
     if args.capture_root is not None:
         bags = sorted(args.capture_root.glob("trial_*/bag"))
         if not bags:

@@ -19,7 +19,7 @@ python -c 'import sys, mujoco as mj; print(sys.version.split()[0], mj.__version_
 
 最后两项分别是 Python 包和底层引擎的版本，均应为 `3.12.0`。使用 ROS 2 进行抓取时，按[配对评测说明](tasks/visual_grasping/benchmarks/paired.md#1-准备与核对清单)核对 ROS 插件实际加载的引擎。
 
-[轮足运动控制](tasks/rl_locomotion/README.md#第一次运行)共用根目录 `.venv`，在该环境中补装执行器和回放依赖。[双雷达 SLAM](tasks/d1_max_slam/simulation.md#准备模型和-python-环境)使用独立的 ROS 虚拟环境。两个模块都从[根依赖清单](../requirements.txt)读取 MuJoCo 版本。
+[轮足运动控制](tasks/rl_locomotion/simulation.md#准备模型与依赖)共用根目录 `.venv`，在该环境中补装执行器和回放依赖。[双雷达 SLAM](tasks/d1_max_slam/simulation.md#准备模型和-python-环境)使用独立的 ROS 虚拟环境。两个模块都从[根依赖清单](../requirements.txt)读取 MuJoCo 版本。
 
 ## 生成与检查设备模型
 

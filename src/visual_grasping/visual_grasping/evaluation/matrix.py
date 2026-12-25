@@ -42,9 +42,20 @@ def schedule(suite, sets):
                     for strategy in suite["strategies"]:
                         for route in suite["routes"]:
                             job = f"{name}_{route}_{strategy}"
-                            rows.append({"job": job, "scene": name, "layout": layout, "target": target,
-                                         "repeat": repeat, "route": route, "strategy": strategy,
-                                         "camera_model": suite["camera_model"], "case_id": uid, "scene_sha256": scene_sha})
+                            row = {"job": job, "scene": name, "layout": layout, "target": target,
+                                   "repeat": repeat, "route": route, "strategy": strategy,
+                                   "camera_model": suite["camera_model"], "case_id": uid, "scene_sha256": scene_sha}
+                            if route == "preset" and suite.get("preset_tracker"):
+                                # The tracker is an execution option, not part of the frozen scene identity.
+                                row["tracker"] = suite["preset_tracker"]
+                            if route == "preset" and suite.get("fixed_target"):
+                                row["fixed_target"] = True
+                            if "motion_conditions" not in suite:
+                                rows.append(row)
+                            else:
+                                for condition in suite["motion_conditions"]:
+                                    rows.append(dict(row, job=f"{job}_{condition}", condition=condition,
+                                                     **suite["base_disturbance"]))
     return rows
 
 
@@ -58,9 +69,10 @@ def collect(root, plan, sets, videos=False):
     from .replay import viewer
 
     results = []
+    instrumented = any("condition" in row for row in plan)
     for name, (spec, layouts) in sets.items():
         for layout in layouts:
-            with viewer(scene_path(spec, layout)) as review:
+            with viewer(scene_path(spec, layout), motion_tests=instrumented) as review:
                 for expected in plan:
                     if expected["scene"] != name or expected["layout"] != layout:
                         continue
@@ -74,7 +86,11 @@ def collect(root, plan, sets, videos=False):
                         continue
                     attempt = json.loads(path.read_text(encoding="utf-8"))
                     if attempt.get("status") == "unavailable":
-                        row.update(outcome=attempt["outcome"], error=attempt.get("error", ""))
+                        metrics = attempt.get("metrics", {})
+                        row.update(outcome=attempt["outcome"], error=attempt.get("error", metrics.get("error", "")))
+                        for key in ("motion_triggered", "motion_confirmed", "motion_through_closure"):
+                            if key in metrics:
+                                row[key] = metrics[key]
                         continue
                     actual = attempt["metrics"]
                     case = {key: attempt[key] for key in ("expected", "poses", "active_objects", "zone", "query")}

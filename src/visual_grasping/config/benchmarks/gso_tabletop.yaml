@@ -4,8 +4,12 @@ scene: nova5_tabletop
 collection: google_scanned_objects
 # Keep a common transport height above the tallest 162 mm scans.
 lift_m: 0.18
-# Preserve the 30-degree workspace view with the Gemini 305 mounted at 0 degrees.
-observation_joints_rad: [-0.1951561847, -0.0340405931, -1.5799315019, -0.1494478649, 2.3065437519, -1.8412666931]
+# Keep layouts, sampling bounds and frozen poses in the original table coordinates.
+# Keep the stand 160 mm from the base center to the near table edge.
+base_setback_m: 0.31
+# Open the elbow and wrist for forearm clearance and a 35-degree view from
+# vertical. J6 places the camera above the gripper at reset and remains free.
+observation_joints_rad: [-0.275, -1.76, 1.87, -1.45, 2.03, -3.2]
 evaluation:
   repetitions: 1
   seed: 42

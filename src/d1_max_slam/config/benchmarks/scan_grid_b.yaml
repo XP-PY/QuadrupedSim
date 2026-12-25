@@ -1,0 +1,7 @@
+# Compare both motion thresholds with h25r100 as the shared reference.
+h25r100: {horizon: 2.5, replan: 1.00, spacing: 0.20}
+h25r75: {horizon: 2.5, replan: 0.75, spacing: 0.20}
+h30r75: {horizon: 3.0, replan: 0.75, spacing: 0.20}
+h35r75: {horizon: 3.5, replan: 0.75, spacing: 0.20}
+h40r75: {horizon: 4.0, replan: 0.75, spacing: 0.20}
+h30r50: {horizon: 3.0, replan: 0.50, spacing: 0.20}

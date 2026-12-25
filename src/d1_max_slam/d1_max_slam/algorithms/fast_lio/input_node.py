@@ -5,9 +5,11 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import PointCloud2, PointField
+from sensor_msgs.msg import Imu, PointCloud2, PointField
 
-from d1_max_slam.algorithms.fast_lio.points import POINT_DTYPE, convert_scan
+from d1_max_slam.algorithms.fast_lio.points import (
+    POINT_DTYPE, ROBOSENSE_DTYPE, convert_scan, simulated_robosense_scan,
+)
 
 
 class AiryInput(Node):
@@ -17,18 +19,34 @@ class AiryInput(Node):
         """Subscribe to the selected Airy and advertise the upstream input."""
         super().__init__("fast_lio_input")
         self._sensor = self.declare_parameter("sensor", "simulation").value
+        self._robosense = self.declare_parameter("robosense", False).value
+        self._original = self.declare_parameter("localization2", False).value
+        if self._robosense and self._original:
+            raise ValueError("Select only one FAST-LIO parser.")
+        if self._robosense and self._sensor != "simulation":
+            raise ValueError("TRON2 consumes robot XYZIRT messages directly.")
+        dtype = ROBOSENSE_DTYPE if self._robosense else POINT_DTYPE
+        types = {"ring": PointField.UINT16, "timestamp": PointField.FLOAT64}
         self._fields = [
             PointField(name=name, offset=offset, count=1,
-                       datatype=PointField.UINT16 if name == "ring" else PointField.FLOAT32)
-            for name, (_, offset) in POINT_DTYPE.fields.items()
+                       datatype=types.get(name, PointField.FLOAT32))
+            for name, (_, offset) in dtype.fields.items()
         ]
-        self._publisher = self.create_publisher(PointCloud2, "points", qos_profile_sensor_data)
+        # The original ROS 2 front end requests reliable delivery on both
+        # topics. Accept either sensor QoS and preserve the IMU stamps.
+        if self._original:
+            imu = self.create_publisher(Imu, "imu_out", 100)
+            self.create_subscription(Imu, "imu_in", imu.publish, qos_profile_sensor_data)
+        self._publisher = self.create_publisher(PointCloud2, "points", 5 if self._original else qos_profile_sensor_data)
         self.create_subscription(PointCloud2, "scan", self._publish, qos_profile_sensor_data)
 
     def _publish(self, message):
         """Re-encode valid scans and report rejected input without guessing point times."""
         try:
-            start_ns, points = convert_scan(message, self._sensor)
+            if self._robosense:
+                start_ns, points = simulated_robosense_scan(message)
+            else:
+                start_ns, points = convert_scan(message, self._sensor, microseconds=self._original)
         except (TypeError, ValueError) as error:
             self.get_logger().warning(f"Skipping Airy scan. {error}", throttle_duration_sec=2.0)
             return

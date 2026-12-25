@@ -1,0 +1,16 @@
+# D1 stairwell trial map096 on the front-sensor-origin HKU cap map.
+# Changes are limited to upstream offline mapping parameters.
+map:
+  resolution: 0.10          # XY cell size (m).
+  ground_h: -0.60            # Ground datum, first slice at ground_h + slice_dh (m).
+  slice_dh: 0.40            # Slice spacing before simplification (m).
+trav:
+  kernel_size: 9           # Odd support neighborhood width in cells.
+  interval_min: 0.50       # Minimum clearance (m).
+  interval_free: 0.65      # No clearance penalty above this height (m).
+  slope_max: 0.40          # Standable slope (rad).
+  step_max: 0.25           # Maximum local step in the traversability kernel (m).
+  standable_ratio: 0.05    # Minimum fraction of standable neighbors.
+  cost_barrier: 50.0       # Cost of an obstructed cell.
+  safe_margin: 0.10        # Cost decay distance beyond inflation (m).
+  inflation: 0.15          # Radius of full obstacle cost (m).

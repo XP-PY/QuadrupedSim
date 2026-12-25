@@ -6,16 +6,9 @@ import json
 from pathlib import Path
 import sys
 
-from geometry_msgs.msg import PoseStamped
-from nav_msgs.msg import Odometry
 import numpy as np
-from rclpy.serialization import deserialize_message
-from rosbag2_py import ConverterOptions, SequentialReader, StorageFilter, StorageOptions
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
-from sensor_msgs.msg import PointCloud2
-from sensor_msgs_py.point_cloud2 import read_points_numpy
-from tf2_msgs.msg import TFMessage
 
 
 TRUTH = "/d1_max_slam/ground_truth"
@@ -25,6 +18,10 @@ NS_PER_SECOND = 1_000_000_000
 
 def records(bag, types):
     """Read only selected ROS 2 bag topics and decode them with their expected types."""
+    # Offline TUM and PCD scoring also uses this module on machines without ROS.
+    from rclpy.serialization import deserialize_message
+    from rosbag2_py import ConverterOptions, SequentialReader, StorageFilter, StorageOptions
+
     reader = SequentialReader()
     reader.open(StorageOptions(uri=str(bag)), ConverterOptions("", ""))
     names = {topic.name for topic in reader.get_all_topics_and_types()}
@@ -50,6 +47,10 @@ def pose_parts(position, quaternion):
 
 def read_poses(bag, odometry=None):
     """Load body poses and the static base-to-sensor transforms needed for projection."""
+    from geometry_msgs.msg import PoseStamped
+    from nav_msgs.msg import Odometry
+    from tf2_msgs.msg import TFMessage
+
     truth, estimated, extrinsics = {}, {}, {}
     topics = {TRUTH: PoseStamped, "/tf_static": TFMessage}
     if odometry:
@@ -163,6 +164,9 @@ def add_voxels(cells, points, pose, voxel):
 
 def recorded_map(bag, poses, extrinsics, topics, voxel, body_mask, strict=False):
     """Project selected recorded scans using poses and extrinsics for their own bag."""
+    from sensor_msgs.msg import PointCloud2
+    from sensor_msgs_py.point_cloud2 import read_points_numpy
+
     cells = set()
     samples = {topic: set() for topic in topics}
     for topic, message in records(bag, dict.fromkeys(topics, PointCloud2)):

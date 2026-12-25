@@ -60,21 +60,58 @@ def load_mesh(spec, scene):
     return trimesh.util.concatenate(parts)
 
 
+def surface_scene(mesh):
+    """Build a distance query in the registered, uncentered CAD coordinate system."""
+    import open3d as o3d
+
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(np.asarray(mesh.vertices, dtype=np.float32),
+                        np.asarray(mesh.faces, dtype=np.uint32))
+    return scene
+
+
+def axial_surface_check(mesh, tolerance_m):
+    """Test sampled rotations about CAD Z without changing the tracker's mesh or pose.
+
+    Args:
+        mesh: Metric registration mesh in the same frame as the grasp library.
+        tolerance_m: Maximum TCP alignment error permitted by the task.
+
+    Returns:
+        A JSON-compatible decision and the largest sampled surface error in meters.
+        This checks geometry only. Tasks with orientation requirements must opt out.
+    """
+    from scipy.spatial.transform import Rotation
+
+    # Cap the absolute tolerance for small parts and loosely configured controllers.
+    limit = min(float(tolerance_m), .003, float(min(mesh.extents[:2])) / 16)
+    points = np.vstack((mesh.vertices, mesh.triangles_center))
+    if not np.isfinite(points).all() or not 0 < limit:
+        raise ValueError("Axial tracking requires finite, nondegenerate CAD geometry.")
+    scene = surface_scene(mesh)
+    maximum = 0.
+    # Test the full surface including caps, handles and recesses. Keep memory
+    # bounded for dense CADs by querying one angle at a time.
+    for rotation in Rotation.from_euler("z", np.arange(15, 360, 15), degrees=True).as_matrix():
+        rotated = np.asarray(points @ rotation.T, dtype=np.float32, order="C")
+        distances = scene.compute_distance(rotated, nthreads=2).numpy()
+        if not np.isfinite(distances).all():
+            raise ValueError("Non-finite CAD surface distance.")
+        maximum = max(maximum, float(distances.max()))
+    return dict(eligible=maximum <= limit, max_error_m=maximum, tolerance_m=limit)
+
+
 def mesh_surface_mask(mesh, points_m, tolerance_m):
     """Label observed XYZ points within a metric distance of the original mesh.
 
     Both inputs use the uncentered CAD frame. The bounding box only accelerates
     the query. Unsigned triangle distances also work for open or concave scans.
     """
-    import open3d as o3d
-
     lower, upper = mesh.bounds
     near = np.all((points_m >= lower - tolerance_m) & (points_m <= upper + tolerance_m), axis=1)
     mask = np.zeros(len(points_m), dtype=bool)
     if near.any():
-        scene = o3d.t.geometry.RaycastingScene()
-        scene.add_triangles(np.asarray(mesh.vertices, dtype=np.float32),
-                            np.asarray(mesh.faces, dtype=np.uint32))
+        scene = surface_scene(mesh)
         distances = scene.compute_distance(np.asarray(points_m[near], dtype=np.float32)).numpy()
         mask[near] = distances <= tolerance_m
     return mask
@@ -101,6 +138,9 @@ class FoundationPoseTracker(PoseStream):
 
         self.verifier = None
         recovery = config.get("recovery", {})
+        self.log_only = recovery.get("log_only", False)
+        if not isinstance(self.log_only, bool) or (self.log_only and not recovery.get("enabled")):
+            raise ValueError("Log-only verification requires a boolean flag and an enabled verifier.")
         if recovery.get("enabled", False):
             from .mask_verification import MaskVerifier
 
@@ -138,10 +178,10 @@ class FoundationPoseTracker(PoseStream):
         )
 
     def update(self, observation):
-        """Withhold mismatches immediately and re-register after persistent loss.
+        """Check the refined pose against the video mask, optionally for logging only.
 
-        Registration uses the current RGB-D frame and independently tracked mask.
-        The mesh frame and original grasp reference survive a successful recovery.
+        Normal operation withholds mismatches and re-registers after persistent
+        loss. In log-only mode every frame advances the original pose stream.
         """
         self.advance(observation)
         verifier = self.verifier
@@ -153,14 +193,21 @@ class FoundationPoseTracker(PoseStream):
         mask = verifier.observe(observation.rgb)
         pixels = int(mask.sum())
         valid = mask & observation.valid_depth_mask
-        visible = np.count_nonzero(valid) >= verifier.min_pixels
+        valid_pixels = int(np.count_nonzero(valid))
+        visible = valid_pixels >= verifier.min_pixels
         previous = self.last_status.state
         overlap = None
-        if previous != "lost" and visible:
+        if self.log_only or (previous != "lost" and visible):
             pose = self._refine(observation)
             overlap = verifier.overlap(self.estimator, observation, mask)
-        matches = overlap is not None and overlap >= verifier.min_iou
+        matches = visible and overlap is not None and overlap >= verifier.min_iou
         lost = verifier.lost(stamp, matches)
+        if self.log_only:
+            verdict = "match" if matches else ("lost" if lost else "suspect")
+            self.last_status = TrackingStatus(
+                "tracking", overlap, pixels, mask_check=verdict, valid_mask_pixels=valid_pixels,
+            )
+            return self.pose(observation, pose)
         if matches:
             state = "recovered" if previous == "suspect" else "tracking"
             self.last_status = TrackingStatus(state, overlap, pixels)

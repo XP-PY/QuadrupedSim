@@ -1,4 +1,4 @@
-"""Choose equivalent CAD orientations for explicitly symmetric preset objects."""
+"""Choose equivalent CAD orientations for preset grasp tracking."""
 
 from dataclasses import replace
 
@@ -6,6 +6,27 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from visual_grasping.perception.target_tracking import TargetPose
+
+
+def preset_reference(config, mesh, worker, raw, tolerance_m):
+    """Resolve the registration seed and tracking symmetry once per preset attempt.
+
+    Explicit catalog entries retain their registration convention. Automatic
+    detection leaves the first frame intact so the grasp library, point mask
+    and obstacle geometry all start from the same measured orientation.
+
+    Returns:
+        The registration seed, tracking symmetry and optional CAD diagnostics.
+    """
+    catalog = config["preset"].get("symmetry", {})
+    if mesh in catalog:
+        mode = catalog[mesh]
+        return equivalent_pose(raw, mode), mode, None
+    if (config["control_strategy"] == "ik_interp_mpc"
+            and config["ik_interp_mpc"].get("auto_axial_tracking", False)):
+        check = worker.axial_surface_check(tolerance_m)
+        return raw, "axial" if check["eligible"] else None, check
+    return raw, None, None
 
 
 def equivalent_pose(pose: TargetPose, symmetry: str | None, seed: TargetPose | None = None) -> TargetPose:

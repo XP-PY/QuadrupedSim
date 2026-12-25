@@ -37,7 +37,7 @@ source scripts/env.sh
 MUJOCO_GL=glfw python scripts/d1_max/view_d1_model.py --mode pose
 ```
 
-使用 `--collisions` 查看碰撞代理，使用 `--mode passive` 观察无控制落地。
+使用 `--mode standing` 查看 SLAM 和强化学习共用的[对膝站姿](#对膝站姿)，加 `--collisions` 查看碰撞代理。`--mode passive` 用于观察无控制落地。
 
 ### 自动检查
 
@@ -48,6 +48,7 @@ MUJOCO_GL=glfw python scripts/d1_max/view_d1_model.py --mode pose
 3. 在固定基座、无重力、无接触条件下，逐个验证正负力矩方向与限幅，并检查轮子 ±3 圈设值和腿部限位。
 4. 进行 6 秒零力矩落地，检查接触、穿透、末段支撑力、动能和数值警告。
 5. 重置后重放前 100 步，检查轨迹一致性。
+6. 在 `standing` 关键帧测量四轮与地面的距离，检查最低轮沿接地和整机穿透。
 
 使用官网 ZIP 验证时，最大地面穿透约 **3.35 mm**，末段支撑力约 **402.68 N**，模型重量约 **402.65 N**。重置后重放前 100 步的位置误差为零。
 
@@ -68,6 +69,14 @@ MUJOCO_GL=glfw python scripts/d1_max/view_d1_model.py --mode pose
 - 轮子可连续旋转。仿真沿用 URDF 的力矩限幅。`velocity=0` 未用作速度上限。
 - `home` 是屈腿参考姿态，最低轮胎距地面 3 cm，用于运动学检查。`drop` 在其上抬高 20 cm，用于无控制落地检查。
 - 虚拟 IMU 位于基座原点，提供姿态、角速度与加速度，尚未匹配真机传感器安装位置。
+
+### 对膝站姿
+
+[本体配置](../../../sim/robots/d1_max/d1_max_model.yaml)的 `standing_angles` 按关节名定义对膝角度。前腿髋俯仰和膝角为 +0.60、−1.16 rad，后腿为 −0.60、+1.16 rad，右侧外展角 −0.025 rad，左侧 +0.025 rad。该姿态来自对膝录包的对称近似。
+
+构建时将轮胎圆柱的半径和半宽沿世界 Z 轴投影，按最低轮沿接地计算机身高度。当前模型的 `BASE_LINK` 高度约 **0.544250 m**，四轮最大离地间隙约 0.018 mm。生成结果保存在 `robot.xml` 的 `standing` 关键帧和 `manifest.json` 的 `standing_qpos`。旧模型缺少该关键帧时需[重新生成](#生成模型)。
+
+[强化学习与手动驾驶](../../tasks/rl_locomotion/simulation.md)从该姿态开始动力学仿真。[SLAM 仿真](../../tasks/d1_max_slam/simulation.md)保持轮腿角度，按轨迹或手动指令更新基座。修改站姿后需核对[两套 PCT 高度参数](../../tasks/d1_max_slam/algorithms/pct_planner/README.md#参数与适配范围)。
 
 ## 碰撞与参数假设
 

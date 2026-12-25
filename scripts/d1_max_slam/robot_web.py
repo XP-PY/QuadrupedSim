@@ -20,10 +20,12 @@ from ipaddress import IPv4Address
 from pathlib import Path
 
 from ament_index_python.packages import PackageNotFoundError, get_package_prefix
+from d1_max_slam.algorithms.fast_lio.profile import matching_overlay, use_tron2
+import numpy as np
 import rclpy
 import yaml
 from mapping_session import (CONFIG, FAST, KISS, check_export, prepare_run, preview_points,
-                             preview_pose, read_config, select_algorithms)
+                             preview_pose, read_config, select_algorithms, write_pair_manifest)
 from motor_capture import MotorCapture
 from nav_msgs.msg import Odometry
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
@@ -71,8 +73,15 @@ class Mapper:
         """Write the exact profile and allocate independent preview state."""
         self.algorithm = algorithm
         self.directory = directory
-        self.parameters, self.axes = prepare_run(directory, algorithm, lidar)
-        self.registered = RegisteredMap(directory, self.axes) if algorithm == FAST else None
+        self.parameters, self.body_from_imu = prepare_run(directory, algorithm, lidar)
+        self.tron2 = algorithm == FAST and use_tron2()
+        self.saved_maps = {}
+        self.settings = read_config(self.parameters)["/**"]["ros__parameters"] if self.tron2 else None
+        # LimX has already levelled the map. The IMU mounting still affects yaw.
+        levelled = self.tron2 and self.settings["mapping"]["gravity_align_world"]
+        self.axes = np.eye(3) if levelled else self.body_from_imu
+        self.registered = (RegisteredMap(directory, self.axes, preview_only=self.tron2)
+                           if algorithm == FAST else None)
         self.phase = "starting"
         self.proc = None
         self.points = b""
@@ -121,7 +130,7 @@ class Mapper:
                 # Keep the map available for export after a disk write failure.
                 self.trajectory_incomplete = True
         self.samples += 1
-        xyz, self.heading = preview_pose(position, quaternion, self.axes)
+        xyz, self.heading = preview_pose(position, quaternion, self.axes, self.body_from_imu)
         if not self.path or math.dist(xyz, self.path[-1]) > 0.08:
             if self.path:
                 self.distance += math.dist(xyz, self.path[-1])
@@ -140,18 +149,21 @@ class Mapper:
             self.phase = "running"
 
     def export(self):
-        """Commit the frozen registered scans or request the KISS snapshot."""
-        if self.registered:
+        """Save through the selected mapper and verify all outputs before shutdown."""
+        if self.registered and not self.tron2:
             self.registered.save()
         else:
             result = subprocess.run(
-                ["ros2", "service", "call", "/kiss_slam/save_map", "std_srvs/srv/Trigger", "{}"],
+                ["ros2", "service", "call", f"/{self.algorithm}/save_map", "std_srvs/srv/Trigger", "{}"],
                 text=True, capture_output=True, timeout=180, check=False,
             )
             print(result.stdout, result.stderr)
             if result.returncode or "success=True" not in result.stdout:
-                raise RuntimeError("KISS-SLAM save was not confirmed.")
-        check_export(self.directory, self.algorithm)
+                raise RuntimeError(f"{self.algorithm} save was not confirmed.")
+        counts = check_export(self.directory, self.algorithm, dual_map=self.tron2)
+        if self.tron2:
+            write_pair_manifest(self.directory, self.settings)
+            self.saved_maps = counts
 
     def stop(self):
         """Stop only the foreground launcher. It forwards SIGINT to its own nodes."""
@@ -184,6 +196,7 @@ class Mapper:
     def status(self):
         """Return a preview snapshot without transferring the map itself."""
         return {"phase": self.phase, "version": self.version, "count": len(self.points) // 12,
+                "tron2": self.tron2, "saved_maps": self.saved_maps,
                 "map_scans": self.registered.frames if self.registered else None,
                 "map_points": self.registered.count if self.registered else None,
                 "samples": self.samples, "saved_samples": self.saved_samples,
@@ -217,6 +230,8 @@ class Mapping:
     def fast_installed():
         """Check both optional executables without importing the FAST-LIO driver."""
         try:
+            if not matching_overlay(get_package_prefix("fast_lio")):
+                return False
             return all(os.access(Path(get_package_prefix(package)) / "lib" / package / exe, os.X_OK)
                        for package, exe in (("fast_lio", "fastlio_mapping"), ("d1_max_slam", "fast_lio_input")))
         except PackageNotFoundError:
@@ -372,6 +387,7 @@ class Mapping:
             self._reap()
             return {"phase": self._phase(), "directory": self.directory.name if self.directory else None,
                     "algorithm": self.algorithm, "lidar": self.lidar, "fast_available": self.fast_available,
+                    "fast_variant": "TRON2" if use_tron2() else "HKU",
                     "outputs": {name: run.status() for name, run in self.runs.items()}}
 
     def recording_context(self):

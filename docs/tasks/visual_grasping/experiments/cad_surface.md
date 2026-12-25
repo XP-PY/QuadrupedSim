@@ -34,7 +34,7 @@
 
 ## 复现
 
-按[上轮复现步骤](hybrid_planning.md#复现)准备场景、模型、抓法库和独立评测工作区。使用默认的 `preset.surface_tolerance_m: 0.004`。本轮独立安装副本的夹爪停滞阈值为 0.12 rad/s，常规安装仍为 0.010 rad/s。
+按[上轮复现步骤](hybrid_planning.md#复现)准备场景、模型、抓法库和独立评测工作区。使用默认的 `preset.surface_tolerance_m: 0.004`。本轮独立安装副本的夹爪停滞阈值为 0.12 rad/s，当时常规安装使用 0.010 rad/s。
 
 ```bash
 out="results/visual_grasping/benchmarks/preset_cad_surface_$(date +%Y%m%d_%H%M%S)"

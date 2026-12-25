@@ -19,13 +19,12 @@ from visual_grasping.configuration import SCENE_ROOT
 from visual_grasping.evaluation.protocol import mesh_key
 from visual_grasping.evaluation.reporting import write_json, write_rows
 from visual_grasping.interfaces import GraspCandidate
-from visual_grasping.perception.grasp_generation.preset import tcp_pose, validate_library
+from visual_grasping.perception.grasp_generation.preset import validate_library
 from visual_grasping.perception.target_tracking import TargetPose
-from visual_grasping.planning_execution.candidate_checks import lowest_finger_z
 from visual_grasping.planning_execution.preset_refinement import ContactCheck
-from visual_grasping.tool_geometry import gap_for_position, position_for_gap
+from visual_grasping.tool_geometry import gap_for_position
 
-SECTORS = 24
+MIN_GRASPS = 20
 APPROACH = 0.07
 
 
@@ -48,18 +47,17 @@ def isolated_model(key):
     scene = ET.parse(path).getroot()
     root = ET.Element("mujoco")
     option = scene.find("option")
-    if option is not None:
-        root.append(option)
+    option = deepcopy(option) if option is not None else ET.Element("option")
+    option.set("timestep", "0.001")
+    root.append(option)
     ET.SubElement(root, "compiler", angle="radian")
     assets = ET.SubElement(root, "asset")
     world = ET.SubElement(root, "worldbody")
-    ET.SubElement(world, "geom", type="plane", size="1 1 0.02", name="support")
     wrist = ET.SubElement(world, "body", name="wrist", gravcomp="1")
     ET.SubElement(wrist, "freejoint", name="motion")
     ET.SubElement(wrist, "inertial", pos="0 0 0", mass="5", diaginertia=".1 .1 .1")
     wrist.append(deepcopy(scene.find(".//body[@name='gripper_mount']")))
     target = deepcopy(scene.find(f"worldbody/body[@name='{name}']"))
-    target.set("pos", "0 0 " + target.get("pos").split()[2])
     world.append(target)
     for body in world.iter("body"):
         for geom in body.findall("geom"):
@@ -77,220 +75,281 @@ def isolated_model(key):
 
 
 class LiftTest:
-    """Prescribe wrist motion while the object moves only under contact and gravity."""
+    """Test an arbitrary object orientation without resting the CAD on a fictitious face."""
 
-    def __init__(self, key, inverted=False):
-        """Cache addresses and the settled object height for the isolated test."""
-        m, name = isolated_model(key)
-        self.m = m
-        self.d = d = mj.MjData(m)
-        self.jaw = m.jnt_qposadr[m.joint("left_finger_joint").id]
-        self.target = m.body(name).id
-        self.pads = {m.geom(g).id for g in ("left_pad", "right_pad")}
-        self.links = [(m.jnt_qposadr[m.joint(j.get("joint1")).id],
-                       np.fromstring(j.get("polycoef"), sep=" "))
-                      for j in ET.parse(scene_for(key)[0]).findall("equality/joint")
-                      if j.get("joint2") == "left_finger_joint"]
-        if inverted:
-            j = m.jnt_qposadr[m.body(name).jntadr[0]]
-            d.qpos[j+3:j+7] = [0., 1., 0., 0.]
-        d.qpos[2] = 1.
-        mj.mj_step(m, d, nstep=125)
-        self.start = d.qpos.copy()
-        self.height = d.xpos[self.target, 2]
+    def __init__(self, key):
+        """Cache the free wrist, free object and contact IDs for one CAD."""
+        self.m, name = isolated_model(key)
+        self.d = mj.MjData(self.m)
+        self.jaw = self.m.jnt_qposadr[self.m.joint("left_finger_joint").id]
+        self.target = self.m.body(name).id
+        self.address = self.m.jnt_qposadr[self.m.body(name).jntadr[0]]
+        self.pads = {self.m.geom(g).id for g in ("left_pad", "right_pad")}
 
-    def check(self, pose, gap):
-        """Close on the free object and lift by 100 mm, rejecting unstable or one-sided holds."""
+    def check(self, pose):
+        """Close in zero gravity, then lift the unsupported object against full gravity.
+
+        The wrist is prescribed. The object's free joint is initialized once and
+        is never driven. Gravity points along the approach axis in CAD coordinates,
+        equivalent to presenting that face upward in a fixture.
+        """
         m, d = self.m, self.d
         mj.mj_resetData(m, d)
-        d.qpos[:] = self.start
-        d.qpos[self.jaw] = d.ctrl[0] = q = position_for_gap(TOOL, gap)
-        for addr, coeff in self.links:
-            d.qpos[addr] = np.polynomial.polynomial.polyval(q, coeff)
+        d.qpos[self.address:self.address + 7] = [0., 0., 0., 1., 0., 0., 0.]
         wrist = pose[:3, 3] - pose[:3, :3] @ TOOL["flange_to_tcp_m"]
-        wrist[2] += self.height
         quat = np.roll(Rotation.from_matrix(pose[:3, :3]).as_quat(), 1)
-        # Limit the actuator preload and let contact determine the actual finger gap.
-        for i in range(360):
-            lift = np.clip((i - 175) / 140., 0., 1.)
-            d.qpos[:3] = wrist
-            d.qpos[2] += 0.1 * lift * lift * (3 - 2 * lift)
+        axis = -pose[:3, 2]
+        dt = m.opt.timestep
+        m.opt.gravity[:] = 0.
+        limit = m.actuator_ctrlrange[0, 1]
+        close, rise, hold = (round(seconds / dt) for seconds in (.60, .34, .12))
+        samples = (close + rise // 3, close + 2 * rise // 3, close + rise, close + rise + hold - 1)
+        for i in range(close + rise + hold):
+            if i == close:
+                if gap_for_position(TOOL, d.qpos[self.jaw]) < .003:
+                    return None
+                m.opt.gravity[:] = -9.81 * axis
+            u = min(1., max(0., (i - close) / rise))
+            d.qpos[:3] = wrist + axis * (.1 * u * u * (3 - 2 * u))
             d.qpos[3:7] = quat
-            d.qvel[:6] = 0
-            d.qvel[2] = 0.6 * lift * (1 - lift) / (140 * m.opt.timestep)
-            if i < 165:
-                d.ctrl[0] = min(m.actuator_ctrlrange[0, 1], q + 0.008 * i, d.qpos[self.jaw] + .075)
+            d.qvel[:3] = axis * (.6 * u * (1 - u) / (rise * dt))
+            d.qvel[3:6] = 0
+            if i < close:
+                d.ctrl[0] = min(limit, 2. * dt * i, d.qpos[self.jaw] + .075)
             mj.mj_step(m, d)
-            if i == 155 and gap_for_position(TOOL, d.qpos[self.jaw]) < .003:
-                return None
-            if i in (235, 290, 335, 359):
+            if i in samples:
                 pairs = d.contact.geom
                 ids = np.unique(pairs[np.any(m.geom_bodyid[pairs] == self.target, axis=1)])
                 if not self.pads.issubset(ids):
                     return None
-        delta = d.xpos[self.target] - [0., 0., self.height + .1]
-        error = np.linalg.norm(delta)
+        error = np.linalg.norm(d.xpos[self.target] - .1 * axis)
         if error > .015 or gap_for_position(TOOL, d.qpos[self.jaw]) < .003:
             return None
         return float(error)
 
 
-def orientations(azimuth, tilt, yaw):
-    """Tilt the approach toward a sector and project the jaw axis into its normal plane."""
-    radial = np.array([np.cos(azimuth), np.sin(azimuth), 0.])
-    z = -np.sin(tilt) * radial - [0., 0., np.cos(tilt)]
-    x = np.array([np.cos(yaw), np.sin(yaw), 0.])
-    x -= z * (x @ z)
+def directions():
+    """Cover the sphere and add shallow tilts equally around all six CAD face normals."""
+    vertices = list(trimesh.creation.icosphere(subdivisions=1).vertices)
+    axes = np.vstack([np.eye(3), -np.eye(3)])
+    angle = np.deg2rad(10.)
+    for face in axes:
+        for tangent in axes:
+            if not face @ tangent:
+                vertices.append(np.cos(angle) * face + np.sin(angle) * tangent)
+    return np.array(sorted(vertices, key=lambda v: (-v[2], v[0], v[1])))
+
+
+def orientations(outward):
+    """Project CAD axes into the grasp plane and add intermediate closing directions."""
+    z = -outward
+    basis = np.eye(3)
+    first = basis[np.argmin(abs(z))]
+    x = first - z * (first @ z)
     x /= np.linalg.norm(x)
-    return np.column_stack((x, np.cross(z, x), z))
+    y = np.cross(z, x)
+    angles = [np.arctan2(axis @ y, axis @ x) for axis in basis if abs(axis @ z) < .99]
+    angles.extend(np.deg2rad([0, 90, 45, 135, 22.5, 112.5, 67.5, 157.5]))
+    seen = []
+    for angle in angles:
+        closing = np.cos(angle) * x + np.sin(angle) * y
+        if any(abs(a @ closing) > .998 for a in seen):
+            continue
+        seen.append(closing)
+        yield np.column_stack([closing, np.cross(z, closing), z])
 
 
-def proposal(points, rotation, anchor, floor, height):
-    """Fit the opening to the portion of the object crossing the two pads."""
-    tcp = np.eye(4)
-    tcp[:3, :3] = rotation
-    tcp[:3, 3] = anchor
-    tcp[2, 3] = floor + height
-    for _ in range(2):
-        local = (points - tcp[:3, 3]) @ rotation
-        region = local[(np.abs(local[:, 1]) < .022) & (local[:, 2] < .018)]
-        if len(region) < 6:
-            return None
-        left, right = np.min(region[:, 0]), np.max(region[:, 0])
-        width = right - left
-        if not .008 < width < .117:
-            return None
-        gap = min(.12, float(np.ceil((width + .009) / .005) * .005))
-        tcp[:3, 3] += rotation[:, 0] * ((left + right) / 2)
-        tcp[2, 3] += max(0., floor + .0028 - lowest_finger_z(tcp, gap, TOOL))
-    return tcp, gap
+def face_clearance(pose, points, outward):
+    """Reserve support clearance when the opposite CAD face rests on a plane."""
+    axis = np.argmax(abs(outward))
+    if abs(outward[axis]) < .98:
+        return pose
+    normal = np.eye(3)[axis] * np.sign(outward[axis])
+    extent = np.abs(normal @ pose[:3, :3]) @ np.array([
+        TOOL["max_gap_m"] / 2 + TOOL["finger_width_m"],
+        TOOL["finger_span_m"] / 2, TOOL["finger_depth_m"] / 2,
+    ])
+    center = pose[:3, 3] + pose[:3, :3] @ (TOOL["finger_sweep_center_m"] - TOOL["mount_tcp_m"])
+    height = normal @ center - extent - np.min(points[:, axis] * normal[axis])
+    pose[:3, 3] += max(0., .003 - height) * normal
+    return pose
 
 
-def options(mesh, points, sector, rng):
-    """Sweep distinct wrist inclinations, jaw directions and contact heights in one sector."""
-    phi = np.deg2rad(360 * sector / SECTORS)
-    width, depth, height = mesh.extents
-    floor = mesh.bounds[0, 2]
-    short = 0. if width < depth else np.pi / 2
-    tangent = phi + np.pi / 2
-    max_tilt = np.clip((height - .013) * 340., 1.8, 36.)
-    middle = mesh.bounds.mean(axis=0)
-    # On a through-hole, put one pad inside the ring and one outside.
-    radii = np.linalg.norm(points[:, :2] - middle[:2], axis=1)
-    if radii.min() > .032:
-        for tilt in (4., 2., 1., 6.):
-            for opening in (.050, .055, .045, .060):
-                tcp = np.eye(4)
-                tcp[:3, :3] = orientations(phi, np.deg2rad(tilt), phi)
-                tcp[:2, 3] = middle[:2] + .46 * (radii.max() + radii.min()) * np.array([np.cos(phi), np.sin(phi)])
-                tcp[2, 3] = floor + .003 - lowest_finger_z(tcp, opening, TOOL)
-                yield tcp, opening
-    # Close across the shorter dimension for long objects. Round objects
-    # can use the whole azimuth range without changing the contact width.
-    for i in range(160):
-        if i == 0:
-            yaw = tangent if abs(width - depth) < .008 else short
-            tilt = min(max_tilt * .78, 22.)
-            anchor = middle.copy()
-            if height < .024:
-                # Spread contact along the wrapper while preserving a shallow descent.
-                anchor[:2] += .10 * mesh.extents[:2] * [np.cos(phi), np.sin(phi)]
-            z = max(.020, height - .048, height * .48)
-        else:
-            yaw = [short, tangent, short + np.pi / 2, phi, short][i % 5]
-            yaw += rng.uniform(-.18, .18) if i % 3 else 0.
-            tilt = max_tilt * rng.uniform(.08, 1.)
-            anchor = middle + rng.uniform(-1, 1, 3) * mesh.extents * [0.25, 0.25, 0]
-            z = max(.019, height - rng.uniform(.018, .075))
-        rotation = orientations(phi, np.deg2rad(tilt), yaw)
-        if (sector + i) % 2:
-            rotation[:, :2] *= -1
-        fitted = proposal(points, rotation, anchor, floor, z)
-        if fitted is not None:
-            yield fitted
+def proposals(points, outward, *, reserve_support=True):
+    """Sample contact depth and position along the body independently of jaw azimuth."""
+    frames = []
+    for rotation in orientations(outward):
+        local = points @ rotation
+        low, high = local.min(axis=0), local.max(axis=0)
+        frames.append((rotation, local, low, high))
+    # A through-hole can admit one finger inside the ring at full opening.
+    if np.min(np.linalg.norm(frames[0][1][:, :2], axis=1)) > .030:
+        for sign in (1., -1.):
+            for rotation, local, low, high in frames:
+                radius = np.linalg.norm(local[:, :2], axis=1)
+                pose = np.eye(4)
+                pose[:3, :3] = rotation
+                pose[:3, 3] = rotation[:, 0] * sign * (radius.min() + radius.max()) / 2
+                yield face_clearance(pose, points, outward) if reserve_support else pose
+    # Try both ends of an elongated object as well as its center. The axial
+    # coordinate is measured inward from the visible surface at that slice.
+    for offset, depth in ((0., .031), (0., .049), (-.25, .035), (.25, .035),
+                          (0., .018), (-.15, .054), (.15, .054), (0., .070)):
+        for rotation, local, low, high in frames:
+            y = (low[1] + high[1]) / 2 + offset * (high[1] - low[1])
+            strip = local[np.abs(local[:, 1] - y) <= TOOL["finger_span_m"] / 2]
+            if len(strip) < 5:
+                continue
+            front, back = strip[:, 2].min(), strip[:, 2].max()
+            z = min(front + depth, back - .020)
+            if offset == 0 and depth == .031:
+                z = min(z, .5 * (front + back))
+            region = strip[strip[:, 2] < z + .017]
+            if len(region) < 4:
+                continue
+            a, b = region[:, 0].min(), region[:, 0].max()
+            if not .006 < b - a < TOOL["max_gap_m"] - .001:
+                continue
+            pose = np.eye(4)
+            pose[:3, :3] = rotation
+            pose[:3, 3] = rotation @ [(a + b) / 2, y, z]
+            yield face_clearance(pose, points, outward) if reserve_support else pose
 
 
-def perturbations(sim, pose, gap, offsets):
-    """Count successful lifts under XYZ (mm) and yaw (degree) errors in the test frame."""
+def body_offsets(points, outward):
+    """Offer grips along both ends of long bodies with a transverse closing axis."""
+    lengths = np.ptp(points, axis=0)
+    axis = np.argmax(lengths)
+    if lengths[axis] < .07 or abs(outward[axis]) > .01:
+        return
+    up = np.eye(3)[axis]
+    x = np.cross(up, -outward)
+    rotation = np.column_stack([x, up, -outward])
+    local = points @ rotation
+    lo, hi = local[:, 1].min(), local[:, 1].max()
+    for fraction in (.24, .76):
+        y = lo + fraction * (hi - lo)
+        strip = local[np.abs(local[:, 1] - y) <= TOOL["finger_span_m"] / 2]
+        if len(strip) < 5:
+            continue
+        low, high = strip.min(axis=0), strip.max(axis=0)
+        z = min(low[2] + .032, high[2] - .020, (low[2] + high[2]) / 2)
+        pose = np.eye(4)
+        pose[:3, :3] = rotation
+        pose[:3, 3] = rotation @ [(low[0] + high[0]) / 2, y, z]
+        yield pose
+
+
+def sector_proposals(points, outward, accepted):
+    """Fill each sector first, then sample both ends on elongated objects."""
+    for pose in proposals(points, outward):
+        if len(accepted) >= 2:
+            break
+        yield pose
+    # A face may be unsupported when the object is on its side or suspended.
+    # Preserve valid CAD grasps even when they need a different resting face.
+    if not accepted and np.max(abs(outward)) >= .98:
+        for pose in proposals(points, outward, reserve_support=False):
+            if len(accepted) >= 2:
+                break
+            yield pose
+    yield from body_offsets(points, outward)
+
+
+def perturbations(sim, pose, offsets):
+    """Count lifts with millimeter translations and degree rotations in the TCP frame."""
     count = 0
     for x, y, z, yaw in offsets:
         varied = pose.copy()
-        varied[:3, 3] += np.array([x, y, z]) / 1000.
-        varied[:3, :3] = Rotation.from_euler("z", yaw, degrees=True).as_matrix() @ pose[:3, :3]
-        count += sim.check(varied, gap) is not None
+        varied[:3, 3] += pose[:3, :3] @ (np.array([x, y, z]) / 1000.)
+        varied[:3, :3] = pose[:3, :3] @ Rotation.from_euler("z", yaw, degrees=True).as_matrix()
+        count += sim.check(varied) is not None
     return count
 
 
+def distinct(pose, accepted):
+    """Reject near duplicates including a 180-degree exchange of the two fingers."""
+    return all(abs(pose[:3, 0] @ other[:3, 0]) < .94 or
+               np.linalg.norm(pose[:3, 3] - other[:3, 3]) >= .018 for other in accepted)
+
+
 def generate(key, output):
-    """Validate each wrist sector against the actual CAD and an isolated contact test."""
+    """Search each spherical direction independently and keep physically tested grasps."""
     mesh = model(key, Path("."))
     clearance = Clearance(mesh)
     seed = TargetPose(0, "object", "mesh", np.eye(4))
     check = ContactCheck(MESHES[key], CATALOG[key], TOOL, seed)
+    points, _ = trimesh.sample.sample_surface(mesh, 4000, seed=42)
+    points = np.concatenate([points, mesh.vertices])
+    sim = LiftTest(key)
     rows, metrics = [], []
     rejects = Counter()
     probes = [(2, 0, 1, 2), (-2, 0, -1, -2), (0, 2, -1, 2), (0, -2, 1, -2)]
-    # A symmetric can or carton can register upside down. Check the second
-    # end in an inverted fixture and map each TCP back to the original CAD.
-    faces = (False, True) if key in {"robosuite_can", "robosuite_cereal"} else (False,)
-    for inverted in faces:
-        transform = np.diag([1., -1., -1., 1.]) if inverted else np.eye(4)
-        shape = mesh.copy().apply_transform(transform)
-        points, _ = trimesh.sample.sample_surface(shape, 4000, seed=42)
-        points = np.concatenate([points, shape.vertices])
-        sim = LiftTest(key, inverted)
-        for sector in range(SECTORS):
-            rng = np.random.default_rng(1042 + sector)
-            best = None
-            trials = 0
-            for pose, gap in options(shape, points, sector, rng):
-                local = transform @ pose
-                row = dict(position_m=local[:3, 3].tolist(),
-                           quaternion_xyzw=Rotation.from_matrix(local[:3, :3]).as_quat().tolist(),
-                           opening_m=gap, approach_m=APPROACH, source="axes", score=0.)
-                if clearance.blocked(row):
-                    rejects["open"] += 1
-                    continue
-                candidate = GraspCandidate(local, "object", 0, 0., gap, "preset", APPROACH)
-                if not check.feasible(candidate):
-                    rejects["pads"] += 1
-                    continue
-                error = sim.check(pose, gap)
-                if error is None:
-                    rejects["lift"] += 1
-                    continue
-                trials += 1
-                passed = perturbations(sim, pose, gap, probes)
-                tilt = float(np.rad2deg(np.arccos(np.clip(-pose[2, 2], -1, 1))))
-                row["score"] = float(.20 * passed + .20 * (1 - error / .015) - tilt / 1000.)
-                # Inverting the test fixture reverses azimuth in the original CAD frame.
-                cad_sector = (-sector) % SECTORS if inverted else sector
-                info = dict(object=key, inverted=inverted, sector=cad_sector,
-                            azimuth_deg=360 * cad_sector / SECTORS,
-                            tilt_deg=tilt, gap_mm=1000*gap, lift_error_mm=1000*error, perturbed_pass=passed)
-                if best is None or row["score"] > best[0]["score"]:
-                    best = row, info
-                if passed == 4 or trials >= 4:
-                    break
-            if best is None:
-                raise ValueError(f"No valid grasp for {key} sector {sector}, inverted={inverted}.")
-            # Evaluate the saved pose with independent offsets only after selecting it.
-            holdout = np.random.default_rng(20261218 + sector).uniform(-1., 1., (4, 4))
-            best[1]["holdout_pass"] = perturbations(
-                sim, transform @ tcp_pose(best[0], TOOL), best[0]["opening_m"], holdout * [2., 2., 1., 2.]
-            )
-            rows.append(best[0])
-            metrics.append(best[1])
+    for sector, outward in enumerate(directions()):
+        accepted = []
+        for pose in sector_proposals(points, outward, accepted):
+            if not distinct(pose, accepted):
+                continue
+            row = dict(position_m=pose[:3, 3].tolist(),
+                       quaternion_xyzw=Rotation.from_matrix(pose[:3, :3]).as_quat().tolist(),
+                       opening_m=float(TOOL["max_gap_m"]), approach_m=APPROACH, source="axes", score=0.)
+            if clearance.blocked(row):
+                rejects["open"] += 1
+                continue
+            grasp = GraspCandidate(pose, "object", 0, 0., row["opening_m"], "preset", APPROACH)
+            if not check.feasible(grasp):
+                rejects["pads"] += 1
+                continue
+            error = sim.check(pose)
+            if error is None:
+                rejects["lift"] += 1
+                continue
+            passed = perturbations(sim, pose, probes)
+            if passed < 2:
+                rejects["perturbed"] += 1
+                continue
+            holdout = np.random.default_rng(20261224 + sector).uniform(-1., 1., (4, 4))
+            verified = perturbations(sim, pose, holdout * [2., 2., 1., 2.])
+            if verified < 2:
+                rejects["validation"] += 1
+                continue
+            row["score"] = float(.1 * (passed + verified) + .20 * (1 - error / .015))
+            rows.append(row)
+            metrics.append(dict(object=key, sector=sector, outward_x=outward[0], outward_y=outward[1],
+                                outward_z=outward[2], tilt_deg=float(np.rad2deg(np.arccos(outward[2]))),
+                                lift_error_mm=1000*error, perturbed_pass=passed, validation_pass=verified))
+            accepted.append(pose)
     for priority, i in enumerate(sorted(range(len(rows)), key=lambda i: -rows[i]["score"]), 1):
         rows[i]["priority"] = metrics[i]["priority"] = priority
     rows.sort(key=lambda r: r["priority"])
     metrics.sort(key=lambda r: r["priority"])
     data = dict(version=1, frame="object", object_id=key, gripper=TOOL_ID, grasps=rows)
-    validate_library(data, key, TOOL)
-    (output / (key + ".yaml")).write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    if rows:
+        validate_library(data, key, TOOL)
+        (output / (key + ".yaml")).write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     write_json(output / (key + ".json"), metrics)
-    print(key, len(rows), dict(rejects), flush=True)
-    return len(rows)
+    print(key, len(rows), len({r['sector'] for r in metrics}), dict(rejects), flush=True)
+
+
+def write_checks(output, keys):
+    """Keep per-grasp results and flag incomplete spheres before library activation."""
+    checks, coverage, incomplete = [], [], []
+    expected = set(range(len(directions())))
+    for key in keys:
+        rows = json.loads((output / (key + ".json")).read_text(encoding="utf-8"))
+        checks.extend(rows)
+        missing = sorted(expected.difference(row["sector"] for row in rows))
+        upper = sum(row["outward_z"] > 1e-8 for row in rows)
+        lower = sum(row["outward_z"] < -1e-8 for row in rows)
+        coverage.append(dict(object=key, grasps=len(rows), directions=len(expected) - len(missing),
+                             upper=upper, horizontal=len(rows) - upper - lower, lower=lower,
+                             missing_sectors=" ".join(map(str, missing))))
+        if missing or len(rows) < MIN_GRASPS:
+            incomplete.append(key)
+    write_rows(output / "checks.csv", checks)
+    write_rows(output / "coverage.csv", coverage)
+    if incomplete:
+        raise SystemExit("Incomplete grasp coverage. Inspect coverage.csv for " + ", ".join(incomplete))
 
 
 def main():
@@ -317,13 +376,9 @@ def main():
     keys = sorted(set(args.objects or CATALOG))
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
         tasks = [pool.submit(generate, key, args.output) for key in keys]
-        counts = [task.result() for task in tasks]
-    summary = []
-    for key in keys:
-        summary.extend(json.loads((args.output / (key + ".json")).read_text(encoding="utf-8")))
-    write_rows(args.output / "checks.csv", summary)
-    if min(counts) < SECTORS:
-        raise SystemExit("Some azimuths failed the lift check. Keep the output for diagnosis.")
+        for task in tasks:
+            task.result()
+    write_checks(args.output, keys)
 
 
 if __name__ == "__main__":

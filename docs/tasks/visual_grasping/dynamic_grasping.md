@@ -24,7 +24,7 @@ flowchart TD
     mask -->|场景点云 + 逐点掩码| ag["AnyGrasp"]
     gx --> plan["候选筛选与 MoveIt 规划"]
     ag --> plan
-    plan -->|首个可行抓法| lock["锁定抓取和预抓取位姿"]
+    plan -->|首个可行抓法| lock["锁定抓取位姿与进近方向"]
     mask -.->|首帧和掩码| track["Point2Pose 跟踪目标运动"]
     frames["后续 RGB-D + 相机位姿"] --> track
     lock --> control["修正目标位姿，闭环进近"]
@@ -35,7 +35,7 @@ flowchart TD
 
 1. **选目标。** [相机观测](../../../src/visual_grasping/visual_grasping/interfaces.py)包含 RGB、深度、相机内参和采集时刻的相机位姿。SAM 3 根据提示输出目标掩码。将掩码与有效深度像素对齐，就能从场景点云中取出目标点。
 2. **生成候选。** 图中的两个生成器任选一个。[GraspGen-X](../../../src/visual_grasping/visual_grasping/perception/grasp_generation/graspgenx.py) 使用目标点云和夹爪几何。[AnyGrasp](../../../src/visual_grasping/visual_grasping/perception/grasp_generation/anygrasp.py) 使用相机坐标系下的场景点云和逐点目标掩码。两者都输出 `GraspCandidate` 列表，包含夹爪工具中心点（TCP）的位姿、分数和可选开口等信息。
-3. **选定抓法并开始跟踪。** [抓放流程](../../../src/visual_grasping/visual_grasping/pick_place.py)按候选顺序检查夹爪开口、净空以及进近、下降和带物搬运路径。找到可行解后，用同一帧和目标掩码初始化 [Point2Pose](../../../src/visual_grasping/visual_grasping/perception/target_tracking/point2pose.py)。它建立随物体运动的参考系，初始时与首帧相机坐标系重合。
+3. **选定抓法并开始跟踪。** [抓放流程](../../../src/visual_grasping/visual_grasping/pick_place.py)按候选顺序检查夹爪开口、净空以及进近、下降和带物抬升路径。找到可行解后，用同一帧和目标掩码初始化 [Point2Pose](../../../src/visual_grasping/visual_grasping/perception/target_tracking/point2pose.py)。它建立随物体运动的参考系，初始时与首帧相机坐标系重合。
 
 ## 使用预设抓法
 
@@ -44,7 +44,7 @@ flowchart TD
 ```mermaid
 flowchart TD
     subgraph offline["离线建库"]
-        cad["目标 CAD + 夹爪几何"] --> editor["按周向采样并测试抬升，或手动筛选"]
+        cad["目标 CAD + 夹爪几何"] --> editor["按球面方向采样并测试抬升，或手动筛选"]
         editor --> lib["物体坐标系下的抓法库"]
     end
     subgraph online["首帧定位"]
@@ -61,8 +61,9 @@ flowchart TD
     collision --> plan
     candidates --> plan["按优先级筛选并规划路径"]
     plan -->|全部失败| refine["小幅调整并重新检查"]
-    plan -->|可行| lock["锁定抓取和预抓取位姿"]
-    refine -->|可行| lock
+    plan -->|可行| rank["比较候选路径的间距、可见性和关节运动"]
+    refine -->|可行| rank
+    rank --> lock["锁定抓取位姿与进近方向"]
     pose -.->|首帧注册结果| track["FoundationPose 跟踪物体"]
     frames["后续 RGB-D + 相机位姿"] --> track
     lock --> control["修正目标位姿，闭环进近"]
@@ -79,11 +80,11 @@ flowchart TD
    ```
 
 3. **划分目标与环境。** SAM 3 只负责找到目标并提供初始掩码。配准成功后，按[到 CAD 表面的距离](guides/ros.md#配准后划分点云)重新识别目标点，剩余点用于夹指净空检查和环境建模。这样可以避免把漏分的目标部位当成固定障碍物。
-4. **选择并跟踪。** 优先采用库中第一个通过几何和完整路径检查的抓法。全部失败时，默认在 TCP 局部坐标系中[小范围调整](../../../src/visual_grasping/visual_grasping/planning_execution/preset_refinement.py)并重新验证，保留原始位姿库。进近时继续跟踪同一 CAD。若 CAD 投影与 SAM 2.1 跟踪的掩码持续不吻合，在目标重新可见且深度有效时尝试[重新注册](experiments/tracking.md#91-两个后端如何恢复)。
+4. **选择并跟踪。** 在通过几何和当前策略路径检查的候选中，默认[比较最多三条路径](guides/ros.md#候选路径评分)。全部失败时，默认在 TCP 局部坐标系中[小范围调整](../../../src/visual_grasping/visual_grasping/planning_execution/preset_refinement.py)并重新验证，保留原始位姿库。进近时继续跟踪同一 CAD。若 CAD 投影与 SAM 2.1 跟踪的掩码持续不吻合，在目标重新可见且深度有效时尝试[重新注册](experiments/tracking.md#91-两个后端如何恢复)。
 
 ## 进近控制与执行
 
-机械臂先移到**预抓取位姿**，即沿夹爪接近方向从抓取点退开一段距离的位置，再靠近物体并合爪。默认采用[分段规划](guides/ros.md#分段规划)，OMPL 负责移动到预抓取点及带物转运，最终接近、抬升、放置和撤回走直线。如果没有可行抓法，任务在进近前结束。
+`ik_interp_mpc` 默认[直接规划到抓取位](guides/mpc.md#单目标进近与末端位姿指令)。路径末段沿夹爪接近方向进入，闭爪后优先[沿实测末段反向退出](guides/ros.md#带物退出与搬运)。其他策略沿用[分段规划](guides/ros.md#分段规划)，先到沿抓取方向退开一段距离的预抓取位，再靠近物体并合爪。
 
 两个跟踪器都将[目标位姿](../../../src/visual_grasping/visual_grasping/perception/target_tracking/__init__.py)转换到同一个规划坐标系，转换时使用图像采集时刻的相机位姿。记 `T0` 和 `Tt` 为目标参考系在首帧和当前帧的 4×4 位姿矩阵，`G0` 为首帧选定的 TCP 位姿。[跟踪反馈](../../../src/visual_grasping/visual_grasping/planning_execution/control_strategies/feedback.py)先计算物体相对首帧的运动 `ΔT`，再更新 TCP 目标 `Gt`。
 
@@ -92,7 +93,7 @@ flowchart TD
 Gt = ΔT @ G0
 ```
 
-例如，只有手腕相机移动时，静止物体在图像中的位置会变化，但理想情况下 `Gt` 保持不变。如果物体沿 Y 轴平移 20 mm，抓取点、预抓取点和[目标碰撞几何](guides/ros.md#障碍物与规划)都应沿 Y 轴平移 20 mm。预设路线使用 CAD 网格，在线生成路线使用深度包围盒。
+例如，只有手腕相机移动时，静止物体在图像中的位置会变化，但理想情况下 `Gt` 保持不变。如果物体沿 Y 轴平移 20 mm，抓取点和[目标碰撞几何](guides/ros.md#障碍物与规划)都应沿 Y 轴平移 20 mm。预设路线使用 CAD 网格，在线生成路线使用深度包围盒。
 
 ```mermaid
 flowchart TD
@@ -101,7 +102,7 @@ flowchart TD
     pause -->|重试| frame
     pause -->|超时| stop["结束任务"]
     valid -->|是| update["更新 TCP 目标和碰撞几何"]
-    update --> move["分阶段重规划或视觉伺服"]
+    update --> move["分阶段重规划、视觉伺服或 MPC 轨迹优化"]
     move --> check{"复核通过？"}
     check -->|净空不足、路径不可行或对准未收敛| change{"允许改选预设抓法？"}
     move -->|执行故障| stop
@@ -110,22 +111,26 @@ flowchart TD
     retry -->|可行| frame
     retry -->|无可用候选| stop
     check -->|仍有对准重试次数| frame
-    check -->|是| finish["下降、合爪、搬运和放置"]
+    check -->|是| finish["执行剩余进近动作，合爪、搬运和放置"]
     classDef chosen fill:#dcfce7,stroke:#15803d,color:#14532d
     class finish chosen
 ```
 
-`--route` 决定抓法来源和跟踪器，`--strategy` 独立选择[进近策略](guides/interactive.md#选择控制策略)。
+`--route` 决定抓法来源和跟踪器，`--strategy` 独立选择[进近策略](guides/interactive.md#选择控制策略)。当前优先验证 [IK 插值修正 MPC 的静止抓取](experiments/ik_static.md)，保留[其他控制策略](guides/mpc.md#控制路线)供对照。两条路线和所有策略均保持[夹爪全开](guides/ros.md#夹爪开合时机)，到达抓取位并通过闭合行程检查后才闭爪。
 
 | 策略 | 控制器如何使用视觉反馈 |
 |---|---|
 | `staged_closed_loop`（默认） | 沿 MoveIt 规划的轨迹进近。预抓取位姿偏移超过 12 mm 或 10° 时中断并重规划，小偏差到预抓取位再校正 |
-| `visual_servoing` | 远距离由 MoveIt 规划，近距离切换到 MoveIt Servo，按最新跟踪结果修正速度，距抓取点约 45 mm 时停下复核 |
+| `hybrid_servoing` | MoveIt 执行到预抓取位的轨迹，期间持续跟踪。Servo 接管近距离对准，直至抓取位 |
+| `full_servoing` | Servo 沿 MoveIt 路径的中间点前进，按最新跟踪结果修正预抓取位和抓取位。停稳并复核实测 TCP 后直接闭爪 |
+| [`ik_interp_mpc`](guides/mpc.md#ik-插值修正-mpc) | 一次规划到抓取位，局部逆解修正参考路径，OSQP 跟踪后输出首步法兰位姿 |
+| [`mpc`](guides/mpc.md) | 将原始 MoveIt 路径与最新 TCP 目标分别输入优化器，联合求解六轴运动和路径进度，检查预测路径后只执行第一步 |
+| [`curobo_mpc`](guides/mpc.md#curobo-路径修正) | 预抓取段由 cuRobo 按跟踪结果重算剩余路径，关节 MPC 跟随。最后插入段沿用 `mpc` |
 | `open_loop` | 作为对照，跳过上图的跟踪与校正，执行首帧计划。预设路线仍需完成首次 CAD 注册 |
 
 相对首帧的 TCP 修正量超过 5 cm 或 30° 时，只在[跟踪日志](guides/interactive.md#选择控制策略)中标记。控制器继续使用修正后的抓取位姿。跟踪丢失或图像过期时，控制器暂停进近。
 
-对准后重新检查夹爪净空和剩余路径，再取一帧确认目标仍在容差内。跟踪有效但抓法无法继续时，预设路线可在[下降前改选抓法](guides/ros.md#下降前改选抓法)。改选后以新抓法在首帧的 TCP 作为 `G0`，保留原有 `T0`，避免重复施加位姿修正。没有可用候选或耗尽重选次数后仍失败时终止任务。**视觉修正到下降前的复核为止。** 最后一段下降沿用已验证的轨迹，非目标障碍物仍使用首帧观测。
+对准后重新检查夹爪净空和剩余路径，再取一帧确认目标仍在容差内。跟踪有效但抓法无法继续时，预设路线可在[下降前改选抓法](guides/ros.md#下降前改选抓法)。改选后以新抓法在首帧的 TCP 作为 `G0`，保留原有 `T0`，避免重复施加位姿修正。没有可用候选或耗尽重选次数后仍失败时终止任务。分阶段闭环在最后一段规划轨迹前结束跟踪。两种伺服策略默认在抓取位停稳并复核后结束跟踪。发生[持续碰撞减速且几乎停滞](guides/interactive.md#伺服停滞恢复)时，先停止 Servo，再尝试改选。各策略都用 MoveIt 检查候选抓法和搬运路径，非目标障碍物仍使用首帧观测。`ik_interp_mpc` 默认在[首次接触](guides/mpc.md#闭爪与目标预测)后保持机械臂位置，确认夹持后优先沿[插入轨迹反向退出](guides/ros.md#带物退出与搬运)，完成抬升再规划搬运。
 
 ## Demo
 
@@ -167,29 +172,22 @@ bash scripts/visual_grasping/run.sh \
 
 ### 横移测试
 
-交互示例默认不移动物体。关闭交互窗口后，任选下列一条命令运行[自动评测脚本](../../../scripts/visual_grasping/compare.py)。每条命令都对两个目标各做一次静止试验和一次横移试验。横移试验中，目标沿 Y 正方向移动 20 mm，随后静止。
-
-在线路线使用分阶段闭环，在机械臂离开观察位时移动目标。
+关闭交互仿真后，用同一场景、同一目标和相同扰动比较三种 MPC。以下示例对芥末酱瓶分别做静止和 1 s 连续横移 20 mm，共 6 次抓放。去掉 `--condition static shift_y20` 会加入底座平移、偏航和组合扰动。
 
 ```bash
-bash scripts/visual_grasping/run.sh --compare \
-  --route point2pose --scene ycb --strategy staged_closed_loop
+bash scripts/visual_grasping/run.sh --compare --route preset --scene ycb \
+  --target mustard --condition static shift_y20
 ```
 
-预设路线需提前保存 `cube.yaml` 和 `bottle.yaml`。下面的示例将扰动推迟到 MoveIt Servo 开始修正速度之后。
+若要固定控制器并比较两条感知路线，可先为 YCB 准备好两件物体的预设抓法，再使用下面的命令。每组包含两个物体和两种运动条件。
 
 ```bash
-bash scripts/visual_grasping/run.sh --compare \
-  --route preset --scene stock --strategy visual_servoing --shift-on-servo
+for route in preset point2pose; do
+  bash scripts/visual_grasping/run.sh --compare --route "$route" --scene ycb \
+    --strategy mpc --condition static shift_y20
+done
 ```
 
-查看 `results/visual_grasping/routes_<时间戳>/summary.csv`。先用 `shift_confirmed` 确认目标确实移动，再用 `tcp_dy_mm` 查看抓取点沿 Y 轴的修正量，最后用 `success` 判断[物理抓放是否成功](benchmarks/regression.md#物理评分)。例如，方块沿 Y 轴平移 20 mm 后，曾测得 19.72 mm 的 TCP 修正量，仍需根据抬升高度和放置误差判断抓放结果。
-
-两个示例的场景、策略和扰动时机不同。**要直接对照两条路线**，先为 YCB 场景准备好 `meat_can.yaml` 和 `mustard.yaml`，再固定场景和策略，省略 `--route`。下面的脚本共运行 8 次。
-
-```bash
-bash scripts/visual_grasping/run.sh --compare \
-  --scene ycb --strategy staged_closed_loop
-```
+核对 `summary.csv` 的 `motion_confirmed`、`lifted` 和 `success`，再按[桌面回归评测](benchmarks/regression.md#核对结果)检查实际运动轨迹。
 
 更多操作见[交互指南](guides/interactive.md)，两条路线在不同版本下的实测结果见[实验摘要](experiments/README.md#实验摘要)。

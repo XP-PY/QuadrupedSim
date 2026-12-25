@@ -2,7 +2,7 @@
 route: point2pose
 # Auto selects Gemini 305 for the STEP tool and ideal for the simple fixture.
 camera_model: auto
-# Choose open_loop, staged_closed_loop or visual_servoing independently of the route.
+# Interactive demo only. The comparison runner selects ik_interp_mpc, mpc and curobo_mpc.
 control_strategy: staged_closed_loop
 scene: ycb
 pipeline_config: tabletop.yaml

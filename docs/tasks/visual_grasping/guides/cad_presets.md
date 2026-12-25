@@ -1,6 +1,6 @@
 # 从 CAD 批量生成抓法
 
-[视觉抓取](../README.md) · [预设路线](../dynamic_grasping.md#使用预设抓法) · [抓法库格式](../../grasp_editor/guides/library.md) · [验证结果](../experiments/cad_presets.md)
+[视觉抓取](../README.md) · [预设路线](../dynamic_grasping.md#使用预设抓法) · [抓法库格式](../../grasp_editor/guides/library.md) · [验证结果](../experiments/spherical_presets.md)
 
 [生成脚本](../../../../scripts/visual_grasping/generate_presets.py)使用物体几何、CTAG2F120D 夹爪和 MuJoCo 接触仿真筛选抓法。离线建库无需启动 ROS、GPU 推理或 GraspGen-X。在线抓取仍由 SAM 3 和 FoundationPose 确定目标位姿。
 
@@ -18,14 +18,14 @@ export PYTHONPATH="$PWD/src/visual_grasping${PYTHONPATH:+:$PYTHONPATH}"
 
 ## 生成和启用
 
-每次使用新目录。仅试圆瓶和方块时，在生成命令末尾加 `--objects bottle cube`。全量命令按当前清单处理 28 个物体。某个方位没有通过检查时，命令报错并停止，不会自动覆盖当前库。
+每次使用新目录。仅试圆瓶和方块时，在生成命令末尾加 `--objects bottle cube`。全量命令按当前清单处理 28 个物体。脚本在新目录内生成候选，不会自动覆盖当前库。若某个物体不足 20 个抓法或缺失方向，命令返回失败并保留输出供排查。
 
 ```bash
-run="results/grasp_editor/cad_uniform_$(date +%Y%m%d_%H%M%S)"
+run="results/grasp_editor/cad_sphere_$(date +%Y%m%d_%H%M%S)"
 python scripts/visual_grasping/generate_presets.py --workers 4 --output "$run/generated"
 ```
 
-确认命令成功并检查 `$run/generated/checks.csv`。每行的 `object` 和 `priority` 对应同名 YAML 内的抓法。确认需要替换后，在同一终端执行以下命令。备份保留原文件，安装只替换本次生成的物体。
+确认命令成功。先看 `$run/generated/coverage.csv` 中每个物体的方向数和缺失编号，再看 `$run/generated/checks.csv` 中的单次抓法数据。每行的 `object` 和 `priority` 对应同名 YAML 内的抓法。确认需要替换后，在同一终端执行以下命令。备份保留原文件，安装只替换本次生成的物体。
 
 ```bash
 (
@@ -43,16 +43,18 @@ python scripts/visual_grasping/generate_presets.py --workers 4 --output "$run/ge
 
 ## 方位和夹持检查
 
-1. 以物体自身 Z 轴为中心，把从接触点指向手腕的方向（TCP 的负 Z 轴）投影到物体 XY 平面。每隔 15° 取一个方位，共 24 个。均匀性针对桌面抓取的周向。倾角随物体高度和指尖净空变化，贴近桌面的物体会接近竖直抓取。夹爪闭合方向单独选择，长盒优先夹短边，胶带卷可用内外各一指。
-2. 在各方位搜索接触点、开口和倾角，检查 70 mm 开爪进近扫掠体、两指接触范围。易拉罐和麦片盒还在翻转的测试姿态下各生成 24 个抓法，再统一变换回原 CAD 坐标系，供上下方向配准颠倒时使用。
-3. 在独立场景中用原夹爪闭合，规定手腕上移 100 mm。目标只受物理接触和重力作用。在抬升及保持阶段的四个采样时刻，两指垫均须接触目标。末端开口至少为 3 mm，物体相对预期终点的偏差不超过 15 mm。
-4. 用四组固定偏移评估稳定性，以通过数、抬升偏差和倾角排序。确定抓法后再用四组独立采样的偏移复测。两组都在测试台坐标系内施加误差，水平各轴不超过 2 mm、竖直不超过 1 mm、偏航不超过 2°。
+抓法保存在物体坐标系中。以 TCP 的负 Z 轴表示从抓取位置指向手腕的方向，X 轴表示夹指闭合方向。例如，瓶底朝上的物体可以使用 CAD 底面的抓法。瓶子正放在桌面时，桌面会挡住这组抓法。
 
-| 检查字段 | 含义 |
+1. 对正二十面体细分一次，在球面取 42 个方向。再围绕 ±X、±Y、±Z 各增加 4 个偏转 10° 的方向，共 66 个。六个面等量加密，记录每个方向的覆盖情况。
+2. 对各个方向分别尝试夹指朝向、插入深度和接触位置。长物体还尝试靠近两端的夹持位置。对有足够大中心孔的物体尝试一指入孔、一指在外。用 120 mm 全开状态检查 70 mm 进近扫掠及双侧指垫接触。
+3. 在没有桌面的独立夹具中固定手腕轨迹。先关闭重力，给夹爪 0.60 s 闭合。再恢复 9.81 m/s² 的重力，方向沿 TCP 正 Z 轴，模拟让待测面朝上。手腕逆重力抬升 100 mm 并保持 0.12 s。物体由夹指接触带动，四个采样时刻都要保持双侧接触，最终开口至少 3 mm，终点偏差不超过 15 mm。
+4. 在 TCP 坐标系施加四组固定偏移和四组按方向设定随机种子的偏移。X、Y 各不超过 2 mm，Z 不超过 1 mm，绕 Z 轴不超过 2°。两组各至少通过两次，按通过次数和标称抬升偏差排序，二者都参与筛选。
+
+| `checks.csv` 字段 | 含义 |
 | --- | --- |
-| `sector`、`azimuth_deg`、`inverted` | CAD 方位编号、周向角度、是否在翻转姿态下筛选 |
-| `tilt_deg`、`gap_mm` | 相对测试台竖直方向的倾角和预张开宽度 |
+| `sector`、`outward_x/y/z` | 方向编号及手腕方向在 CAD 坐标系中的单位向量分量 |
+| `tilt_deg` | 相对物体正 Z 轴的夹角，0°、90°、180° 分别对应顶部、侧面、底部 |
 | `lift_error_mm` | 标称抬升后物体原点的三维位置偏差 |
-| `perturbed_pass`、`holdout_pass` | 固定扰动、独立扰动下分别通过的次数，满分各 4 次 |
+| `perturbed_pass`、`validation_pass` | 固定偏移和随机偏移各自通过的次数，满分各 4 次 |
 
-独立测试直接把夹爪置于接触位姿，不执行整臂进近、跟踪和放置。在线仍需检查[目标碰撞网格与周围障碍物](ros.md#障碍物与规划)、关节可达性和带物路径。完整评测见[批量抓放](../experiments/cad_presets.md#完整抓放)。
+独立测试用于验证夹持能力，无法保证每个摆位都有整臂可达的抓法。运行时按当前物体位姿重新做[净空、接触与路径检查](ros.md#分段规划)。[本次建库与失败用例复测](../experiments/spherical_presets.md)分别报告方向覆盖、路径预检和整臂执行。

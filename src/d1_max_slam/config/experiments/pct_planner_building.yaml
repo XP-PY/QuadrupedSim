@@ -1,0 +1,16 @@
+# Upstream Building XY endpoints. Request the next floor, 4.5 m above the start.
+task: global_planning
+algorithm: pct_planner
+use_sim_time: false
+map:
+  path: building.pickle
+  frame: map
+base_frame: base_link
+start:
+  mode: manual
+  position: [5.0, 5.0, 0.5]
+  orientation: [0.0, 0.0, 0.0, 1.0]
+goal:
+  mode: manual
+  position: [-6.0, -1.0, 5.0]
+  orientation: [0.0, 0.0, 0.0, 1.0]

@@ -13,7 +13,7 @@ import mujoco.viewer
 def main():
     """Launch the viewer in pose inspection or passive simulation mode."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("pose", "passive"), default="pose")
+    parser.add_argument("--mode", choices=("pose", "standing", "passive"), default="pose")
     parser.add_argument("--collisions", action="store_true", help="Show the robot's collision geometry.")
     args = parser.parse_args()
     if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
@@ -23,7 +23,7 @@ def main():
         parser.error("Run python scripts/d1_max/build_d1_model.py to generate the robot description and scene.")
     model = mujoco.MjModel.from_xml_path(str(scene_path))
     data = mujoco.MjData(model)
-    key_name = "home" if args.mode == "pose" else "drop"
+    key_name = {"pose": "home", "standing": "standing", "passive": "drop"}[args.mode]
     mujoco.mj_resetDataKeyframe(model, data, model.key(key_name).id)
     mujoco.mj_forward(model, data)
     frame_period = 0.02

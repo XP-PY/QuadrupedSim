@@ -1,0 +1,18 @@
+# TRON2 PCT defaults from planner/config/param.py and navigation.yaml except for the D1 height.
+# Offline tomography parameters belong to the generated map, not the search.
+planner:
+  use_quintic: true                   # Use the upstream quintic GPMP optimizer.
+  max_heading_rate: 10.0             # Optimizer heading rate bound (rad/s).
+  gateway_traversability_threshold: 2.0  # Adjacent slices must differ in cost by more than this.
+  gateway_elevation_threshold: 0.1      # Maximum ground-height difference at a gateway (m).
+wrapper:
+  astar_cost_threshold: 20.0         # Reject start/goal cells above this cost.
+  safe_cost_margin: 15.0             # Traversability margin passed to the optimizer.
+  step_cost_weight: 0.2              # Weight of traversability in the search cost.
+  path_height_offset: 0.54424959     # D1 Max standing height (m), also used for slice selection. Upstream: 0.5.
+navigation:
+  start_layer: -1                    # -1 selects from XYZ. Explicit indices are zero-based.
+  goal_layer: -1
+  keep_goal_on_start_layer: false    # Let goal height select a different floor.
+  align_path_z_to_pose: true         # Translate the entire path to the starting base height.
+  max_path_z_alignment: 3.0          # Maximum absolute translation (m) allowed by TRON2.

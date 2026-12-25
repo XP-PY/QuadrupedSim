@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>D1 Max · 楼梯间局部轨迹联测</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f1f5f6;color:#183445;font:15px/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1280px;margin:auto;padding:24px}h1,h2,p{margin:0}h1{font-size:clamp(21px,3vw,32px)}h2{font-size:19px}
+small{letter-spacing:2px;font-weight:700;color:#147764}a{font-size:13px;color:#087263}
+p,.key,aside{font-size:13px;color:#4b6272}header,.row,.key{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}
+.key{justify-content:flex-start;gap:16px;margin:14px 0 6px}.key b{color:var(--c);font-size:17px}
+.layout{margin-top:18px;display:grid;grid-template-columns:minmax(250px,1fr) minmax(0,3.15fr);gap:16px;align-items:start}
+aside,section{background:white;border:1px solid #d9e3e8;border-radius:12px;padding:18px}
+button,select{font:inherit;color:inherit;cursor:pointer;border:0;background:#ebf1f3;border-radius:6px;padding:7px 10px}
+aside button{display:flex;align-items:center;justify-content:space-between;width:100%;background:white;gap:4px;margin:2px 0}
+button:hover{background:#e3efef}button[aria-pressed=true]{background:#173848;color:white}
+.tag{color:#077367;background:#def3ea;border-radius:4px;font-size:12px;padding:2px 5px}.warn{color:#984123;background:#ffeadf}.off{color:#506272;background:#e6ebee}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:12px 0}.cards div{background:#f1f5f6;padding:10px;border-radius:8px;font-size:13px;color:#526677}.cards b{display:block;font-size:20px;color:#153040}
+svg{width:100%;display:block;background:#f6f9fa;border-radius:8px;margin:6px 0 10px}svg text{font-size:12px;fill:#445f70}
+input{width:100%;accent-color:#137864}.info{background:#fff6df;color:#7c4816;border-radius:6px;padding:10px;margin:10px 0}
+#sample{margin-bottom:8px}#summary{margin-top:8px;font-size:15px;color:#203941}
+@media(max-width:800px){main{padding:12px}.layout{display:flex;flex-direction:column-reverse}section,aside{width:100%;padding:12px}.cards{grid-template-columns:1fr 1fr}#list{display:grid;grid-template-columns:1fr 1fr}aside button{padding:5px;font-size:12px}}
+.paired main>:not(.layout),.paired aside{display:none}.paired main{padding:0}.paired .layout{margin:0;display:block}
+.paired .cards{grid-template-columns:repeat(4,1fr)}.paired .cards div{padding:6px}.paired .cards b{font-size:16px}
+</style>
+<main>
+<header><small>D1 MAX　/　FAST_LIO_LOCALIZATION2　 +　 PCT　 +　 SCAN</small><a href="../index.html">全局规划对照 ↗</a></header>
+<h1>三层楼梯间局部轨迹联测</h1>
+<p id="summary"></p>
+<p>仿真机身沿 dog_floors 运动。图中展示完整规划预览，包括下一次重规划会替换的部分。轮腿保持固定站姿。灰色背景只画楼梯结构，重叠检查使用完整三维场景。</p>
+<div class="layout">
+<aside><header><strong>查询 · 首条局部轨迹</strong><a href="analysis/summary.json">汇总数据</a></header><div id="list"></div></aside>
+<section>
+<header><h2 id="title"></h2><select id="curve" aria-label="选择局部轨迹"></select></header>
+<p id="description"></p><div id="cards" class="cards"></div>
+<div class="key"><span><b style="--c:#2275af">━</b> PCT 全局</span><span><b style="--c:#078271">━</b> SCAN 局部</span><span><b style="--c:#c82d2e">●</b> 机身重叠</span><span><b style="--c:#d98c2a">●</b> 仅轮腿重叠</span><span>单位为米</span></div>
+<div id="notice" class="info" hidden></div>
+<svg id="top" viewBox="0 0 780 260" aria-label="轨迹俯视图"></svg>
+<svg id="side" viewBox="0 0 780 248" aria-label="轨迹侧视图"></svg>
+<div id="scrub"><div class="row"><strong>沿局部轨迹查看采样点</strong><button id="hit">首次机身重叠</button><button id="live">有效期内首次重叠</button></div>
+<input type="range" id="pos" min="0" value="0" aria-label="局部路径采样点">
+<p id="sample"></p></div>
+<header><a id="global">PCT 路径</a><a id="csv">SCAN 轨迹与时间</a><a id="trace">几何检查</a><a href="events.jsonl">状态记录</a></header>
+</section></div>
+</main>
+<script>
+const d=__SCAN_DATA__;
+if(window.self!==window.top)document.documentElement.classList.add("paired");
+const el=id=>document.getElementById(id), t=d.totals.all, keys=Object.keys(d.results);
+el("summary").textContent=t.cases+" 次常规查询中，PCT 返回 "+t.global_paths+" 条路径，SCAN 有 "+t.produced+" 次输出。首条轨迹中 "+t.first_base_clear+" 条通过机身检查。";
+const names={before_loss:"失跟前",recovery:"恢复后",floor:"楼层",turn:"平台",entrance:"梯口",up:"上行",down:"下行"};
+let key, idx, current;
+for(const k of keys){
+ const c=d.results[k], first=c.curves[0], btn=document.createElement("button");
+ const label=Object.keys(names).find(a=>k.startsWith(a));
+ const badge=!first?["off","无轨迹"]:first.n_base_contacts?["warn","机身重叠"]:["","机身通过"];
+ btn.id="case-"+k;
+ btn.innerHTML='<span>'+names[label]+' · '+k+'</span><span class="tag '+badge[0]+'">'+badge[1]+'</span>';
+ btn.onclick=()=>select(k);
+ el("list").append(btn);
+}
+function select(k){
+ key=k; const c=d.results[k];
+ keys.forEach(n=>el("case-"+n).setAttribute("aria-pressed",n===key));
+ el("title").textContent=key+"　"+(c.group==="probe"?"失跟测试":"常规查询");
+ const menu=el("curve");menu.hidden=!c.curves.length;
+ menu.replaceChildren(...c.curves.map((p,i)=>new Option("第 "+(i+1)+" / "+c.curves.length+" 条　"+p.start_s.toFixed(2)+" s"+(p.n_base_contacts?" · 机身重叠":""),i)));
+ menu.onchange=()=>draw(Number(menu.value));draw(0);
+}
+function draw(i){
+ idx=i; const c=d.results[key], p=c.curves[idx];
+ el("description").textContent=c.size?"全局路径从 "+c.start_s.toFixed(2)+" 到 "+c.stop_s.toFixed(2)+" 秒有效，含 "+c.size+" 个点。局部规划期间"+(c.states.includes("blocked")?"曾报告 blocked。":"未报告 blocked。"):"PCT 没有返回有效路径。";
+ current=d.plots[key].local[idx]||[];
+ const cards=[["局部轨迹",c.curves.length+" 条"],["首条等待",p?c.first_delay_s.toFixed(2)+" s":"—"],["本条起点偏差",p?p.gap_m.toFixed(2)+" m":"—"],["机身重叠点",p?p.n_base_contacts+" / "+p.samples:"—"]];
+ el("cards").innerHTML=cards.map(([k,v])=>'<div>'+k+'<b>'+v+'</b></div>').join("");
+ el("notice").hidden=!!p;el("notice").textContent="该查询有效期内没有收到局部运动轨迹。";
+ const sent=c.dispatches?.[0];
+ if(sent){
+   el("description").textContent+=" 首次派发 "+sent.points+" / "+sent.original+" 个路点。";
+   if(sent.acceptance_wall_s!=null)el("description").textContent+=" 从派发到接收耗时 "+sent.acceptance_wall_s.toFixed(3)+" 秒（墙钟）。";
+   if(sent.mismatch)el("description").textContent+=" 原生节点曾报告局部目标进度不匹配。";
+ }
+ for(const w of c.workers||[]){
+   const notes=[];
+   if(w.start_xy_m!=null)notes.push("首点水平偏差 "+w.start_xy_m.toFixed(3)+" m");
+   if(w.rejected)notes.push("拒收路径");
+   if(w.z_shift_m!=null)notes.push("高度平移 "+w.z_shift_m.toFixed(3)+" m");
+   const q=w.dispatch_projection;
+   if(q)notes.push("按派发时位姿离线投影 "+q.arc_m.toFixed(2)+" / "+q.total_m.toFixed(2)+" m，投影高差 "+q.dz_m.toFixed(2)+" m");
+   if(w.progress.length)notes.push("首次记录的水平进度 "+w.progress[0].arc_m+" / "+w.progress[0].total_m+" m，目标 "+w.progress[0].target_m+" m");
+   if(w.no_target)notes.push("曾找不到空闲目标");
+   if(w.astar_retry)notes.push("曾尝试 A* 重新初始化");
+   if(w.collision_veto)notes.push("曾在发布前拦截碰撞轨迹");
+   if(notes.length)el("description").textContent+=" TRON2 在 "+w.body_s.toFixed(2)+" s 派发，"+notes.join("，")+"。";
+ }
+ for(const id of ["scrub","csv","trace"])el(id).hidden=!p;
+ el("global").hidden=!c.size;el("global").href="../paths/"+key+".csv";
+ if(p){el("csv").href=p.file;el("trace").href=p.trace;el("pos").max=current.length-1;el("pos").value=0;el("hit").disabled=!p.n_base_contacts;el("live").disabled=!p.active_hits;
+   el("description").textContent+=" 本条长 "+p.length_m.toFixed(2)+" m，沿 PCT 投影前进 "+p.advance_m.toFixed(2)+
+     " m。有效期内覆盖 "+p.active_length_m.toFixed(2)+" m，"+p.active_hits+" / "+p.active_samples+" 个采样点出现机身重叠。";}
+ const start=p?.start_overlap_m;
+ if(start?.scan>0 && start.scan_with_localization_pitch!=null){
+   const mm=m=>(m*1000).toFixed(1);
+   el("description").textContent+=" 首点机身穿透 "+mm(start.scan)+" mm。仅将首点俯仰角换成同期定位值后为 "+
+     mm(start.scan_with_localization_pitch)+" mm，仅换航向角后为 "+mm(start.scan_with_localization_yaw)+" mm。评分使用原姿态。";
+ }
+ render();
+}
+function chart(id,j,point){
+ const svg=el(id), g=d.plots[key].global, a=g.concat(current);
+ svg.hidden=!a.length;if(!a.length){svg.innerHTML="";return;}
+ const xs=a.map(p=>p[0]),ys=a.map(p=>p[j]);
+ const lo=Math.min(...xs)-.4,hi=Math.max(...xs)+.4,b=Math.min(...ys)-(j===1 ? .5 : .85),h=Math.max(...ys)+.5;
+ const scale=Math.min(690/(hi-lo),178/(h-b));
+ const X=x=>404+scale*(x-(hi+lo)/2),Y=y=>128-scale*(y-(h+b)/2);
+ let s='<text x="14" y="20">'+(j===1?"俯视 · X / Y":"侧视 · X / Z")+'</text>';
+ for(const [id,v] of Object.entries(d.structure)){
+   const wall=+id===433||+id===531, slab=[0,434,532].includes(+id);
+   if(j===1&&(slab||+id>=510)||j===2&&wall)continue;
+   const left=Math.max(42,X(v[0])), right=Math.min(762,X(v[3])), bottom=Math.min(224,Y(v[j])), top=Math.max(28,Y(v[j+3]));
+   if(right<=left||bottom<=top)continue;
+   s+='<rect x="'+left+'" y="'+top+'" width="'+(right-left)+'" height="'+(bottom-top)+'" fill="'+(wall?'#a6b4c2':'#dce5ea')+'" stroke="#bdccd4" stroke-width=".6"/>';
+ }
+ const step=scale<28?5:scale<60?2:1, xm=410/scale,ym=100/scale;
+ for(let x=Math.ceil(((hi+lo)/2-xm)/step)*step;x<=(hi+lo)/2+xm;x+=step){
+   if(X(x)<45||X(x)>760)continue;
+   s+='<path stroke="#dce5e9" d="M'+X(x)+' 28V224"/><text x="'+X(x)+'" y="240" text-anchor="middle">'+x+'</text>';
+ }
+ for(let y=Math.ceil(((b+h)/2-ym)/step)*step;y<(b+h)/2+ym;y+=step){
+   s+='<path stroke="#dce5e9" d="M42 '+Y(y)+'H762"/><text x="34" y="'+(Y(y)+4)+'" text-anchor="end">'+y+'</text>';
+ }
+ const line=(ps,color,dash)=>'<polyline fill="none" points="'+ps.map(p=>X(p[0])+','+Y(p[j])).join(' ')+'" stroke="'+color+'" stroke-width="3" stroke-dasharray="'+dash+'"/>';
+ const mark=(p,r,color)=>'<circle cx="'+X(p[0])+'" cy="'+Y(p[j])+'" r="'+r+'" fill="'+color+'"/>';
+ s+=line(g,"#2275af","7 4")+line(current,"#078271","none");
+ for(const p of current)if(p[5]>0&&!p[4])s+=mark(p,2,"#d98c2a");
+ for(const p of current)if(p[4]>0)s+=mark(p,3,"#c82d2e");
+ if(point)s+=mark(point,7,"white")+mark(point,5,"#152e41");
+ svg.innerHTML=s;
+}
+function render(){
+ const i=Number(el("pos").value),p=current[i];
+ chart("top",1,p);chart("side",2,p);
+ if(p)el("sample").textContent=(i+1)+" / "+current.length+"　+"+p[6].toFixed(2)+" s　"+(p[7]?"有效期内":"有效期外")+"　XYZ ("+p.slice(0,3).map(v=>v.toFixed(2)).join(", ")+")　向下测距 "+(p[3]<0?"无返回":p[3].toFixed(2)+" m")+"　机身重叠 "+(100*p[4]).toFixed(2)+" cm　整机最大重叠 "+(100*p[5]).toFixed(2)+" cm";
+}
+el("hit").onclick=()=>{el("pos").value=current.findIndex(p=>p[4]>0);render()};
+el("live").onclick=()=>{el("pos").value=current.findIndex(p=>p[4]>0&&p[7]);render()};
+el("pos").oninput=render;
+select(keys.includes(location.hash.slice(1))?location.hash.slice(1):keys.find(k=>d.results[k].curves[0]?.n_base_contacts)||keys[0]);
+window.onhashchange=()=>{if(keys.includes(location.hash.slice(1)))select(location.hash.slice(1))};
+</script></html>

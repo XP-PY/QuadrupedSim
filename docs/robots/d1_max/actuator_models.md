@@ -6,7 +6,7 @@
 
 **当前实现复用 Sim2Motor 的关节端模型，在项目主环境中使用 Python 3.10 和 MuJoCo 3.12.0。** 腿部和轮端分别配置参数，用实机轨迹校准。需要更高吞吐量时，再评估 MuJoCo 4.1 原生执行器或 mjlab 批量仿真。所查开源项目中尚未找到同时提供 D1 Max 装机电机实测数据、拟合参数和复现实验的模型。
 
-下文列出[方案选择与接入条件](#actuator-options)、[兼容性验证](#actuator-checks)和[实机数据需求](#actuator-data)。本体模型保留 MuJoCo 的 `motor` 力矩接口。安装与运行步骤见[轮足运动控制](../../tasks/rl_locomotion/README.md#第一次运行)。
+下文列出[方案选择与接入条件](#actuator-options)、[兼容性验证](#actuator-checks)和[实机数据需求](#actuator-data)。本体模型保留 MuJoCo 的 `motor` 力矩接口。安装与运行步骤见[轮足运动控制](../../tasks/rl_locomotion/simulation.md#准备模型与依赖)。
 
 ## 一、核对当前模型和厂商参数
 
@@ -54,7 +54,7 @@
 
 ### Sim2Motor 接入现有本体
 
-仓库随附[上游提交 `41607bea` 的 `sim/layered.py`](https://github.com/ra1mj/Sim2Motor/blob/41607bea4a45e204308dfb11e02eef8b4e7fea5c/sim/layered.py)原文件和 [Apache-2.0 许可证](../../../src/rl_locomotion/_sim2motor/LICENSE)。[执行器适配代码](../../../src/rl_locomotion/actuators.py)直接导入[本地模块](../../../src/rl_locomotion/_sim2motor/layered.py)。电机参数在 [D1 Max 执行器配置](../../../sim/robots/d1_max/d1_max_actuators.yaml)中维护。上游[关节端配置示例](https://github.com/ra1mj/Sim2Motor/blob/41607bea4a45e204308dfb11e02eef8b4e7fea5c/examples/layered_torque_joint.json)的数值仅用于演示。
+仓库随附[上游提交 `41607bea` 的 `sim/layered.py`](https://github.com/ra1mj/Sim2Motor/blob/41607bea4a45e204308dfb11e02eef8b4e7fea5c/sim/layered.py)原文件和 [Apache-2.0 许可证](../../../src/rl_locomotion/simulation/_sim2motor/LICENSE)。[执行器适配代码](../../../src/rl_locomotion/simulation/actuators.py)直接导入[本地模块](../../../src/rl_locomotion/simulation/_sim2motor/layered.py)。电机参数在 [D1 Max 执行器配置](../../../sim/robots/d1_max/d1_max_actuators.yaml)中维护。上游[关节端配置示例](https://github.com/ra1mj/Sim2Motor/blob/41607bea4a45e204308dfb11e02eef8b4e7fea5c/examples/layered_torque_joint.json)的数值仅用于演示。
 
 1. **按名称绑定 16 轴。** 参照[仿真关节顺序](simulation.md)建立实机与仿真的映射，核对正方向和零位。每轴保留独立的延迟队列和响应状态，腿部、轮端分别共享一组初始参数。
 2. **每个 2 ms 物理步计算一次力矩。** [ActuatorKernel.step](https://github.com/ra1mj/Sim2Motor/blob/41607bea4a45e204308dfb11e02eef8b4e7fea5c/sim/layered.py#L207-L329) 接收目标位置、目标速度、前馈量和当前关节位置、速度、步长。使用 `domain="torque"`、`mode="position"`，腿部设置位置和速度增益，轮端设 `kp=0`，由 `kd` 跟踪角速度。每步将输出 `effort` 写入对应的 MuJoCo 力矩执行器。
@@ -64,7 +64,7 @@
 
 ### MuJoCo 原生方案的迁移条件
 
-[执行器依赖](../../../src/rl_locomotion/requirements-actuators.txt)引用[项目根依赖](../../../requirements.txt)，共用 MuJoCo 3.12.0。原生 `dcmotor` 从 [3.7.0](https://mujoco.readthedocs.io/en/3.7.0/changelog.html) 开始提供。在 [3.9.0](https://github.com/google-deepmind/mujoco/blob/3.9.0/doc/XMLreference.rst#L6516-L6533) 中按电压、位置或速度选择单一输入。[4.1.0](https://github.com/google-deepmind/mujoco/blob/4.1.0/doc/XMLreference.rst#L7354-L7387) 支持位置、速度和力矩前馈组合，增益按力矩定义。可提供电机常数与电阻，也可用同侧、同工况的标称电压、堵转力矩和空载转速推导等效参数。
+[仿真依赖](../../../src/rl_locomotion/requirements/simulation.txt)引用[项目根依赖](../../../requirements.txt)，共用 MuJoCo 3.12.0。原生 `dcmotor` 从 [3.7.0](https://mujoco.readthedocs.io/en/3.7.0/changelog.html) 开始提供。在 [3.9.0](https://github.com/google-deepmind/mujoco/blob/3.9.0/doc/XMLreference.rst#L6516-L6533) 中按电压、位置或速度选择单一输入。[4.1.0](https://github.com/google-deepmind/mujoco/blob/4.1.0/doc/XMLreference.rst#L7354-L7387) 支持位置、速度和力矩前馈组合，增益按力矩定义。可提供电机常数与电阻，也可用同侧、同工况的标称电压、堵转力矩和空载转速推导等效参数。
 
 只给腿部位置和轮速时，16 个执行器对应 16 个输入。若腿部用 `pos vel ff`，轮端用 `vel ff`，则对应 `12 × 3 + 4 × 2 = 44` 个输入。此时应按执行器控制地址映射，需复核[现有检查脚本](../../../scripts/d1_max/check_d1_model.py#L180-L197)按执行器编号写单个力矩的假设。开启延迟后可用 [mj_initCtrlHistory](https://github.com/google-deepmind/mujoco/blob/4.1.0/include/mujoco/mujoco.h#L547-L550) 初始化历史，避免从非零姿态启动时短暂跟踪零目标。
 
@@ -96,9 +96,9 @@
 
 ### 当前主环境
 
-2026-12-17 使用 Python 3.10.12 和 MuJoCo 3.12.0 验证。[16 轴检查](../../tasks/rl_locomotion/README.md#检查执行器)通过正负力矩限幅、反向运动和重置测试。[手动驾驶](../../tasks/rl_locomotion/README.md#手动驾驶)在原始阻力和每轮附加 0.36 N·m 阻力两种设置下各运行 7,000 步，覆盖对膝站立、前进、转向、倒车与制动。两种设置均未出现仿真警告。
+2026-12-17 使用 Python 3.10.12 和 MuJoCo 3.12.0 验证。[16 轴检查](../../tasks/rl_locomotion/simulation.md#检查执行器)通过正负力矩限幅、反向运动和重置测试。[手动驾驶](../../tasks/rl_locomotion/guides/manual_drive.md)在原始阻力和每轮附加 0.36 N·m 阻力两种设置下各运行 7,000 步，覆盖对膝站立、前进、转向、倒车与制动。两种设置均未出现仿真警告。
 
-两段对膝录包生成的关节映射文件与 MuJoCo 3.3.7 下的结果完全一致。[轮速对照](../../tasks/rl_locomotion/README.md#对比轮速预测与实测数据)用短录包拟合阻力，在长录包上验证。原始接地模型的轮速 RMSE 在两个版本下均为 1.27566 rad/s。黏性阻力实验组的 RMSE 从 0.94495 变为 0.94479 rad/s，单个轮速样本的版本间最大差异为 2.59 rad/s。复查局部轨迹时需记录引擎版本。
+两段对膝录包生成的关节映射文件与 MuJoCo 3.3.7 下的结果完全一致。[轮速对照](../../tasks/rl_locomotion/guides/replay.md#对比轮速预测与实测数据)用短录包拟合阻力，在长录包上验证。原始接地模型的轮速 RMSE 在两个版本下均为 1.27566 rad/s。黏性阻力实验组的 RMSE 从 0.94495 变为 0.94479 rad/s，单个轮速样本的版本间最大差异为 2.59 rad/s。复查局部轨迹时需记录引擎版本。
 
 2026-12-18 在包含对膝、匍匐和同膝动作的录包中复查了有效增益。匍匐模式单独使用髋滚转 `Kp=60`，对膝和同膝沿用 `Kp=90`。轮端增益仍根据回显分档。详见[分模式增益辨识与整机回放局限](../../tasks/rl_locomotion/experiments/motion_gains.md)。
 
@@ -133,7 +133,7 @@
 
 ### 先验证指令和反馈能否配对
 
-已有两段对膝运动录包和一段混合动作录包可按消息头时间戳配对指令回显与关节反馈，复查方法见[使用实机录包](../../tasks/rl_locomotion/README.md#使用实机录包)。采集新数据时，优先在原厂运控运行时用 [ROS 2 Humble 的 rosbag2](https://github.com/ros2/rosbag2/blob/humble/README.md#recording-data) 连续记录指定话题。保留指令变化前的基线，离线按目标变化切片。仅订阅状态，不需要切换控制权或启用底层控制。部署前确认录包工具、厂商消息定义和订阅 QoS 可用。
+已有两段对膝运动录包和一段混合动作录包可按消息头时间戳配对指令回显与关节反馈，复查方法见[使用实机录包](../../tasks/rl_locomotion/guides/replay.md)。采集新数据时，优先在原厂运控运行时用 [ROS 2 Humble 的 rosbag2](https://github.com/ros2/rosbag2/blob/humble/README.md#recording-data) 连续记录指定话题。保留指令变化前的基线，离线按目标变化切片。仅订阅状态，不需要切换控制权或启用底层控制。部署前确认录包工具、厂商消息定义和订阅 QoS 可用。
 
 | 来自[实机接口记录](ros2_rk3588.md#rk-state-topics)的话题 | 建模用途 | 首次录制要检查的内容 |
 | --- | --- | --- |

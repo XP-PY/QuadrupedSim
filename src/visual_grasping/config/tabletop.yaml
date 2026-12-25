@@ -8,6 +8,96 @@ grasp_generator: graspgenx
 planner: moveit
 executor: ros_actions
 
+# Send retimed joint paths directly. Both routes use Cartesian insertion with IK updates.
+ik_interp: &direct_defaults
+  approach_scale: 0.15
+  timeout_s: 32.0
+  max_velocity_rad_s: 0.60
+  max_acceleration_rad_s2: 1.60
+  max_correction_rad: 0.35
+  update_translation_m: 0.005
+  update_rotation_deg: 3.0
+
+curobo:
+  <<: *direct_defaults
+
+# Shared timing and command bounds for the three MPC comparisons.
+mpc: &mpc_defaults
+  <<: &motion_limits
+    step_s: 0.05
+    horizon: 12
+    smoothness: 0.000125
+    max_velocity_rad_s: 0.60
+    max_acceleration_rad_s2: 1.60
+    approach_scale: 0.15
+    timeout_s: 32.0
+  # Measured fraction of a position step reached by the next 50 ms tick.
+  position_response: 0.19
+  path_weight: 1.0
+  progress_weight: 0.012
+  rate_weight: 0.001
+  position_weight: 0.25
+  orientation_weight: 0.006
+  max_path_error_rad: 0.30
+
+ik_interp_mpc:
+  <<: *motion_limits
+  # For orientation-free tasks, check undeclared preset CADs before ignoring spin.
+  auto_axial_tracking: true
+  max_correction_rad: 0.35
+  # Switch a preset only if repeated geometric interruptions show no TCP progress.
+  reselect_on_stall: true
+  # Recheck the chosen MoveIt path against the live pose and scene before reuse.
+  reuse_preflight: true
+  # Soft preferences for the whole camera path and final finger sweep.
+  approach_ranking:
+    enabled: true
+    min_visible_fraction: 0.50
+    preferred_clearance_m: 0.006
+    wrist_travel_weight: 0.10
+  # Probe the grasp branch before committing to a single-goal preset path.
+  endpoint_ranking:
+    enabled: true
+    translation_m: 0.003
+    rotation_deg: 3.0
+    # Stop the extra search once one path meets the preferences and all probes.
+    extra_attempts: 18
+  progress_lag_rad: 0.10
+  # Keep a shared wall-time budget across replans of the same direct grasp.
+  adaptive_timeout:
+    duration_scale: 4.5
+    maximum_s: 60.0
+    stall_s: 4.0
+  # A single grasp goal with a direction constraint near contact.
+  direct_grasp: true
+  terminal_distance_m: 0.025
+  # Convert each MPC step to a Tool 0 ServoP pose before simulation IK.
+  command_space: servop
+  # Keep the original scoring center while searching for reachable releases.
+  flexible_placement: true
+  placement_radius_m: 0.015
+  # incremental: legacy, single: one stroke at rest, follow: close under MPC.
+  closure: follow
+  contact_force_n: 2.0
+  contact_hold_s: 0.06
+  # Stop arm updates on first touch. Both pads must still hold before lift.
+  hold_on_contact: true
+  contact_limit_n: 45.0
+  # Reverse the measured insertion with the attached payload before transfer.
+  retrace_lift: true
+  # Predict targets from visual measurements only. "none" uses the current target.
+  prediction: none
+  position_std_m: 0.002
+  rotation_std_rad: 0.025
+  acceleration_std_m_s2: 0.04
+  angular_acceleration_std_rad_s2: 0.12
+
+# GPU retargeting for travel, followed by the existing visual MPC for insertion.
+curobo_mpc:
+  <<: *mpc_defaults
+  update_translation_m: 0.005
+  update_rotation_deg: 3.0
+
 staged_closed_loop:
   # Limit wrist motion between observations during monitored pregrasp travel.
   approach_scale: 0.11
@@ -15,14 +105,33 @@ staged_closed_loop:
   interrupt_translation_m: 0.012
   interrupt_rotation_deg: 10.0
 
+full_servoing:
+  travel_mode: guided
+  lookahead_m: 0.04
+  lookahead_rad: 0.25
+  <<: &servo_defaults
+    control_frequency_hz: 40.0
+    linear_gain: 8.0
+    angular_gain: 8.0
+    max_speed_m_s: 0.15
+    max_angular_speed_rad_s: 1.5
+    timeout_s: 22.0
+    # Recover only from sustained collision scaling with negligible TCP motion.
+    stall_scale: 0.05
+    stall_window_s: 1.0
+    stall_translation_m: 0.001
+    stall_rotation_deg: 0.5
+
+hybrid_servoing:
+  <<: *servo_defaults
+  travel_mode: planned
+  approach_scale: 0.11
+  # Zero keeps Servo in control until the verified grasp pose.
+  handoff_m: 0.0
+
+# Historical controller with a planned pregrasp before the Servo phase.
 visual_servoing:
-  control_frequency_hz: 40.0
-  linear_gain: 8.0
-  angular_gain: 8.0
-  max_speed_m_s: 0.15
-  max_angular_speed_rad_s: 1.5
-  timeout_s: 22.0
-  # Preserve visibility and finger clearance before the last planned insertion.
+  <<: *servo_defaults
   handoff_m: 0.045
 
 scene:
@@ -52,18 +161,21 @@ preset:
   surface_tolerance_m: 0.004
   # Share this limit across recoverable pre-descent failures.
   max_reselections: 5
-  # Enable only for uniform CAD objects with symmetry about the mesh origin.
+  # Compare complete preflight paths. One restores first-feasible selection.
+  ranking:
+    candidates: 3
+    extra_attempts: 6
+    clearance_m: 0.015
+  # Explicit entries override automatic detection. Use null to retain all rotations.
   symmetry: {cube: cube, bottle: axial}
 
-# Fall back to a bounded local search only after exhausting all reviewed originals.
+# Try each enabled offset on every eligible row if the original grasps fail.
 preset_refinement:
   enabled: true
   insertion_m: 0.005
   lateral_m: 0.003
   yaw_deg: 5.0
   approach_delta_m: 0.015
-  narrow_by_m: 0.004
-  max_attempts: 96
 
 graspgenx:
   port: 5556
@@ -92,3 +204,7 @@ moveit:
 pick_place:
   lift_m: 0.11
   placement_clearance_m: 0.010
+  # Try a vertical lift first. On planning failure, clear the support before
+  # pulling the TCP toward the arm base. Zero retraction disables the fallback.
+  lift_clearance_m: 0.035
+  lift_retraction_m: 0.070

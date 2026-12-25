@@ -1,0 +1,8 @@
+# Keep the first density sweep and recheck the short-horizon candidates with new sensor noise.
+h75: {}
+h25: {horizon: 2.5}
+s20: {horizon: 2.5, spacing: 0.20}
+s30: {horizon: 2.5, spacing: 0.30}
+s50: {horizon: 2.5, spacing: 0.50}
+h30r100: {horizon: 3.0, replan: 1.00, spacing: 0.20}
+h25r30: {horizon: 2.5, replan: 0.30, spacing: 0.20}

@@ -6,7 +6,7 @@ import math
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from .mapping import SPEED_LEVELS
+from .mapping import CLEAR, ENABLE, HOLDS, REQUEST, SPEED_LEVELS
 
 INK = "#192a43"
 TEXT = "#50637e"
@@ -32,28 +32,32 @@ CONTROLLER = {
     "Paused": "已暂停", "Collision": "碰撞", "Error": "报警", "Jogging": "点动",
 }
 STATES = {
+    "RECORDING": "录制中", "RESTORE GRIP": "恢复夹爪开度", "RETURN START": "返回起点",
+    "REPLAY": "回放中", "REPLAY COMPLETE": "回放完成", "REPLAY CANCELLED": "回放已中止",
+    "REPLAY GRIP": "回放夹爪异常",
     "NO GAMEPAD": "请唤醒手柄", "READY": "已就绪", "ENABLED": "手柄控制中",
-    "PRECISION": "精细控制", "PAUSED": "已暂停", "RELEASE LB": "松开按键并回中",
+    "RELEASE LB": "松开按键和扳机",
     "MENU+A TO ARM": "等待使能", "HOLD MENU+A": "确认使能中", "HOLD MENU+X": "请求控制中",
     "HOLD MENU+B": "长按退出",
     "TCP REQUEST": "请求控制权", "TCP ACCEPTED": "已获取控制权", "ENABLING": "正在使能",
     "DISABLE REQUEST": "请求下使能", "FOCUS WINDOW": "请单击窗口",
     "STOPPING": "等待停止确认", "STOP TIMEOUT": "停止应答超时", "STOP REPLY": "停止应答异常",
-    "CENTER STICKS": "方向回中 · 无需松开 LB",
     "HOLD POSE": "保持目标 · 可直接换向", "HOLD PREVIEW": "保持目标 · 预检",
     "STOP MOTION": "未确认停稳", "STOP NOT IDLE": "控制柜未回到空闲",
     "DISABLE REPLY": "请现场核实下使能",
     "ALARM DETAILS": "报警详情待确认", "ALARM ONSITE": "请现场处理报警",
     "CHECK SAFETY": "急停或防护停止未确认解除",
-    "ALARM WAIT": "等待停稳与队列空闲", "ALARM RELEASE": "松开按键并回中",
+    "ALARM WAIT": "等待停稳与队列空闲", "ALARM RELEASE": "松开按键和扳机",
     "ALARM READY": "可手动清错", "HOLD MENU+L3": "长按确认清错",
+    "ALARM STABILIZING": "保持按键 · 等待队列空闲",
     "ALARM CHECK": "保持按键 · 复核报警", "CLEARING": "核对清错结果",
     "CLEAR FAILED": "清错未获确认", "CHECK ALARM": "上次清错未获确认",
     "COMMAND LOST": "命令连接失效", "VERIFY DISABLE": "需现场确认下使能",
     "FEEDBACK GAP": "反馈曾中断",
-    "BACKDRIVE": "拖动示教中 · 遥操作暂停", "WAIT STILL": "等待关节停稳",
+    "TEACH GRIP": "拖动示教 · 夹爪联动", "TEACH RECORDING": "拖动示教 · 录制中",
+    "BACKDRIVE": "拖动示教中 · 机械臂遥控暂停", "WAIT STILL": "等待关节停稳",
     "B TO DISABLE": "示教结束 · 单按 B 下使能",
-    "CHECKING": "预检中", "CHECKING FINE": "精细预检", "TARGET CHECKED": "单点预检通过",
+    "CHECKING": "预检中", "TARGET CHECKED": "单点预检通过",
     "HOLD TO RESET": "长按复位", "RESETTING": "仿真复位中", "READ ONLY": "反馈正常",
     "STARTING": "启动中", "STARTING SERVO": "启动伺服", "WAIT SERVO": "等待伺服",
     "WAIT CONTROL": "等待控制节点", "WAIT FEEDBACK": "等待反馈", "SLOW": "限速中",
@@ -61,10 +65,10 @@ STATES = {
     "ADJUST POSE": "起步受限 · 请调整姿态",
     **{f"J{i} STEP": f"J{i} 目标单步超限" for i in range(1, 7)},
     **{f"J{i} LIMIT": f"J{i} 到达关节限位" for i in range(1, 7)},
-    "NO JOINT ESTIMATE": "当前方向无法估算关节速度", "TCP STEP": "法兰单步超限",
+    "NO JOINT ESTIMATE": "关节估算数值异常", "TCP STEP": "法兰单步超限",
     "CHECK ROBOT": "现场检查机械臂", "CHECK MODE": "检查控制模式",
     "SERVO TIMEOUT": "目标更新超时", "FK MISMATCH": "实测与模型位姿偏差过大",
-    "MODEL CONTACT": "模型发生接触", "TIMING FAULT": "控制周期异常",
+    "MODEL CONTACT": "机械臂模型自碰撞", "TIMING FAULT": "控制周期异常",
     "QUEUE PAUSED": "指令队列暂停", "ROBOT ALARM": "控制柜报警",
     "ROBOT COLLISION": "控制柜碰撞报警", "CHECK FRAME": "检查法兰反馈",
     "NO FEEDBACK": "反馈中断", "STALE / FROZEN": "画面已冻结", "CHECK PAYLOAD": "核对负载",
@@ -234,7 +238,7 @@ class Layout:
 
 
 @lru_cache(maxsize=100)
-def speed_bar(width, height, percent, linear, angular, precision, adjustable, hover):
+def speed_bar(width, height, percent, linear, angular, adjustable, hover):
     """Draw only controller-confirmed speed levels and the scaled tool limits."""
     image = Image.new("RGB", (width, height), WHITE)
     line(image, (0, 0, width, 0))
@@ -259,8 +263,7 @@ def speed_bar(width, height, percent, linear, angular, precision, adjustable, ho
             dot(image, x, mid, "#b7c9e6" if i > index else WHITE, 1)
         dot(image, knob, mid, color, 8 if adjustable and hover == "speed_track" else 7)
         dot(image, knob, mid, WHITE, 3)
-    title = "RB 微调上限" if precision else "目标速度上限"
-    label(image, width-16, mid-10, title, BLUE if precision else MUTED, 12, align="right")
+    label(image, width-16, mid-10, "目标速度上限", MUTED, 12, align="right")
     limits = "—" if percent is None else f"{linear:.3g} mm/s  ·  {angular:.3g}°/s"
     label(image, width-16, mid+10, limits, INK, 13, True, "right")
     return image
@@ -326,7 +329,7 @@ def alarm_title(width, height, message, state, enabled):
     symbol(image, 24, mid, "warning", RED, 21)
     text = "控制柜报警 · " + (message or "详情暂不可用，请核对控制柜")
     confirmed_button = (message == "急停按钮被拍下" and not enabled and state in (
-        "ALARM RELEASE", "ALARM READY", "HOLD MENU+L3", "ALARM CHECK", "CHECK ALARM"))
+        "ALARM RELEASE", "ALARM READY", "HOLD MENU+L3", "ALARM CHECK", "ALARM STABILIZING", "CHECK ALARM"))
     if confirmed_button:
         text = "1537 · 急停信号已解除，报警待清除"
     while len(text) > 1 and glyphs(text, 14, True).width > width-56:
@@ -336,12 +339,16 @@ def alarm_title(width, height, message, state, enabled):
     if state == "CHECK SAFETY":
         hint = "请现场检查急停与防护停止信号，手柄清错不可用"
     elif state == "ALARM RELEASE":
-        hint = "请松开全部按键、扳机，摇杆回中后再操作"
+        hint = "请松开全部按键和扳机后再操作"
     elif state in ("ALARM READY", "HOLD MENU+L3", "ALARM CHECK", "CHECK ALARM"):
         action = "清错并下使能" if enabled else "清除报警"
-        hint = f"Menu + L3（按下左摇杆）保持 2 秒 · {action}"
+        hint = f"Menu + L3（按下左摇杆）保持 {HOLDS[CLEAR]} 秒 · {action}"
+        if message and message.startswith("共 "):
+            hint = f"核对全部报警后，长按 Menu + L3 {HOLDS[CLEAR]} 秒 · 一次请求清除全部"
         if confirmed_button:
-            hint = "确认现场安全后，长按 Menu + L3 两秒 · 仅清错，不使能"
+            hint = f"确认现场安全后，长按 Menu + L3 {HOLDS[CLEAR]} 秒 · 仅清错，不使能"
+    elif state == "ALARM STABILIZING":
+        hint = "继续按住 Menu + L3，等待队列连续空闲 0.3 秒，松开取消"
     elif state == "ALARM WAIT":
         hint = "保持静止，检查队列、负载及示教状态"
     elif state == "CLEARING":
@@ -378,7 +385,7 @@ def scene_title(width, height, mode, assessment=None):
 
 
 @lru_cache(maxsize=16)
-def controls(width, height, mode, pad, lb, rb, gripper="idle"):
+def controls(width, height, mode, pad, lb, rb, gripper="idle", device=None, reference="BASE"):
     """List only mode-appropriate inputs, with live LB and RB indicators."""
     image = Image.new("RGB", (width, height), WHITE)
     p = 20 if width >= 246 else 14
@@ -398,26 +405,40 @@ def controls(width, height, mode, pad, lb, rb, gripper="idle"):
         mapping = (("左键拖动", "旋转视角"), ("滚轮", "缩放"), ("按下右摇杆", "恢复视角"),
                    ("Y", "切换轨迹"), ("Menu + B", "长按退出"))
     else:
-        mapping = (("左摇杆 ↑ ↓", "沿 X 平移"), ("左摇杆 ← →", "沿 Y 平移"),
+        base = reference == "BASE"
+        vertical, horizontal = ("Y", "X") if base else ("X", "Y")
+        colors = (1, 0, 2, 2, 1, 0) if base else (0, 1, 2, 2, 0, 1)
+        horizontal_keys = "→ ←" if base else "← →"
+        mapping = (("左摇杆 ↑ ↓", f"沿 {vertical} 平移"), (f"左摇杆 {horizontal_keys}", f"沿 {horizontal} 平移"),
                    ("右摇杆 ↑ ↓", "沿 Z 平移"), ("右摇杆 ← →", "绕 Z 旋转"),
-                   ("方向键 ↑ ↓", "绕 X 旋转"), ("方向键 ← →", "绕 Y 旋转"))
+                   ("方向键 ↑ ↓", f"绕 {vertical} 旋转"), (f"方向键 {horizontal_keys}", f"绕 {horizontal} 旋转"))
         label(image, edge, 155, "正 / 负", MUTED, 11, align="right")
-    dy = max(22, min(34, (height-250)//15))
+    dy = max(22, min(34, (height-(300 if device else 250))//15))
     y = 155
     for i, (control, action) in enumerate(mapping):
         y += dy
         label(image, p, y, control, TEXT)
-        label(image, edge, y, action, INK, 13, align="right")
-        if not monitor:
-            dot(image, edge-67, y, AXES[(0, 1, 2, 2, 0, 1)[i]], 3)
+        known = monitor or reference is not None
+        label(image, edge, y, action if known else "—", INK, 13, align="right")
+        if not monitor and known:
+            dot(image, edge-67, y, AXES[colors[i]], 3)
     line(image, (0, y+dy//2+5, width, y+dy//2+5))
     y += dy//2+31
     heading(image, p, y, "keys", "状态说明" if monitor else "操作按键")
-    keys = [("LB", "按住允许运动"), ("RB", "精细控制 · 20%"), ("View", "暂停 / 恢复")]
+    keys = [("LB", "按住允许运动")]
     grip_label = {"idle": "夹爪开 / 合 · 预留", "open": "开夹爪 · 预留", "close": "合夹爪 · 预留"}
+    if device:
+        grip_label = {"idle": "张开 / 闭合", "open": "请求张开", "close": "请求闭合"}
+        if device[0] == "等待联动":
+            grip_label = dict.fromkeys(grip_label, "等待联动")
+        if mode == "preview" or device[0] == "只读预检":
+            grip_label = {"idle": "开 / 合 · 只读", "open": "预览张开", "close": "预览闭合"}
     keys.extend((("LB+LT/RT", grip_label[gripper]), ("Menu + Y", "切换坐标系")))
     if mode == "live":
-        keys.extend((("Menu + X", "控制权 · 1.5 秒"), ("Menu + A", "使能 · 1.5 秒"), ("B", "下使能")))
+        if device:
+            keys.extend((("Menu+View", "录制 · View 保存"), ("RB+View", "回放 · 松 RB 停")))
+        keys.extend((("Menu + X", f"控制权 · {HOLDS[REQUEST]} 秒"),
+                     ("Menu + A", f"使能 · {HOLDS[ENABLE]} 秒"), ("B", "下使能")))
     elif mode == "sim":
         keys.append(("Menu", "长按复位仿真"))
     elif mode == "preview":
@@ -427,12 +448,15 @@ def controls(width, height, mode, pad, lb, rb, gripper="idle"):
     key_width = 46 if monitor else 69
     for key, meaning in keys:
         y += dy
-        active = (key == "LB" and lb) or (key == "RB" and rb) or (key == "LB+LT/RT" and gripper != "idle")
+        active = (key == "LB" and lb) or (key == "RB+View" and rb) or (key == "LB+LT/RT" and gripper != "idle")
         box(image, (p, y-10, p+key_width, y+10), BLUE if active else PALE, BLUE if active else LINE, 5)
         label(image, p+key_width//2, y, key, WHITE if active else TEXT, 11, True, "center")
         label(image, p+key_width+9, y, meaning, INK, 12 if width < 235 else 13)
     top = y+dy//2+6
     line(image, (0, top, width, top))
+    if device:
+        draw_gripper(image, p, top, edge, device)
+        return image
     heading(image, p, top+25, "camera", "腕部相机")
     if height-top >= 90:
         box(image, (p, top+46, edge, height-14), PALE, LINE)
@@ -443,6 +467,53 @@ def controls(width, height, mode, pad, lb, rb, gripper="idle"):
         label(image, edge, top+25, "未接入", MUTED, 12, align="right")
     line(image, (width-1, 0, width-1, height))
     return image
+
+
+def gripper_readout(report):
+    """Convert a serial snapshot to immutable values suitable for the panel cache."""
+    f = report.get("feedback")
+    if not f:
+        return ("未连接" if report.get("state") == "port" else "通信中断", None, None, None, False)
+    low, high = report.get("limits") or (None, None)
+    state = report["state"]
+    labels = {"torque_stop": "力矩到达",
+              "observe": "只读预检", "locked": "等待联动", "reached": "已到位", "release": "松开 LB",
+              "disabled": "未使能", "homing": "回零中", "range": "故障 · 越界",
+              "profile": "故障 · 配置", "confirm": "确认中"}
+    if state == "alarm":
+        text = f"报警 {f['alarm_a']:04X}/{f['alarm_b']:04X}"
+    elif state == "moving":
+        text = "张开中" if (report["target"] == low) == (report["direction"] == "min") else "闭合中"
+    elif report.get("fault") not in (None, "", "pad_gap", "feedback_gap"):
+        text = "故障 · 请检查"
+    else:
+        text = labels.get(state, "就绪" if report.get("control") else "未授权")
+    return text, int(f["position"]), low, high, bool(report.get("drop_warning"))
+
+
+def draw_gripper(image, p, top, edge, device):
+    """Display measured position and write permission independently of Xbox intent."""
+    state, position, minimum, maximum, warning = device
+    height = image.height - top
+    color = RED if state.startswith(("报警", "未连接", "通信", "故障")) else (
+        AMBER if warning else GREEN if state in ("就绪", "张开中", "闭合中") else TEXT)
+    label(image, p, top+16, "夹爪 · RS-485", INK, 12, True)
+    label(image, edge, top+16, state, color, 12, True, "right")
+    value = "—" if position is None else str(position)
+    label(image, p, top+37, "位置 " + value, TEXT, 12)
+    if warning:
+        label(image, edge, top+37, "掉落警告", AMBER, 12, align="right")
+    elif maximum is not None:
+        label(image, edge, top+37, f"{minimum} – {maximum}", MUTED, 11, align="right")
+    if height >= 58 and position is not None and maximum is not None and maximum > minimum:
+        ratio = max(0., min(1., (position-minimum)/(maximum-minimum)))
+        line(image, (p, top+52, edge, top+52), LINE, 4)
+        if ratio:
+            line(image, (p, top+52, p+round((edge-p)*ratio), top+52), BLUE, 4)
+    if height >= 84:
+        label(image, p, top+72, "腕部相机", MUTED, 11)
+        label(image, edge, top+72, "未接入", MUTED, 11, align="right")
+    line(image, (image.width-1, 0, image.width-1, image.height))
 
 
 def number(value):
@@ -594,9 +665,9 @@ def compass(azimuth, elevation):
 @lru_cache(maxsize=24)
 def status(state):
     """Show an operator-facing translation alongside the exact control-node status."""
-    normal = state in ("READY", "READ ONLY", "TARGET CHECKED", "ENABLED", "PRECISION")
+    normal = state in ("READY", "READ ONLY", "TARGET CHECKED", "ENABLED")
     error = state not in STATES or state.endswith(" STEP") or state in (
-        "STALE / FROZEN", "NO FEEDBACK", "COLLISION", "SINGULARITY",
+        "REPLAY GRIP", "STALE / FROZEN", "NO FEEDBACK", "COLLISION", "SINGULARITY",
         "CHECK ROBOT", "CHECK MODE", "CHECK PAYLOAD",
         "STOP TIMEOUT", "STOP MOTION", "STOP REPLY", "STOP NOT IDLE", "DISABLE REPLY",
         "COMMAND LOST", "VERIFY DISABLE", "FEEDBACK GAP",
@@ -605,8 +676,7 @@ def status(state):
         "SERVO TIMEOUT", "FK MISMATCH", "MODEL CONTACT", "TIMING FAULT",
     )
     warning = state.endswith(" LIMIT") or state in (
-        "NO GAMEPAD", "FOCUS WINDOW", "PAUSED", "ADJUST POSE", "BACKDRIVE", "WAIT STILL", "NO JOINT ESTIMATE",
-        "CENTER STICKS")
+        "NO GAMEPAD", "FOCUS WINDOW", "ADJUST POSE", "BACKDRIVE", "WAIT STILL", "NO JOINT ESTIMATE")
     color = GREEN if normal else RED if error else AMBER if warning else BLUE
     desc = STATES.get(state, "控制受限")
     w = 64 + glyphs(desc, 14, True).width + glyphs(state, 12, False).width
@@ -636,6 +706,9 @@ def footer(layout, mode, state, details, age):
         label(image, 205, mid, f"距接收 {age*1000:.0f} ms", MUTED, 12)
         label(image, 332, mid, "User / Tool   " + details.get("user", "—") +
               " / " + details.get("tool", "—"), MUTED, 12)
+    if ok and details.get("expected_payload") and layout.width >= 1200:
+        label(image, 462, mid-8, "配置 kg/mm  " + details["expected_payload"], TEXT, 11)
+        label(image, 462, mid+8, "回读 kg/mm  " + details.get("payload", "—"), BLUE, 11)
     msg = {"sim": "仿真操作不会驱动实机", "preview": "仅预检，不发送实机指令",
            "feedback": "只读模式，手柄仅控制视图", "live": "松开 LB 停止发送运动点  ·  B 下使能"}[mode]
     if mode == "live" and state == "MENU+A TO ARM":
@@ -646,17 +719,17 @@ def footer(layout, mode, state, details, age):
     if mode == "live" and state == "ADJUST POSE":
         msg = "仍处于使能状态  ·  松开 LB，确认停稳后单按 B 下使能"
     if mode == "live" and (state.endswith(" LIMIT") or state == "NO JOINT ESTIMATE"):
-        msg = "松开 LB 并回中  ·  核实停稳后换方向"
+        msg = "松开 LB  ·  核实停稳后换方向"
     if mode == "live" and state == "NO GAMEPAD":
-        msg = "核实使能状态  ·  输入恢复后松开 LB 并回中"
-    if mode in ("live", "preview") and state == "CENTER STICKS":
-        msg = "保持 LB 按下，摇杆回中、松开方向键，再输入方向"
+        msg = "核实使能状态  ·  输入恢复后松开 LB"
     if mode == "live" and state == "HOLD POSE":
         msg = "持续发送固定目标  ·  松开 LB 请求停止"
+    if mode == "live" and state in ("TEACH GRIP", "TEACH RECORDING"):
+        msg = "LB + LT 张开  ·  LB + RT 闭合  ·  " + ("View 保存" if state == "TEACH RECORDING" else "Menu + View 录制")
     if mode == "live" and state == "BACKDRIVE":
         msg = "现场退出示教后等待停稳"
     if mode == "live" and state == "WAIT STILL":
-        msg = "保持手柄回中  ·  等待连续静止反馈"
+        msg = "松开按键和扳机  ·  等待连续静止反馈"
     if mode == "live" and state == "B TO DISABLE":
         msg = "确认停稳且无外力  ·  松开全部按键后单按 B"
     if mode == "live" and state in ("NO FEEDBACK", "STALE / FROZEN", "WAIT FEEDBACK"):
@@ -667,7 +740,7 @@ def footer(layout, mode, state, details, age):
         msg = "下使能未获确认  ·  请检查现场控制柜"
     if mode == "live" and state in ("ALARM DETAILS", "ALARM ONSITE", "CHECK SAFETY", "CLEAR FAILED", "CHECK ALARM"):
         msg = "请核对控制柜，排除报警原因后再操作"
-    if mode == "live" and state in ("ALARM READY", "ALARM RELEASE", "HOLD MENU+L3", "ALARM CHECK"):
+    if mode == "live" and state in ("ALARM READY", "ALARM RELEASE", "HOLD MENU+L3", "ALARM CHECK", "ALARM STABILIZING"):
         msg = "确认停稳、无人、无外力、无其他控制端"
     if mode == "live" and state in ("ALARM WAIT", "CLEARING"):
         msg = "请勿操作，等待反馈确认"

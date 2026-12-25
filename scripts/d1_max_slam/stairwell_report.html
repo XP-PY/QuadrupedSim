@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>D1 Max · 楼梯间建图对照</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#eef3f5;color:#172e39;font:15px/1.6 system-ui,"Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1380px;margin:auto;padding:25px 3vw 45px}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(24px,3vw,36px);letter-spacing:-1px}h2{font-size:20px}
+header,.row,.options{display:flex;align-items:center;flex-wrap:wrap;gap:12px;justify-content:space-between}
+header{margin-bottom:21px}.eyebrow{letter-spacing:2px;color:#236766;font-weight:700;font-size:12px}
+small,.note,label{font-size:13px;color:#4b6670}.note{margin-top:9px;line-height:1.7}
+.options{justify-content:flex-start;gap:8px}
+select,button{font:inherit;padding:6px 12px;background:white;color:#142e39;border:1px solid #c4d4da;border-radius:7px;cursor:pointer}
+button.on{background:#173747;color:white;border-color:#173747}
+label{display:flex;align-items:center;gap:4px}input{accent-color:#09796d}
+section,.card{padding:18px;background:white;border-radius:12px;border:1px solid #dbe6e8}
+section{margin-top:14px}.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.card{padding:13px 16px;display:grid;gap:6px}.card b{font-size:23px;letter-spacing:-.3px}
+.card div{display:flex;align-items:baseline;gap:10px}.a{color:#057b71}.b{color:#b64b27}
+.maps{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:14px 0 8px}
+figure{margin:0;position:relative;min-width:0;background:#102431;border-radius:8px;overflow:hidden}
+figcaption{position:absolute;left:13px;top:10px;color:white;pointer-events:none;font-weight:600;text-shadow:0 1px 4px #082333}
+canvas{display:block;width:100%;touch-action:none}.maps canvas{height:clamp(290px,29vw,405px);cursor:grab}
+#curve{height:236px;cursor:crosshair}#hover{font-size:14px;min-height:26px}
+table{border-collapse:collapse;width:100%;font-size:13px;white-space:nowrap;text-align:right}
+td,th{padding:9px 10px;border-bottom:1px solid #e3ecef}th{color:#516570;font-weight:600;background:#f4f8fa}
+td:first-child,th:first-child{text-align:left}tbody tr:hover{background:#f7fafb}
+.scroll{overflow:auto;margin-top:12px}a{color:#126775;text-decoration:none}a:hover{text-decoration:underline}
+.legend{display:inline-block;height:8px;background:linear-gradient(90deg,#469de2,#57dbca,#fae285);width:86px;border-radius:4px;margin:0 6px}
+@media(max-width:820px){main{padding:15px}.cards{grid-template-columns:1fr 1fr}.maps{grid-template-columns:1fr}.card b{font-size:20px}section{padding:12px}.maps canvas{height:265px}}
+</style>
+<main>
+<header><div><div class="eyebrow">D1 MAX　/　MVSim-SLAM-Bench　·　STAIRWELL</div>
+<h1>楼梯间建图对照</h1>
+<p class="note">dog_floors　·　228.6 秒　·　前置 AIRY 10 Hz　·　IMU 200 Hz　·　同一份输入，分别运行三次</p></div>
+<div class="options"><a href="analysis/summary.csv">下载结果表 ↗</a> <a href="reference/reference.pcd">参考点云 ↗</a></div></header>
+<div class="row" style="margin-bottom:8px"><h2>三次中位数</h2><div class="options"><b class="a">● HKU cap</b>　<b class="b">● TRON2</b></div></div>
+<div class="cards" id="cards"></div>
+<section>
+<div class="row"><h2>同一时刻的机身误差</h2><div class="options">
+<label>回放 <select id="trial"><option value="1">第 1 次</option><option value="2">第 2 次</option><option value="3">第 3 次</option></select></label>
+<select id="measure"><option value="0">位置误差 · m</option><option value="1">高度偏差 · m</option><option value="2">响应延迟 · ms</option><option value="3">建图进程内存 · MiB</option><option value="4">每 100 ms 缺失的 IMU 条数</option></select></div></div>
+<canvas id="curve"></canvas><div id="hover"></div>
+<p class="note">浅绿和浅橙区域为上楼与下楼，含中间平台。移动指针或触摸曲线可同步查看地图上的位置。误差按初始外参计算，缺失时刻留空。响应延迟从发送该帧到建图进程发布里程计。</p>
+</section>
+<section>
+<div class="row"><h2>地图与轨迹</h2><div class="options" id="views"><button data-mode="3d" class="on">三维</button><button data-mode="xy">俯视</button><button data-mode="xz">侧视</button><button data-mode="stairs">楼梯截面</button><button data-mode="wall">走廊墙面</button></div></div>
+<div class="maps"><figure><figcaption id="la"></figcaption><canvas id="left"></canvas></figure><figure><figcaption id="lb"></figcaption><canvas id="right"></canvas></figure></div>
+<div class="row"><div class="options">
+<label><input id="gt" type="checkbox">叠加灰色参考点云</label><label id="equalBox" hidden><input id="equal" checked type="checkbox">统一截面体素</label><label><input id="path" type="checkbox" checked>轨迹</label>
+<select id="floor"><option value="-1">全部楼层</option><option value="0">一楼</option><option value="1">二楼</option><option value="2">三楼</option></select>
+<button id="reset">复位</button></div><small>低<span class="legend"></span>高　·　地图使用相同视角和比例</small></div>
+<p class="note" id="caption"></p>
+</section>
+<section><h2>分段误差</h2><div class="scroll" id="stages"></div><p class="note">随上方回放选择切换。表中位置、高度和姿态为 RMSE，最大值为三维位置误差。楼梯区间外，1 秒转角速率至少 20°/s 归入转弯，速度低于 0.15 m/s 归入静止。</p></section>
+<section><h2>地图质量与往返一致性</h2><div class="scroll" id="geometry"></div>
+<p class="note">层高取同一段走廊两层机身高度中位数之差，真值均为 3.50 m。重访误差比较去程和返程在同一位置的估计偏差，越小表示两次经过时越一致。楼梯每级约 17.5 cm，可用 10 cm 阈值检查更细的偏差。</p></section>
+<section><h2>六次回放</h2><div class="scroll" id="quality"></div>
+<p class="note">点击每行名称打开 10 cm 体素点云。固定坐标 RMSE 和地图比较都以初始前雷达为原点。ATE 另做刚体对齐。1 秒 RPE 不跨缺帧段。地图以无噪声双雷达为参考，取 20 cm 双向最近邻阈值。楼梯 F1 限于楼梯和平台附近。等于阈值计入匹配。</p>
+<div class="scroll" id="performance"></div>
+<p class="note">每轮发送 2,286 帧雷达、45,720 条 IMU。计数取自建图进程 ROS 接口。前三帧为初始化。CPU 以单核 100% 为基准，峰值内存包含保存阶段，两者均只统计建图进程。HKU 在回放中持续写盘，保存耗时只含最后同步。TRON2 保存耗时含两张地图体素化和落盘。</p>
+</section>
+<p class="note">场景和轨迹来自 <a href="https://github.com/MOLAorg/mvsim_lio_benchmark">MOLAorg · MVSim-SLAM-Bench</a> v3.2，按 D1 Max 站立高度重放并生成 AIRY 观测。<a href="reference/DATA_LICENSE.md">数据许可</a> · <a href="reference/SOURCE_LICENSE.txt">源码许可</a> · <a href="analysis/summary.json">完整指标</a></p>
+</main>
+<script>
+const data=__STAIRWELL_DATA__;
+const $=id=>document.getElementById(id), fmt=(v,d=3)=>v==null?'—':v.toFixed(d), pct=v=>fmt(100*v,1)+'%';
+const variants=['hku_cap','tron2'],names=['HKU cap','TRON2'],colors=['#058477','#d45227'],tints=['#77fadd','#ff9b75'];
+const entries=()=>variants.map(v=>data.runs[v+'/run_'+$('trial').value]);
+const cards=[['固定坐标 RMSE · m','fixed_m',fmt],['楼梯 F1 · 20 cm','stairs_f1',pct],['全图 F1 · 20 cm','f1',pct],['峰值内存 · MiB','peak_mib',v=>fmt(v,0)]];
+$('cards').innerHTML=cards.map(([title,key,f])=>'<div class="card"><small>'+title+'</small><div><b class="a">'+f(data.medians.hku_cap[key])+'</b><span> / </span><b class="b">'+f(data.medians.tron2[key])+'</b></div></div>').join('');
+function table(id,head,rows){
+ $(id).innerHTML='<table><thead><tr>'+head.map(v=>'<th>'+v+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')+'</tbody></table>'
+}
+function label(k,file){
+ const [v,i]=k.split('/'),a=variants.indexOf(v);
+ return '<a class="'+(a?'b':'a')+'" href="'+k+'/'+file+'">'+names[a]+' · '+i.slice(-1)+' ↗</a>';
+}
+table('quality',['地图','固定 RMSE / m','ATE / m','1 s RPE / m','Z RMSE / m','姿态 / °','最大 / m','终点 / m','精确率','召回率','F1','楼梯 F1'],Object.entries(data.runs).map(([k,r])=>{
+ const t=r.trajectory,s=r.cloud.scores[1];
+ return [label(k,'map.common.pcd'),...[t.rmse_m,t.ate_rmse_m,t.rpe_1s_translation_rmse_m,t.z_rmse_m,t.angle_deg,t.max_m,t.last_m].map(v=>fmt(v)),pct(s.precision),pct(s.recall),pct(s.f_score),pct(r.cloud.stairs[1]?.f_score||0)];
+}));
+table('performance',['接收明细','雷达','IMU','里程计','CPU','峰值 MiB','响应 P95 / ms','最长间隔 / ms','停止保存 / s'],Object.entries(data.runs).map(([k,r])=>{
+ const t=r.runtime;
+ return [label(k,'timing.csv'),t.scans,t.imu,t.poses,fmt(t.cpu_pct,1)+'%',fmt(t.peak_mib,0),fmt(t.response_ms.p95,1),fmt(t.max_interval_ms,1),fmt(t.save_s)];
+}));
+function stages(){
+ const parts={level:'平地行走',turn:'楼层转弯',stop:'静止',up12:'一楼 → 二楼',up23:'二楼 → 三楼',dn32:'三楼 → 二楼',dn21:'二楼 → 一楼'};
+ table('geometry',['方案','全图 F1 · 10 cm','楼梯 F1 · 10 cm','一至二层 / m','二至三层 / m','一楼重访 / m','三楼重访 / m','点到参考 P95 / m'],entries().map((r,i)=>[
+ names[i],pct(r.cloud.scores[0].f_score),pct(r.cloud.stairs[0]?.f_score||0),...r.corridor.spacing_m.map(v=>fmt(v)),fmt(r.visits.floor1?.rmse_m),fmt(r.visits.floor3?.rmse_m),fmt(r.cloud.p95_m)]));
+ table('stages',['阶段',...names.flatMap(v=>['位置 / m','高度 / m','最大 / m','姿态 / °'].map(t=>v+' '+t))],Object.entries(parts).map(([key,name])=>[name,...entries().flatMap(r=>{
+ const t=r.trajectory.stages[key]||{};return [t.rmse_m,t.z_rmse_m,t.max_m,t.angle_deg].map(x=>fmt(x))
+ })]))
+}
+let probe=1276, mode='3d', yaw=-.42, pitch=.51, panX=0, panY=0, zoom=1, drag;
+function setup(el){
+ const w=Math.max(1,Math.round(el.clientWidth)),h=Math.max(1,Math.round(el.clientHeight)),q=Math.min(2,devicePixelRatio||1);
+ el.width=Math.round(w*q);el.height=Math.round(h*q);const c=el.getContext('2d');c.scale(q,q);
+ return {w,h,c,q}
+}
+function curve(){
+ const {w,h,c}=setup($('curve')),k=+$('measure').value;
+ const l=56,r=w-16,top=22,b=h-32,rows=entries().map(v=>v.series[k]),n=rows[0].length;
+ const vmax=Math.max(k===4?1:.01,...rows.flat()),vmin=Math.min(0,...rows.flat()),gap=vmax-vmin;
+ const x=i=>l+(r-l)*i/(n-1),y=v=>b-(b-top)*(v-vmin)/gap;
+ c.font='12px system-ui';c.fillStyle='#59717b';c.textAlign='right';
+ for(const [a,d] of [[26,46],[81,101],[155,175],[181,201]]){
+ c.fillStyle=a<120?'#def4ec':'#fcece2';c.fillRect(x(a*10-1),top,x(d*10-1)-x(a*10-1),b-top);
+ c.fillStyle='#405e68';c.textAlign='center';c.fillText(a<120?'上楼':'下楼',x((a+d)*5-1),15)
+ }
+ c.fillStyle='#536d79';c.textAlign='right';
+ for(let j=0;j<=4;j++){const v=vmin+gap*j/4;c.fillText(fmt(v,k===4?2:gap<3?2:gap<30?1:0),l-8,y(v)+4);c.fillStyle='#d4e0e6';c.fillRect(l,y(v),r-l,1);c.fillStyle='#536d79'}
+ c.textAlign='center';for(let i=0;i<=220;i+=w>650?20:50)c.fillText(i+'s',x(i*10),h-10)
+ rows.forEach((row,j)=>{
+ c.strokeStyle=colors[j];c.lineWidth=1.7;c.beginPath();let ready=false;
+ row.forEach((v,i)=>{if(v==null){ready=false;return} if(ready)c.lineTo(x(i),y(v));else c.moveTo(x(i),y(v));ready=true});c.stroke()
+ });
+ c.fillStyle='#405560';c.fillRect(x(probe),top,1,b-top);
+ rows.forEach((row,j)=>{if(row[probe]!=null){c.fillStyle=colors[j];c.beginPath();c.arc(x(probe),y(row[probe]),4,0,7);c.fill()}});
+ $('hover').innerHTML='<b>'+fmt((probe+1)/10,1)+' s</b>　'+rows.map((row,i)=>'<b class="'+(i?'b':'a')+'">'+names[i]+'　'+fmt(row[probe],k<2?3:k===4?0:1)+'</b>').join('　　 ');
+}
+function decode(v){
+ const s=atob(v);return new Int16Array(Uint8Array.from(s,c=>c.charCodeAt(0)).buffer)
+}
+function cloud(record,kind){
+ const field=kind+'Decoded';if(!record[field])record[field]=decode(record[kind]);
+ return record[field]
+}
+const palette=Array.from({length:256},(_,i)=>{
+ const a=i<128?[70,157,226]:[87,219,202],b=i<128?[87,219,202]:[250,226,133];
+ return a.map((v,k)=>Math.round(v+(b[k]-v)*(i%128)/127))
+});
+function drawMap(side){
+ const row=entries()[side],el=$(side?'right':'left'),{w,h,c,q}=setup(el);
+ const floor=+$('floor').value,cut=mode==='stairs',wall=mode==='wall',flat=mode==='xy'||wall;
+ const targetFloor=floor<0?(wall?0:-1):floor,lo=3.5*targetFloor;
+ const W=el.width,H=el.height,scale=q*zoom*Math.min((w-28)/(cut?6.2:wall?17:mode==='3d'?35:32),(h-64)/(cut?(floor<0?8:4):wall?4:flat?17:mode==='xz'?11:22));
+ const x0=cut?24.5:wall?9.5:12.5,z0=cut?(floor===-1?3.5:Math.min(lo,3.5)+1.75):floor<0?4.8:lo+1.48;
+ const baseX=W/2+panX*q,baseY=H/2+12*q+panY*q,sy=Math.sin(yaw),cy=Math.cos(yaw),sp=Math.sin(pitch),cp=Math.cos(pitch);
+ const zoff=.51794826;
+ const image=c.createImageData(W,H),buf=image.data,depth=new Float32Array(W*H).fill(-Infinity);
+ const width=Math.max(1,Math.min(5,Math.round(scale*(cut && !$('equal').checked ? .038 : .066))));
+ function valid(x,y,z){
+ if(wall)return x>=1&&x<=18&&Math.abs(y)<1.65&&z>lo+.5&&z<lo+1.8;
+ if(cut)return x>=21.6&&x<=27.4&&y<-.85&&y>-1.45&&z>z0-(floor<0?3.7:2.0)&&z<z0+(floor<0?3.7:2.0);
+ return floor<0||z>=lo-1.1&&z<=lo+2.35;
+ }
+ function place(x,y,z){
+ x-=x0;z-=z0;const a=x*cy-y*sy,b=x*sy+y*cy;
+ return [baseX+scale*a,baseY-scale*(sp*b+cp*z),-cp*b+sp*z]
+ }
+ function paint(record,ref){
+ const points=cloud(record,cut?($('equal').checked?'cut':'detail'):'points');
+ for(let i=0;i<points.length;i+=3){
+ const x=points[i]*.001,y=points[i+1]*.001,z=points[i+2]*.001+zoff;
+ if(!valid(x,y,z))continue;
+ const [sx,screenY,d]=place(x,y,z),px=Math.floor(sx),py=Math.floor(screenY);
+ if(px<0||py<0||px+width>=W||py+width>=H)continue;
+ const color=ref?[170,178,193]:palette[Math.min(255,Math.max(0,Math.floor(25*z)))];
+ const rad=ref?width+1:width;
+ for(let dy=0;dy<rad;dy++)for(let dx=0;dx<rad;dx++){
+ const j=(py+dy)*W+px+dx;
+ if(!ref&&d<depth[j])continue;
+ if(!ref)depth[j]=d;
+ buf[j*4]=color[0];buf[j*4+1]=color[1];buf[j*4+2]=color[2];buf[j*4+3]=ref?155:230;
+ }
+ }
+ }
+ if($('gt').checked)paint(data.reference,true);paint(row,false);c.putImageData(image,0,0);
+ function track(xyz,ref){
+ c.strokeStyle=ref?'#fff':tints[side];c.lineWidth=ref?1.4:2.1;c.setLineDash(ref?[4,4]:[]);c.beginPath();
+ let ok=false;
+ for(let i=0;i<xyz.length;i++){
+ const p=xyz[i];if(!p||!valid(p[0],p[1],p[2]+zoff)){ok=false;continue}
+ const [x,y]=place(p[0],p[1],p[2]+zoff);
+ if(!ok)c.moveTo(x/q,y/q);else c.lineTo(x/q,y/q);ok=true;
+ }
+ c.stroke();c.setLineDash([]);const pos=xyz[probe];
+ if(pos&&valid(pos[0],pos[1],pos[2]+zoff)){
+ const [x,y]=place(pos[0],pos[1],pos[2]+zoff);c.fillStyle=ref?'white':tints[side];c.beginPath();c.arc(x/q,y/q,ref?5:3.5,0,7);c.fill();c.strokeStyle='#102431';c.lineWidth=1;c.stroke();
+ }
+ }
+ if($('path').checked&&!wall){track(data.truth,true);track(row.track,false)}
+ const length=scale/q>80?.5:scale/q>32?1:scale/q>12?2:5;
+ c.font='12px system-ui';c.fillStyle='white';c.fillRect(14,h-17,scale*length/q,2);c.fillText(length+' m',17+scale*length/q,h-12);
+ $(side?'lb':'la').textContent=names[side]+'　/　'+$('trial').value;
+}
+function maps(){drawMap(0);drawMap(1)}
+function refresh(){stages();curve();maps()}
+function reset(){
+ yaw=mode==='3d'?-.42:0;pitch=mode==='3d'?.51:mode==='xy'||mode==='wall'?Math.PI/2:0;zoom=1;panX=panY=0;
+ $('equalBox').style.display=mode==='stairs'?'flex':'none';
+ $('caption').textContent=({stairs:'前半跑楼梯的侧向截面，Y 为 −1.45 至 −0.85 m。默认以相同的 10 cm 体素显示，取消统一后显示各自导出点云的采样。选择一楼或二楼可切换梯段。',wall:'截取距地面 0.5 至 1.8 m 的走廊墙面。全部楼层选项下仅显示一楼。',xz:'从走廊侧面观察三层楼板。',xy:'俯视图下可选择单层检查墙面与走廊。','3d':'拖动旋转两张地图，按住 Shift 拖动平移。'})[mode]+' 滚轮缩放。白色虚线为真值，实线为估计。概览按 10 cm 体素抽样，仅显示建筑附近。';
+ maps()
+}
+function seek(e){
+ const rect=$('curve').getBoundingClientRect();probe=Math.max(0,Math.min(data.truth.length-1,Math.round((e.clientX-rect.left-56)/(rect.width-72)*(data.truth.length-1))));
+ curve();maps()
+}
+$('curve').onpointermove=seek;$('curve').onpointerdown=seek;
+for(const el of [$('left'),$('right')]){
+ el.onpointerdown=e=>{el.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY]};
+ el.onpointerup=el.onpointercancel=()=>drag=null;
+ el.onpointermove=e=>{if(!drag)return;const x=e.clientX-drag[0],y=e.clientY-drag[1];
+ if(mode==='3d'&&!e.shiftKey){yaw+=x*.008;pitch=Math.max(-1.57,Math.min(1.57,pitch+y*.009))}
+ else{panX+=x;panY+=y}drag=[e.clientX,e.clientY];maps()};
+ el.onwheel=e=>{e.preventDefault();zoom=Math.min(12,Math.max(.35,zoom*Math.exp(-e.deltaY*.001)));maps()}
+}
+$('trial').onchange=refresh;$('measure').onchange=curve;$('reset').onclick=reset;
+$('floor').onchange=()=>{if(mode==='stairs'&&$('floor').value==='2')$('floor').value='1';reset()};
+$('equal').onchange=$('gt').onchange=$('path').onchange=maps;
+for(const b of document.querySelectorAll('#views button'))b.onclick=()=>{
+ mode=b.dataset.mode;document.querySelector('#views .on').classList.remove('on');b.classList.add('on');
+ $('floor').options[3].disabled=mode==='stairs';if(mode==='stairs'&&$('floor').value==='2')$('floor').value='1';reset()
+};
+window.addEventListener('resize',refresh);reset();refresh()
+</script></html>

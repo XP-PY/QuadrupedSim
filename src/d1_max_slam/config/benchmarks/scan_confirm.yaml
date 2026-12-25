@@ -1,0 +1,8 @@
+# Repeat the baseline and shortlisted settings with an independent sensor seed.
+h75: {}
+h15: {horizon: 1.5}
+h175: {horizon: 1.75}
+h20: {horizon: 2.0}
+h25: {horizon: 2.5}
+f4: {horizon: 1.5, fitness: 4.0}
+mix: {horizon: 1.5, collision: 4.0, fitness: 4.0, clearance: 0.30, up: 0.20}

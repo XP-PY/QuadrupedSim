@@ -1,4 +1,4 @@
-"""Accumulate official FAST-LIO world-frame scans in the dashboard process."""
+"""Sample FAST-LIO scans for the dashboard and optionally write the HKU baseline."""
 
 import os
 
@@ -50,11 +50,12 @@ def registered_points(message):
 
 
 class RegisteredMap:
-    """Stream one scan per sensor second to disk and retain a bounded phone preview."""
+    """Maintain a bounded preview and an optional independent HKU map."""
 
-    def __init__(self, directory, axes):
+    def __init__(self, directory, axes, *, preview_only=False):
         """Bind a new session directory and its display-only rotation."""
         self.directory = directory
+        self.preview_only = preview_only
         self.axes = axes
         self.partial = directory / "map.pcd.part"
         self.index = directory / "scans.txt"
@@ -85,8 +86,11 @@ class RegisteredMap:
         if self.start_ns is None:
             self.start_ns = ns
         self.bucket = bucket
-        self.pending = (points, f"{stamp.sec}.{stamp.nanosec:09d} {len(points)}\n".encode("ascii"))
-        self._append()
+        if self.preview_only:
+            self._preview(points)
+        else:
+            self.pending = (points, f"{stamp.sec}.{stamp.nanosec:09d} {len(points)}\n".encode("ascii"))
+            self._append()
         return self.preview.tobytes()
 
     def _append(self):
@@ -102,7 +106,13 @@ class RegisteredMap:
             cloud.write(header)
             index.seek(self.index_bytes)
             index.write(line)
+        self._preview(points)
+        self.index_bytes += len(line)
+        self.pending = None
 
+    def _preview(self, points):
+        """Add one sampled scan without retaining full resolution on the phone."""
+        total = self.count + len(points)
         # Uniformly decimate the entire sequence, including the old prefix,
         # without reading back the map or retaining all previous scans in RAM.
         while total > PREVIEW_LIMIT * self.stride:
@@ -113,11 +123,11 @@ class RegisteredMap:
         self.preview = np.concatenate((self.preview, display))
         self.count = total
         self.frames += 1
-        self.index_bytes += len(line)
-        self.pending = None
 
     def save(self):
         """Flush the frozen map and publish it atomically, allowing export retries."""
+        if self.preview_only:
+            raise RuntimeError("Use the TRON2 save service for a preview-only session.")
         if self.pending is not None:
             self._append()
         if not self.count:

@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | 智元 D1 Max 标准版 | [轮足本体与力矩控制](d1_max/simulation.md) | [RK3588 本体控制](d1_max/ros2_rk3588.md) · [Orin NX 感知与导航](d1_max/ros2_orin_nx.md) · [电机建模调研](d1_max/actuator_models.md) |
 | Dobot Nova 5 | [固定底座与六轴控制](dobot_nova5/simulation.md) | [MoveIt 规划与执行](dobot_nova5/moveit.md) · [实机只读反馈](dobot_nova5/feedback.md) · [末端装配](dobot_nova5/wrist_assembly.md) |
-| CTAG2F120D 夹爪 | [双指开合与接触](ctag2f120d/simulation.md) | [TCP、开口和 ROS 2 指令](ctag2f120d/simulation.md#模型与控制) · [手柄测试数字 I/O](../tasks/teleoperation/gripper.md) |
+| CTAG2F120D 夹爪 | [双指开合与接触](ctag2f120d/simulation.md) | [TCP、开口和 ROS 2 指令](ctag2f120d/simulation.md#模型与控制) · [手柄测试 RS-485](../tasks/teleoperation/gripper.md) |
 | Gemini 305 相机 | [腕部 RGB-D 仿真](gemini305/simulation.md) | [图像与内参话题](gemini305/simulation.md#数据链路) · [深度参数与标定](gemini305/simulation.md#参数与标定) |
 
 ## 组合使用

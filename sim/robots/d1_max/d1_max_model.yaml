@@ -10,6 +10,13 @@ nominal_angles:
   FBL: {ABAD: 0.0, HIP: -0.65, KNEE: 1.30, FOOT: 0.0}
   RAR: {ABAD: 0.0, HIP: 0.65, KNEE: -1.30, FOOT: 0.0}
   RBL: {ABAD: 0.0, HIP: 0.65, KNEE: -1.30, FOOT: 0.0}
+# Inward-facing stance from mapped recordings, shared by SLAM and locomotion.
+# The builder places the lowest tire rim on the ground.
+standing_angles:
+  FAR: {ABAD: -0.025, HIP: 0.60, KNEE: -1.16, FOOT: 0.0}
+  FBL: {ABAD:  0.025, HIP: 0.60, KNEE: -1.16, FOOT: 0.0}
+  RAR: {ABAD: -0.025, HIP: -0.60, KNEE: 1.16, FOOT: 0.0}
+  RBL: {ABAD:  0.025, HIP: -0.60, KNEE: 1.16, FOOT: 0.0}
 leg_joint: {damping: 1.0, armature: 0.01}
 wheel_joint: {damping: 0.05, armature: 0.002}
 collision:

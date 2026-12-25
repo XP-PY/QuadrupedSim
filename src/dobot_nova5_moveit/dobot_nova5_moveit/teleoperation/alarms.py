@@ -8,16 +8,18 @@ import time
 
 from .dashboard import AlarmChannel
 from .guard import STILL_SPEED
+from .payload import bare_arm_conflict
 from .mapping import CLEAR
 
 BUTTON_ESTOP = 1537
+CLEAR_RECHECK_TIMEOUT = 1.0
 
 
 def read_alarm(address):
-    """Identify a single planning alarm or the known physical stop button alarm.
+    """Return a display title and the complete timestamped alarm snapshot.
 
-    Use only the GET portion of the SDK's GetError helper. Its language POST
-    would modify the controller. The numeric ID alone does not identify the cause.
+    ClearError affects every active alarm. Preserve every field for comparison
+    after the operator gesture, including details omitted from the display.
     """
     with closing(HTTPConnection(address, 22000, timeout=.5)) as conn:
         conn.request("GET", "/protocol/getAlarm")
@@ -27,30 +29,24 @@ def read_alarm(address):
             raise ValueError("Invalid controller alarm response.")
     data = json.loads(raw)
     entries = data.get("errMsg") if isinstance(data, dict) else None
-    if not isinstance(entries, list) or not entries or not isinstance(entries[0], dict):
+    if not isinstance(entries, list) or not entries:
         return "", None
-    first = entries[0]
-    description = first.get("description")
-    if not isinstance(description, str) or not description.isprintable():
-        return "", None
-    reason = description.split(",目标点位")[0].strip()
-    title = reason[:96]
-    if len(entries) != 1:
-        return f"共 {len(entries)} 条 · {title}", None
-    # ClearError acts on all alarms, including potentially unrelated safety faults.
-    # Check the raw description for 1537, without stripping any extra context.
-    stamp = first.get("timestamp") or (first.get("date") and first.get("time"))
-    if not stamp:
-        return title, None
-    if first.get("id") == BUTTON_ESTOP:
-        if (type(first["id"]) is int and first.get("mode") == "安全控制器错误"
-                and description == "急停按钮被拍下"):
-            return title, first
-        return title, None
-    if (first.get("mode") != "算法错误" or "规划" not in reason
-            or any(word in reason for word in ("急停", "碰撞", "安全", "防护"))):
-        return title, None
-    return title, first
+    titles = []
+    for entry in entries:
+        if not isinstance(entry, dict) or type(entry.get("id")) is not int:
+            return "", None
+        description = entry.get("description")
+        if not isinstance(description, str) or not description.strip() or not description.isprintable():
+            return "", None
+        title = description.split(",目标点位")[0].strip()[:96]
+        stamp = entry.get("timestamp")
+        dated = all(isinstance(entry.get(k), str) and entry[k].strip() for k in ("date", "time"))
+        if not dated and not (type(stamp) is int and stamp > 0):
+            return title, None
+        titles.append(f"{entry['id']} · {title}")
+    if len(entries) == 1:
+        return title, entries[0]
+    return f"共 {len(entries)} 条 · " + " / ".join(titles), tuple(entries)
 
 
 class AlarmReader:
@@ -84,14 +80,19 @@ class AlarmReader:
         return text, identity, stamp >= after
 
 
-def stationary(frame):
-    """Require an inactive, unloaded controller and low measured speed on every axis."""
-    return (frame.inactive and not frame.collision and not frame.paused and frame.unloaded
+def _at_rest(frame):
+    """Require inactive drives or a stationary arm with no collision or bare-arm conflict."""
+    return (frame.inactive and not frame.collision and not bare_arm_conflict(frame)
             and frame.tcp is not None and max(map(abs, frame.velocity)) <= STILL_SPEED)
 
 
+def stationary(frame):
+    """Require both physical rest and an unpaused queue before sending a command."""
+    return _at_rest(frame) and not frame.paused
+
+
 class AlarmRecovery:
-    """Handle one alarm without retaining motion authority or reusing a held chord."""
+    """Handle one alarm snapshot without retaining motion authority or reusing a held chord."""
 
     def __init__(self, address, actions):
         """Discard gestures entered before the controller alarm became visible."""
@@ -105,19 +106,28 @@ class AlarmRecovery:
         self.reset()
 
     @property
-    def button_estop(self):
-        """Return whether the current request concerns the latched physical button alarm."""
+    def requires_disabled(self):
+        """Preserve the enabled recovery path only for a single known planning error."""
         alarm = self.identity[0] if self.identity else None
-        return alarm is not None and alarm.get("id") == BUTTON_ESTOP
+        if not isinstance(alarm, dict) or alarm.get("id") == BUTTON_ESTOP:
+            return True
+        reason = alarm["description"].split(",目标点位")[0]
+        return (alarm.get("mode") != "算法错误" or "规划" not in reason
+                or any(word in reason for word in ("急停", "碰撞", "安全", "防护")))
 
-    def reset(self):
-        """Drop any connection, quiet interval and pending operator authorization."""
+    def _drop_channel(self):
+        """Discard the connection and require another alarm lookup on reconnect."""
         if self.channel is not None:
             self.channel.close()
             self.channel = None
-        self.actions.reset()
         self.confirmed = -float("inf")
+
+    def reset(self):
+        """Drop any connection, quiet interval and pending operator authorization."""
+        self._drop_channel()
+        self.actions.reset()
         self.quiet = None
+        self.ready_until = -float("inf")
 
     def update(self, now, received, frame, check):
         """Advance a deliberate clear and optional disable, or return to fault handling.
@@ -143,26 +153,44 @@ class AlarmRecovery:
         if not alarm or frame.mode != 9 or not frame.error or frame.collision:
             self.reset()
             return "ALARM ONSITE" if self.text else "ALARM DETAILS"
-        if self.button_estop:
-            if frame.enabled:
-                self.reset()
-                return "ALARM ONSITE"
-            if not frame.safety_stops_released:
-                self.reset()
-                return "CHECK SAFETY"
-        if not stationary(frame):
+        if not frame.safety_stops_released:
+            self.reset()
+            return "CHECK SAFETY"
+        if frame.enabled and self.requires_disabled:
+            self.reset()
+            return "ALARM ONSITE"
+        if not _at_rest(frame):
             self.reset()
             return "ALARM WAIT"
-        if self.quiet is None:
-            self.quiet = received
-        if received-self.quiet < .3:
-            self.actions.reset()
-            return "ALARM WAIT"
         fresh = self.actions.last is not None and 0 <= now-self.actions.last < self.actions.timeout
-        if not fresh or self.actions.hold != CLEAR:
+        holding = fresh and self.actions.hold == CLEAR
+        if holding and now-self.actions.since >= self.actions.holds[CLEAR] + CLEAR_RECHECK_TIMEOUT:
+            self.reset()
+            return "ALARM RELEASE"
+
+        # Preserve a button release or Menu prefix briefly after READY.
+        # Once L3 joins Menu, only the uninterrupted chord may continue.
+        if holding:
+            self.ready_until = -float("inf")
+        # Restart the queue check independently, including during the final GET.
+        if frame.paused:
+            self._drop_channel()
+            self.quiet = None
+        elif self.quiet is None:
+            self.quiet = received
+        if self.quiet is None or received-self.quiet < .3:
+            if holding:
+                return "ALARM STABILIZING"
+            if not fresh or now >= self.ready_until:
+                self.actions.reset()
+            return "ALARM WAIT"
+        if not holding:
             if self.channel is not None:
                 self.reset()
-            return "ALARM READY" if fresh and self.actions.ready else "ALARM RELEASE"
+            if fresh and self.actions.ready:
+                self.ready_until = now + CLEAR_RECHECK_TIMEOUT
+                return "ALARM READY"
+            return "ALARM RELEASE"
         if not self.actions.done:
             return "HOLD MENU+L3"
         if self.channel is None:
@@ -186,14 +214,14 @@ class AlarmRecovery:
             return "CLEAR FAILED"
         if received <= self.sent:
             return "CLEARING"
-        if self.button_estop and (frame.enabled or not frame.safety_stops_released or frame.collision):
+        if self.requires_disabled and (frame.enabled or not frame.safety_stops_released or frame.collision):
             return "CLEAR FAILED"
         if frame.error or frame.mode == 9:
             return "CLEAR FAILED" if self.quiet is not None else "CLEARING"
         if frame.mode == 4 and not frame.enabled:
             return ""
         if (frame.mode != 5 or not frame.enabled or not self.identity[1] or frame.collision
-                or not frame.inactive or not frame.unloaded or frame.tcp is None
+                or not frame.inactive or bare_arm_conflict(frame) or frame.tcp is None
                 or max(map(abs, frame.velocity)) > STILL_SPEED):
             return "CLEAR FAILED"
         if frame.paused:

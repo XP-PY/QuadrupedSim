@@ -116,6 +116,10 @@ class FeedbackTest(unittest.TestCase):
     def test_payload(self):
         """Detect nonzero payload and center offsets even with Tool 0 active."""
         self.assertTrue(feedback.decode(record(), 0).unloaded)
+        payload = (1.712, 0., 2.6, 115.9)
+        packet = record()
+        struct.pack_into("<4d", packet, 1168, *payload)
+        self.assertEqual(feedback.decode(packet, 0).payload, payload)
         for offset in range(1168, 1200, 8):
             data = record()
             struct.pack_into("<d", data, offset, 0.5)

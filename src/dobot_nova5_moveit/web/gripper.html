@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Nova 5 · 夹爪 I/O 测试</title>
+<title>Nova 5 · 夹爪 RS-485 测试</title>
 <style>
 *{box-sizing:border-box}
 :root{font:14px/1.5 Inter,"Noto Sans CJK SC","Microsoft YaHei",sans-serif;color:#192a43;background:#f6f8fc;--muted:#62748e;--line:#e1e7ef;--blue:#2063eb;--green:#00815e}
@@ -45,13 +45,11 @@ kbd{min-width:31px;text-align:center;padding:4px 8px;border:1px solid #d7dfe9;bo
 .short kbd{font-size:12px;padding:2px 6px}
 .signals{margin:12px 0 9px}
 .signal{padding:10px 0;gap:10px;border-bottom:1px solid #edf1f6}
-.signal:nth-child(2){margin-bottom:5px}
-.pin{font-size:14px;min-width:44px}.wire{flex:1;min-width:15px;height:2px;background:#dfe6ef;position:relative}
-.wire:after{content:'';position:absolute;right:0;top:-3px;width:6px;height:6px;transform:rotate(45deg);border-right:2px solid #a2b4cc;border-top:2px solid #a2b4cc}
-.back .wire{transform:rotate(180deg)}
-.signal code{width:74px;color:var(--muted);font-weight:500}
-.value{width:75px;text-align:center;font:600 13px/26px ui-monospace,monospace;color:#62748e;background:#f0f3f8;border-radius:5px}
-.on .value{color:#027656;background:#dbf7ee}.on .wire{background:#55c4a5}.on .wire:after{border-color:#159a78}
+.signal{justify-content:space-between;color:var(--muted)}
+.signal code{font-size:15px;color:#203652;overflow-wrap:anywhere;text-align:right}
+#scale{margin:13px 0 7px;height:9px}
+#scale i{background:var(--green)}
+#port{overflow-wrap:anywhere}
 section.log{margin-top:16px;padding:14px 22px}
 .entry{padding:6px 0;gap:20px;border-top:1px solid #edf1f6;min-height:34px;font-size:13px}
 #events{margin-top:10px;min-height:102px;max-height:140px;overflow-y:auto}
@@ -60,96 +58,135 @@ time{font-weight:400;color:var(--muted)}
 .footer{padding:14px 2px 0;gap:12px;flex-wrap:wrap}
 .caution{color:#954a0d;font-weight:600}
 @media(max-width:850px){.layout{grid-template-columns:1fr}header,.guide{flex-wrap:wrap;gap:9px}main{padding:14px}.guide .tag{margin-left:0}section{padding:14px}.title span{display:none}}
+#dropWarning{padding:9px 14px;background:#fff6dd;color:#844b00;border-radius:8px}
 </style>
 </head>
 <body>
 <header>
   <div class="title">
     <svg width="34" height="34" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="9" fill="#2063eb"/><path fill="white" d="M18 7 26 11.5 18 16 10 11.5ZM9 14 17 18.5V27L9 22.5ZM27 14 19 18.5V27L27 22.5Z"/></svg>
-    <h1>Nova 5 <span> / </span> 夹爪 I/O 测试</h1><span>CTAG2F120D</span>
+    <h1>Nova 5 <span> / </span> 夹爪 RS-485 测试</h1><span>CTAG2F120D</span>
   </div>
-  <div class="badges"><span id="feedback">等待反馈</span><span id="arm">机械臂状态未知</span><span id="xbox">等待手柄</span></div>
+  <div class="badges"><span id="feedback">等待反馈</span><span id="arm">未监测机械臂</span><span id="xbox">等待手柄</span></div>
 </header>
 <main>
-  <div class="guide" id="guide"><div><strong id="step">等待连接</strong><small id="hint">正在读取控制柜反馈</small></div><span class="tag" id="control">未授权输出</span></div>
+  <div class="guide" id="guide"><div><strong id="step">等待连接</strong><small id="hint">正在读取夹爪状态</small></div><span class="tag" id="control">未授权输出</span></div>
+  <p id="dropWarning" role="status" hidden>掉落警告 · B 0x1000　仅限空载测试。此位单独出现时不会自动停止或撤销授权，请检查夹持区。</p>
   <p id="fault"></p>
   <div class="layout">
     <section>
-      <div class="row"><h2>Xbox 手柄</h2><span>实机 · 单次触发</span></div>
-      <div class="command"><kbd>Menu</kbd> + <kbd>X</kbd> 申请 TCP 控制权 <span class="muted">长按 1.5 秒</span></div>
+      <div class="row"><h2>Xbox 手柄</h2><span id="testLabel">等待测试模式</span></div>
+      <div class="command" id="authorize"><kbd>Menu</kbd> + <kbd>X</kbd> 允许夹爪写入 <span class="muted">长按 0.5 秒</span></div>
       <div class="triggers">
-        <div class="trigger" id="left"><div class="row"><b>点位 1</b><span>预计张开</span></div>
+        <div class="trigger" id="left"><div class="row"><b>张开</b><span>左扳机</span></div>
           <div class="row"><div><kbd>LB</kbd> + <kbd>LT</kbd></div><span id="lt">—</span></div>
           <div class="bar"><i></i></div></div>
-        <div class="trigger" id="right"><div class="row"><b>点位 2</b><span>预计闭合</span></div>
+        <div class="trigger" id="right"><div class="row"><b>闭合</b><span>右扳机</span></div>
           <div class="row"><div><kbd>LB</kbd> + <kbd>RT</kbd></div><span id="rt">—</span></div>
           <div class="bar"><i></i></div></div>
       </div>
-      <div class="short"><kbd>B</kbd> 禁止写入，保持 DO　<kbd>Menu + B</kbd> 长按 2 秒退出</div>
+      <div class="short" id="shortcuts"><kbd>B</kbd> 停止并取消授权　<kbd>Menu + B</kbd> 长按 2 秒退出</div>
     </section>
     <section>
-      <div class="row"><h2>控制柜信号</h2><span id="bits">等待回读</span></div>
-      <div class="signals" id="signals"></div>
-      <div class="sub">DI、DO 仅显示控制柜状态位。端子电压、开合方向和夹爪开度需现场核实。</div>
+      <div class="row"><h2>夹爪回读</h2><span id="port">Modbus RTU</span></div>
+      <div class="signals">
+        <div class="signal"><span>当前位置 / 目标</span><code id="pos">—</code></div>
+        <div class="bar" id="scale"><i></i></div>
+        <div class="sub"><span id="range">等待位置映射</span><span id="direction">开合方向待确认</span></div>
+        <div class="signal"><span>电机状态 / 报警 A / B</span><code id="motor">—</code></div>
+        <div class="signal"><span>速度 / 电流反馈值</span><code id="values">—</code></div>
+      </div>
+      <div class="sub"><span id="settings">等待通信参数</span><span>位置为映射值，非毫米</span></div>
     </section>
   </div>
   <section class="log">
     <div class="row"><h2>操作与回读</h2><span>最新记录在前 · 控制主机时间</span></div>
     <div id="events"></div>
   </section>
-  <div class="footer"><span class="caution">空载测试，手远离夹爪。松开 LB、按 B 或关闭网页后，已触发的动作仍可能继续。</span><span>网页只读 · 仅手柄操作</span></div>
+  <div class="footer"><span class="caution" id="caution">仅限固定空载，保持夹持区无人。关闭网页不会停机。</span><span>网页只读 · 仅手柄操作</span></div>
 </main>
 <script>
 const el = id => document.getElementById(id);
 const messages = {
-  feedback:['等待控制柜反馈','检查网线和电源，恢复后需重新申请控制权。'],
-  stale:['页面数据中断','停止操作，核实测试进程与现场状态。'],
-  arm:['机械臂状态不符合要求','仅在机械臂未使能、静止且无排队动作时允许测试。'],
-  alarm:['控制柜报警或停止信号','已禁止发送新指令，请现场检查。'],
-  do2:['DO2 为 1，禁止切换','仅测试点位 1 和 2，程序不会修改 DO2。'],
-  offline:['请唤醒 Xbox 手柄','按 Xbox 键连接，松开所有按键、扳机并让摇杆回中。'],
-  center:['摇杆未回中','松开所有按键。蓝牙唤醒后若持续提示，请把左右摇杆各转一圈再松开。'],
-  locked:['长按 Menu + X 申请控制权','松开所有按键和扳机。确认夹持区无人，先按住三横线 Menu，再按蓝色 X。'],
-  holding:['继续按住 Menu + X','申请控制权不会触发夹爪，也不会使能机械臂。'],
-  release:['松开 LB 和扳机，摇杆回中','每次测试仅选择一个点位。核对动作完成后，再按下一组按键。'],
-  ready:['先按住 LB','保持扳机松开，确认工作区无人。'],
-  select:['扣动一侧扳机选择点位','扣过六成触发一次。LT 选点位 1，RT 选点位 2。'],
-  pending:['等待 DO1 回读','控制柜已应答，正在核对 DO1 状态位。']
+  port:['串口未打开','检查 USB 转换器、设备路径和读写权限，确认没有其他程序占用。'],
+  feedback:['没有有效的夹爪回读','串口已打开，等待站号 1 的 Modbus RTU 应答。检查供电、A/B 和通信配置。'],
+  partial:['夹爪已应答，回读不完整','已读到电机状态，请核对固件版本和寄存器地址。'],
+  stale:['页面数据中断','松开手柄，核实测试进程和现场状态。'],
+  observe:['只读检查 · 不发送开合指令','对照实物和位置范围确认张开端，再选择对应方向启动测试。'],
+  reset_hold:['继续按住 Menu + L3','长按满 0.5 秒后松开。'],
+  reset_pending:['正在核对报警复位结果','松开全部按键，等待报警 A、B 回读。'],
+  alarm:['夹爪报警','停止试验，按报警码核对现场。程序不会自动清错。'],
+  homing:['夹爪正在找零','保持夹持区无人，等待读取稳定位置。'],
+  disabled:['夹爪电机未使能','程序不会自动使能或回零，请核对驱动器状态。'],
+  profile:['位置配置不匹配','请检查型号、绝对位置模式、映射单位和行程上下限。'],
+  range:['当前位置超出映射范围','已禁止写入，请检查回零状态和位置参数。'],
+  offline:['请唤醒 Xbox 手柄','按 Xbox 键连接，松开所有按键、扳机。'],
+  locked:['长按 Menu + X 允许夹爪写入','确认机械臂未使能、夹持区无人，先松开所有按键，再按住三横线 Menu 和蓝色 X。'],
+  holding:['继续按住 Menu + X','保持 0.5 秒后松开。授权只在本地生效，不会触发夹爪。'],
+  release:['松开 LB 和扳机','核对动作完成后，再按下一组按键。'],
+  ready:['LB + LT 张开，LB + RT 闭合','按键不分先后，先确认夹持区无人。'],
+  torque_stop:['闭合力矩到达','保持 LB，松开 RT 后扣 LT 可张开。'],
+  reached:['已到达端点','保持同一输入不会重复触发。'],
+  select:['扣动一个扳机并保持','LT 张开，RT 闭合。扣过六成向端点运动，提前松开会请求停止。'],
+  confirm:['确认手柄输入','保持 LB 和扳机，松开取消。'],
+  moving:['正在向端点运动','松开 LB 或扳机请求停止。可保持其中一个，再按另一个继续。']
 };
-const faults = {unconfirmed:'DO1 回读超时，现场核对后再操作。',changed:'DO1 发生外部变化，请排查其他控制端。',rejected:'控制柜拒绝了请求，详见操作记录。',unknown:'未收到有效应答，执行结果未知。请现场核实，不要重复触发。'};
-const pins = [['DO1','IO_IN1',2],['DO2','IO_IN2',3],['DI1','IO_OUT1',0],['DI2','IO_OUT2',1]];
-for(const [name,label,i] of pins){
-  const div=document.createElement('div');
-  div.className='signal'+(i<2?' back':'');
-  div.innerHTML='<span class="pin">'+name+'</span><span class="value">—</span><i class="wire"></i><code>'+label+'</code>';
-  el('signals').append(div);
-}
+const faults = {reset_unknown:'复位结果未知，请检查通信和报警回读，勿连续操作。',reset_failed:'复位后仍有报警，请排查原因。',pad_gap:'手柄输入超时，已取消授权。',feedback_gap:'夹爪反馈超时，已取消授权。',unknown:'动作结果未知，请现场确认停稳。切勿连续触发。',prepare:'位置配置核对失败，未发送触发指令。',torque:'已达到力矩限制，请检查夹持区域。',timeout:'两秒内未继续接近目标，已请求停止，请检查实物。'};
+const hex = n => '0x'+n.toString(16).padStart(4,'0').toUpperCase();
 function eventText(kind,v) {
-  const actions={control:'已取得 TCP 控制权，等待按键释放',disconnect:'已禁止后续写入，保持现有输出',
-    request:'手柄请求点位 '+(Number(v)+1),ack:'控制柜已应答 DO1 = '+v,
-    readback:'已核对 DO1 = '+v+'，请观察实际开合',unchanged:'DO1 已为 '+v+'，未重复写入',error:'指令异常 · '+v};
-  return kind==='io' ? 'DI1 = '+v[0]+'　DI2 = '+v[1]+'　·　DO1 = '+v[2]+'　DO2 = '+v[3] : actions[kind];
+  if(kind==='drop_warning')return '掉落警告 B 0x1000 · 当时位置 '+v;
+  if(kind==='alarm')return '夹爪报警 A '+hex(v[0])+' / B '+hex(v[1])+' · 当时位置 '+v[2];
+  if(kind==='torque'||kind==='timeout')return (kind==='torque'?'力矩到达':'动作超时')+' · 当时位置 '+v[0]+' / 目标 '+v[1];
+  const actions={reset_sent:'复位已应答，等待报警回读',cleared:'阻止开合的报警已清除，仍未授权',reset_failed:'复位后报警仍在',reset_cancelled:'状态变化或输入超时，未发送复位',control:'手柄已获本次写入许可',disconnect:'已取消写入许可',online:'收到夹爪位置 '+v,
+    open:'请求张开至 '+v,close:'请求闭合至 '+v,ack:'触发已应答，目标 '+v,
+    reached:'位置已到达 '+v,limit:'已在行程端点 '+v,stop:'停止请求已应答，请确认停稳',error:'通信或配置异常 · '+v};
+  return actions[kind] || kind;
 }
 let historyKey;
 function render(s){
-  const bad=['feedback','stale','alarm','arm','do2'].includes(s.state);
+  const bad=['port','feedback','partial','stale','alarm','disabled','range','profile'].includes(s.state);
   el('guide').classList.toggle('block',bad);
   [el('step').textContent,el('hint').textContent]=messages[s.state] || messages.stale;
   el('fault').textContent=faults[s.fault] || '';
-  el('control').textContent=s.state==='stale'?'状态未知':s.control?'已授权 · 仅 DO1':'未授权输出';
+  const observe=s.direction==='observe';
+  el('control').textContent=s.state==='stale'?'状态未知':observe?'只读模式':s.control?'已授权 · 仅夹爪':'未授权输出';
+  el('shortcuts').style.display=observe?'none':'flex';
+  const once=!observe && s.mode==='once';
+  el('testLabel').textContent=observe?'仅检查手柄输入':once?'实机 · 单次触发 · 松手不停':s.mode==='hold'?'实机 · 按住向端点运动':'模式未知';
+  el('testLabel').style.color=once?'#b73826':'';
+  el('caution').textContent='仅限固定空载，保持夹持区无人。'+(once?'松开 LB 或扳机仍会继续至端点，按 B 请求停止。':s.mode==='hold'&&!observe?'松开 LB 或扳机会请求停止。':'')+'失联时仍可能走完全程。关闭网页不会停机。';
+  if(once && s.state==='select'){
+    el('step').textContent='扣一次扳机，松手后仍会运动';
+    el('hint').textContent='超过六成触发，LT 全开，RT 全闭。按 B 请求停止并撤销授权。';
+  }
+  if(once && s.state==='moving'){
+    el('step').textContent='单次运动中 · 按 B 请求停止';
+    el('hint').textContent='松开 LB 和扳机不会停止。运动中不接受其他开合指令。';
+  }
   el('control').classList.toggle('active',!!s.control);
-  el('feedback').textContent=s.io?'反馈在线':'反馈未知';
-  el('feedback').className=s.io?'ok':'warn';
-  el('arm').textContent=s.mode===4?'机械臂未使能':s.mode==null?'机械臂状态未知':'机械臂模式 '+s.mode;
-  el('arm').className=s.mode===4?'ok':'warn';
+  const f=s.feedback;
+  el('dropWarning').hidden=!s.drop_warning;
+  const alarm=s.state==='alarm';
+  el('authorize').style.display=observe||alarm||s.state?.startsWith('reset_')?'none':'flex';
+  if(alarm && f){
+    const reason='报警 A '+hex(f.alarm_a)+' / B '+hex(f.alarm_b)+'。';
+    const action=observe?'只读模式无法清错。':!s.pad?'请唤醒 Xbox 手柄。':
+      f.speed||f.homing?'等待夹爪停稳并完成找零。':'排除原因并清场后，先按 Menu，再按下左摇杆 L3，保持 0.5 秒。';
+    el('hint').textContent=reason+action;
+  }
+  el('feedback').textContent=f?'RS-485 在线':s.state==='partial'?'RS-485 回读不完整':s.state==='feedback'?'串口可用 · 回读失败':'RS-485 未就绪';
+  el('feedback').className=f?'ok':'warn';
   el('xbox').textContent=s.pad?'Xbox 在线':'Xbox 未就绪';
   el('xbox').className=s.pad?'ok':'';
-  el('bits').textContent=s.io?'DO2 / DO1　'+s.io[3]+s.io[2]:'等待回读';
-  [...el('signals').children].forEach((div,j)=>{
-    const value=s.io?.[pins[j][2]];
-    div.classList.toggle('on',!!value);
-    div.querySelector('.value').textContent=value==null?'—':value?'1 · ON':'0 · OFF';
-  });
+  el('port').textContent=s.port ? s.port+' · 115200 8N1 · ID 1' : '—';
+  el('motor').textContent=f?[f.status,f.alarm_a,f.alarm_b].map(hex).join(' / '):'—';
+  el('values').textContent=f?f.speed+' / '+f.current:'—';
+  el('pos').textContent=f?f.position+' / '+(s.target ?? '—'):'—';
+  el('settings').textContent=observe?'仅发送读取请求':s.speed?'速度 '+s.speed+'% · 力矩 '+s.torque+'%':'—';
+  el('direction').textContent=({min:'最小值张开',max:'最大值张开'})[s.direction] || '开合方向待确认';
+  el('range').textContent=s.limits?'映射范围 '+s.limits.join(' – '):'等待位置映射';
+  const fraction=f && s.limits?(f.position-s.limits[0])/(s.limits[1]-s.limits[0]):0;
+  el('scale').firstElementChild.style.width=Math.max(0,Math.min(100,fraction*100))+'%';
   ['left','right'].forEach((name,j)=>{
     const val=s.pad?.[j+1] || 0, pct=Math.round(val*100)+'%', box=el(name);
     box.classList.toggle('active',!!s.pad?.[0] && val>=.6);

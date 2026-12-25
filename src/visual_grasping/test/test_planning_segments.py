@@ -2,14 +2,16 @@
 
 from types import SimpleNamespace
 from unittest.mock import Mock
+import xml.etree.ElementTree as ET
 
 from action_msgs.msg import GoalStatus
-from moveit_msgs.msg import MoveItErrorCodes, RobotState
+from moveit_msgs.msg import MoveItErrorCodes, PlanningScene, RobotState
 import numpy as np
 import pytest
 from sensor_msgs.msg import JointState
 
 from visual_grasping.configuration import load_config
+from visual_grasping.pick_place import static_geometry
 from visual_grasping.planning_execution import planner as planning
 from visual_grasping.planning_execution import ros_calls
 
@@ -29,6 +31,31 @@ def motion():
     start = RobotState(joint_state=JointState(name=["joint1"], position=[0.]))
     path = SimpleNamespace(joint_names=["joint1"], points=[SimpleNamespace(positions=[.5])])
     return planner, start, path
+
+
+@pytest.mark.parametrize("pedestal", [False, True])
+def test_mount_collision_geometry(motion, monkeypatch, pedestal):
+    """Allow base contact only with the actual mounting surface in each layout."""
+    planner, _, _ = motion
+    scene = ET.fromstring('<mujoco><worldbody><geom name="tabletop" size="0.45 0.35 0.02"/></worldbody></mujoco>')
+    if pedestal:
+        ET.SubElement(scene.find("worldbody"), "geom", name="arm_pedestal",
+                      size="0.08 0.1 0.375", pos="0 0 -0.375")
+    planner.get_service = Mock()
+    planner.apply = Mock()
+    monkeypatch.setattr(planning, "service", Mock(return_value=SimpleNamespace(scene=PlanningScene())))
+    planner.setup_scene(static_geometry(scene, planner.frame))
+    objects = {obj.id: obj for obj in planner.apply.call_args.kwargs["objects"]}
+    assert "tabletop" in objects
+    assert ("arm_pedestal" in objects) == pedestal
+    if pedestal:
+        stand = objects["arm_pedestal"]
+        np.testing.assert_allclose(stand.primitives[0].dimensions, [0.16, 0.20, 0.75])
+        assert stand.pose.position.z == -0.375
+    matrix = planner.collision_defaults
+    base = matrix.entry_names.index("base_link")
+    allowed = {name for name, flag in zip(matrix.entry_names, matrix.entry_values[base].enabled) if flag}
+    assert allowed == {"arm_pedestal" if pedestal else "tabletop"}
 
 
 @pytest.mark.parametrize("preflight", [False, True])
@@ -152,3 +179,45 @@ def test_invalid_mode(tmp_path):
     config.write_text("moveit: {path_mode: unknown}\n", encoding="utf-8")
     with pytest.raises(ValueError, match="path_mode"):
         load_config(config)
+
+
+def test_sampling_uses_joint_order_and_covers_the_start(motion):
+    """Check every step of the travel, even if MoveIt sends only an endpoint."""
+    from visual_grasping.planning_execution.path import joint_path
+
+    _, start, trajectory = motion
+    path = joint_path(start, trajectory, ["joint1"])
+    np.testing.assert_allclose(path[:, 0], np.linspace(0., .5, 21))
+
+
+def test_path_metrics_prefer_clear_visible_nonsingular_motion():
+    """Check the direction of all five soft preferences independently."""
+    from visual_grasping.planning_execution.path import path_metrics
+
+    def score(self_gap=.02, world=.02, visibility=1., condition=1., turn=.1):
+        """Score two vertices with one optional constraint at the second vertex."""
+        return path_metrics([[.02, .02, 1.], [self_gap, world, visibility]],
+                            [np.eye(2), np.diag([condition, 1.])],
+                            np.array([[0.], [turn]]), .015)["score"]
+
+    assert score() > max(score(.001), score(world=.003), score(visibility=0.),
+                         score(condition=100), score(turn=2.))
+    assert score() == score(.08)
+
+
+def test_path_comparison_budget_starts_at_first_success(motion, monkeypatch):
+    """Allow normal search before the first success and keep refinements as fallback."""
+    from visual_grasping.planning_execution.path import PathRanking
+
+    planner, state, trajectory = motion
+    config = {"preset": {"ranking": {"candidates": 3, "extra_attempts": 1}}}
+    ranking = PathRanking(planner, config, None, object(), {})
+    monkeypatch.setattr(ranking, "metrics", lambda *args: {"score": .5})
+    assert all(ranking.allow(None) for _ in range(8))
+    assert not ranking.consider(1, None, "first", state, (trajectory, trajectory))
+    assert not ranking.allow({"lateral_m": .003})
+    assert ranking.allow(None)
+    assert ranking.consider(2, None, "second", state, (trajectory, trajectory))
+    assert not ranking.allow(None)
+    assert ranking.best == "first"
+    assert [row["selected"] for row in ranking.rows] == [True, False]

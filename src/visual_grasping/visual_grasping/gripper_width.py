@@ -9,6 +9,10 @@ import rclpy
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.node import Node
+from rclpy.task import Future
+from sensor_msgs.msg import JointState
+
+from visual_grasping.planning_execution.contact import PadContact
 
 from visual_grasping.tool_geometry import gap_for_position, position_for_gap
 
@@ -28,7 +32,16 @@ class GripperWidth(Node):
         }
         self.active = False
         self.driver_goal = None
+        self.contact = None
         group = ReentrantCallbackGroup()
+        if self.declare_parameter("force_closure", False).value:
+            self.contact = PadContact(dict(
+                contact_force_n=self.declare_parameter("contact_force_n", 2.).value,
+                contact_hold_s=self.declare_parameter("contact_hold_s", .06).value,
+            ), {})
+            self.fingers = None
+            self.create_subscription(JointState, "/joint_states", self._finger_state, 5)
+            self.create_subscription(JointState, "/nova5_gripper/pad_forces", self.contact.receive, 10)
         self.driver = ActionClient(self, GripperCommand, "/gripper_controller/gripper_cmd",
                                    callback_group=group)
         self.server = ActionServer(
@@ -55,6 +68,42 @@ class GripperWidth(Node):
         """Convert the driver's joint measurement to inner gap in meters."""
         return gap_for_position(self.tool, travel)
 
+    def _finger_state(self, state):
+        """Keep the measured gap paired with its simulation timestamp."""
+        if "left_finger_joint" in state.name:
+            travel = state.position[state.name.index("left_finger_joint")]
+            self.fingers = state.header.stamp.sec * 10**9 + state.header.stamp.nanosec, self._gap(travel)
+
+    async def _wait_contact(self, handle, result):
+        """Finish the outer action on stable pressure, cancellation or a native result.
+
+        A loaded position controller keeps its command until the next opening
+        replaces it. Cancelling that command on contact would remove preload.
+        """
+        done = Future()
+
+        def poll():
+            """Never accept a pressure reading with a stale or empty jaw measurement."""
+            if done.done():
+                return
+            if result.done():
+                done.set_result(None)
+                return
+            now = self.get_clock().now().nanoseconds
+            if (self.fingers is None or handle.is_cancel_requested or not self.contact.stable(now)
+                    or abs(now - self.fingers[0]) > 50_000_000):
+                return
+            gap = self.fingers[1]
+            if self.minimum + .003 < gap < self.maximum - .001:
+                done.set_result((gap, min(self.contact.loads)))
+
+        timer = self.create_timer(.005, poll)
+        try:
+            return await done
+        finally:
+            self.destroy_timer(timer)
+            self.contact.start_ns = None
+
     async def _execute(self, handle):
         """Relay one gap command and convert the driver's feedback and final position."""
         output = GripperCommand.Result()
@@ -65,6 +114,8 @@ class GripperWidth(Node):
 
         def feedback(message):
             """Publish the current driver state with its position expressed as a gap."""
+            if not handle.is_active:
+                return
             state = message.feedback
             handle.publish_feedback(GripperCommand.Feedback(
                 position=self._gap(state.position), effort=state.effort,
@@ -72,13 +123,25 @@ class GripperWidth(Node):
             ))
 
         try:
-            self.driver_goal = await self.driver.send_goal_async(command, feedback_callback=feedback)
+            sensing = self.contact is not None and gap <= self.minimum + 1e-6
+            if sensing:
+                self.contact.begin(self.get_clock().now().nanoseconds)
+            self.driver_goal = await self.driver.send_goal_async(
+                command, feedback_callback=None if sensing else feedback)
             if not self.driver_goal.accepted:
                 handle.abort()
                 return output
             if handle.is_cancel_requested:
                 await self.driver_goal.cancel_goal_async()
-            response = await self.driver_goal.get_result_async()
+            pending = self.driver_goal.get_result_async()
+            if sensing:
+                held = await self._wait_contact(handle, pending)
+                if held is not None and not handle.is_cancel_requested:
+                    output.position, output.effort = held
+                    output.stalled = True
+                    handle.succeed()
+                    return output
+            response = await pending
             result = response.result
             output.position = self._gap(result.position)
             output.effort = result.effort

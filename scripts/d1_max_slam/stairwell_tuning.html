@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HKU cap · 三楼地面与全程高度</title>
+<style>
+*{box-sizing:border-box}
+body{background:#f1f4f5;color:#162d37;margin:auto;padding:24px;max-width:1320px;font:15px/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+h1,h2,p{margin:0 0 10px}h1{font-size:clamp(22px,4vw,30px)}h2{font-size:17px}
+header,label,nav{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+header{justify-content:space-between}section{padding:17px;background:white;border:1px solid #dde5e8;border-radius:12px;margin:16px 0}
+select,button{padding:6px 10px;background:white;border:1px solid #ccd7dc;border-radius:6px;color:inherit;font:inherit;cursor:pointer}
+small,p{color:#496374}a,button{color:#006d68}nav{margin:12px 0}
+.main{color:#007c72}.ref{color:#b25a20}canvas{display:block;width:100%;height:230px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:12px 0}
+.grid>div{min-width:0}table{width:100%;font-size:13px;border-collapse:collapse;white-space:nowrap}
+th,td{text-align:right;border-bottom:1px solid #e2e9ec;padding:7px}td:first-child,th:first-child{text-align:left}
+th{background:#f2f6f8}tr.active{background:#e1f5f1}tr.base{background:#fff6ed}
+@media(max-width:850px){.grid{grid-template-columns:1fr}body{padding:12px}section{padding:12px}}
+</style>
+<header>
+<div><small>D1 MAX　/　HKU FAST-LIO2 + cap　/　dog_floors</small><h1>三楼地面与全程高度</h1></div>
+<label>采集种子<select id="seed"></select></label>
+</header>
+<section>
+<nav><label>对比 <select id="choice" class="main"></select></label><b class="ref" id="base"></b><span id="params"></span></nav>
+<p id="delta"></p>
+<p id="second"></p>
+<div class="grid">
+<div><h2>三楼去程　104–124 s</h2><canvas id="out"></canvas></div>
+<div><h2>三楼回程　132–152 s</h2><canvas id="back"></canvas></div>
+</div>
+<p>散点来自原始地图，线为全部入选地面点的拟合结果。两次遍历都沿固定 X 正方向量坡度，纵轴放大显示。虚线标出三楼地面参考高度。</p>
+<h2>全程机身高度偏差</h2>
+<canvas id="height"></canvas>
+<p>按仿真初始坐标直接计算，未拟合整条轨迹。阴影标示四段上下楼。正值表示估计高度偏高。</p>
+<nav id="links"></nav>
+</section>
+<section>
+<h2>全部有效回放</h2>
+<p>点击参数组切换上图。表格按全程位置 RMSE 排序。逐帧回放用于几何评分，仅 1× 复测显示从发送点云到发布里程计的 P95。</p>
+<div style="overflow:auto"><table><thead><tr><th>参数组</th><th>面 / 图 m</th><th>迭代 / 采样</th><th>陀螺 / 加计</th><th>去程 °</th><th>回程 °</th><th>位置 m</th><th>高度 m</th><th>终点 m</th><th>全图 F1<br>20 cm</th><th>楼梯 F1<br>10 cm</th><th>P95 ms</th></tr></thead><tbody id="rows"></tbody></table></div>
+</section>
+<p>每组使用 2,286 帧前雷达与 45,720 条 IMU。前三帧初始化，之后共 2,283 帧里程计，保存 229 帧配准点云。同一路线的不同种子仅改变雷达随机误差与丢点。</p>
+<script>
+const data=__TUNING_DATA__;
+const $=id=>document.getElementById(id), main='#007c72', ref='#ba601e';
+const fmt=(x,n=3)=>x.toFixed(n), pct=x=>fmt(x*100,1)+'%';
+const seed=$('seed'), choice=$('choice');
+for(const name of Object.keys(data)) seed.add(new Option(name.slice(4),name));
+function axes(id,xs,ys,xlabel,ylabel,zero) {
+  const node=$(id), c=node.getContext('2d'), d=devicePixelRatio||1;
+  const w=node.clientWidth,h=node.clientHeight;
+  node.width=w*d;node.height=h*d;c.scale(d,d);
+  const X=x=>49+(w-67)*(x-xs[0])/(xs.at(-1)-xs[0]), Y=y=>h-30-(h-65)*(y-ys[0])/(ys.at(-1)-ys[0]);
+  function line(x,y,a,b,color,width=1) {
+    c.beginPath();c.moveTo(X(x),Y(y));c.lineTo(X(a),Y(b));
+    c.strokeStyle=color;c.lineWidth=width;c.stroke();
+  }
+  c.fillStyle='#4e6978';c.font='12px system-ui';c.fillText(ylabel,0,16);
+  c.textAlign='right';c.fillText(xlabel,w-8,16);
+  for(const y of ys) {
+    line(xs[0],y,xs.at(-1),y,'#e1e9ea');c.fillText(fmt(y,2),42,Y(y)+4);
+  }
+  c.textAlign='center';
+  for(const x of xs) c.fillText(x,X(x),h-7);
+  c.setLineDash([4,3]);line(xs[0],zero,xs.at(-1),zero,'#384e5d');c.setLineDash([]);
+  return {c,X,Y,line};
+}
+function draw(){
+  const group=data[seed.value], a=group[choice.value], b=group.baseline||Object.values(group)[0];
+  $('base').textContent='对照　'+b.case;
+  $('params').textContent='面体素 '+a.surf+' m　地图体素 '+a.map+' m　max_iteration = '+a.iterations+'　每 '+a.stride+' 点取 1 点';
+  $('delta').textContent='位置 RMSE　'+fmt(b.rmse_m)+' → '+fmt(a.rmse_m)+' m　　 高度 RMSE　'+fmt(b.z_m)+' → '+fmt(a.z_m)+' m　　 楼层间距　'+fmt(a.floor12_m,2)+' / '+fmt(a.floor23_m,2)+' m';
+  $('second').textContent=[b,a].every(r=>Number.isFinite(r.floor2_median_deg))?
+    '二楼辅助检查　'+fmt(b.floor2_median_deg,2)+'° → '+fmt(a.floor2_median_deg,2)+'°　按走廊每米高度中位数拟合，远端采样较稀。':'';
+  const pairs=[[b,ref],[a,main]];
+  for(const id of ['out','back']){
+    const values=pairs.flatMap(([r])=>r[id].xz.map(p=>p[1]*.001));
+    const low=Math.floor(Math.min(6.45,...values)*4),high=Math.ceil(Math.max(6.55,...values)*4);
+    const ys=Array.from({length:high-low+1},(_,i)=>(low+i)/4);
+    const {c,X,Y,line}=axes(id,[2,5,8,11,14,17],ys,'走廊 X / m','地面 Z / m',6.48205);
+    for(const [row,color] of pairs){
+      const p=row[id], z=x=>p.intercept_m+x*p.rise_15m/15;
+      c.fillStyle=color+'45';
+      for(const [x0,z0] of p.xz)c.fillRect(X(x0/1000),Y(z0/1000),1.6,1.6);
+      line(2,z(2),17,z(17),color,2);
+    }
+    $(id).previousElementSibling.textContent=(id==='out'?'去程 104–124 s':'回程 132–152 s')+'　'+fmt(b[id].deg,2)+'° → '+fmt(a[id].deg,2)+'°';
+  }
+  const min=Math.floor(Math.min(-100,...a.z,...b.z)/250),max=Math.ceil(Math.max(100,...a.z,...b.z)/250);
+  const ys=Array.from({length:max-min+1},(_,i)=>(min+i)/4);
+  const {c,X,Y}=axes('height',[0,40,80,120,160,200,229],ys,'时间 / s','偏差 / m',0);
+  c.fillStyle='#60788813';
+  for(const [i,j] of [[26,46],[81,101],[155,175],[181,201]])c.fillRect(X(i),35,X(j)-X(i),165);
+  for(const [r,color] of pairs){
+    c.beginPath();r.z.forEach((v,i)=>c.lineTo(X((i+4)/10),Y(v/1000)));
+    c.lineWidth=1.7;c.strokeStyle=color;c.stroke();
+  }
+  for(const row of $('rows').rows)row.className=row.cells[0].textContent===a.case?'active':row.cells[0].textContent===b.case?'base':'';
+  $('links').replaceChildren();
+  const dir=seed.value+'/hku_cap/run_'+a.case+'/';
+  for(const [label,url] of [['原始地图',dir+'map.pcd'],['公共坐标地图',dir+'map.common.pcd'],['参数',dir+'fast_lio.yaml'],['完整评分',dir+'metrics.json'],['三楼坡度',dir+'floor.json'],['汇总 CSV',seed.value+'/summary.csv'],['数据许可',seed.value+'/reference/DATA_LICENSE.md']]){
+    const link=document.createElement('a');link.textContent=label;link.href=url;$('links').append(link);
+  }
+}
+function load(){
+  const prev=choice.value;
+  choice.replaceChildren();$('rows').replaceChildren();
+  const runs=Object.values(data[seed.value]).sort((a,b)=>a.rmse_m-b.rmse_m);
+  for(const r of runs){
+    choice.add(new Option(r.case,r.case));
+    const tr=$('rows').insertRow(),button=document.createElement('button');
+    button.textContent=r.case;button.onclick=()=>{choice.value=r.case;draw();choice.scrollIntoView({block:'start'})};
+    tr.insertCell().append(button);
+    for(const v of [r.surf+' / '+r.map,r.iterations+' / '+r.stride,r.gyro+' / '+r.acc,fmt(r.out_deg,2),fmt(r.back_deg,2),fmt(r.rmse_m),fmt(r.z_m),fmt(r.end_m),pct(r.f20),pct(r.stairs10),r.mode==='realtime'?fmt(r.response_p95_ms,1):'—'])tr.insertCell().textContent=v;
+  }
+  if(data[seed.value][prev]) choice.value=prev;
+  else if(data[seed.value][prev.replace(/_1x$/, '')]) choice.value=prev.replace(/_1x$/, '');
+  draw();
+}
+seed.onchange=load;choice.onchange=draw;window.onresize=draw;load();
+</script>
+</html>

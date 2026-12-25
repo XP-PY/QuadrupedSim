@@ -25,9 +25,9 @@ CTAG2F120D 是平行双指夹爪，最大开口 120 mm。MuJoCo 通过连杆转�
 | ROS 2 Action | `/nova5_gripper/gripper_cmd` 使用 `control_msgs/action/GripperCommand`。目标和反馈的 `position` 均为两指内侧间距，单位为米 |
 | 指垫 | 接触面宽 40 mm、长 65 mm。随 65 mm 连杆转动，指尖距法兰约 284–312 mm。最大伸出发生在约 13 mm 开口处 |
 
-例如，ROS 2 的 `position = 0` 表示合拢，MuJoCo 的 `gripper_close = 0` 表示全开。[几何换算代码](../../../src/visual_grasping/visual_grasping/tool_geometry.py)根据连杆转角计算指间距和指垫位置。检查桌面净空时使用整个闭合过程中的最大伸出量。
+例如，ROS 2 的 `position = 0` 表示合拢，MuJoCo 的 `gripper_close = 0` 表示全开。[几何换算代码](../../../src/visual_grasping/visual_grasping/tool_geometry.py)根据连杆转角计算指间距和指垫位置。[桌面净空检查](../../../src/visual_grasping/visual_grasping/planning_execution/candidate_checks.py)在闭合行程上联合计算开口与指垫伸长量，比较两端和连杆圆弧内的最低点。指垫宽度和伸长量取自同一个开口状态。
 
 ## 仿真精度
 
-- MuJoCo 用同步关节和多项式约束近似外侧连杆运动，MoveIt 对外侧随动杆使用线性联动近似。碰撞使用简化几何体。当前未模拟自适应包络抓取、橡胶形变或力控。
+- MuJoCo 用同步关节和多项式约束近似外侧连杆运动，MoveIt 对外侧随动杆使用线性联动近似。碰撞使用简化几何体。当前未模拟自适应包络抓取、橡胶形变或力控。[双侧接触反馈](../../tasks/visual_grasping/guides/ros.md#夹爪开合时机)读取 MuJoCo 指垫接触力来确认夹持，驱动仍使用位置控制。真实设备的力传感能力和数值需另行标定。
 - 参考[厂商 CTAG2F120 系列规格](https://en.changingtek.com/diandong/158)设置 120 mm 开口和约 1.5 kg 的夹爪质量。各零件的质量分配、惯量、摩擦、驱动参数与实际 TCP 仍需实测标定。

@@ -1,5 +1,5 @@
 # D1 recordings can preserve avoid_ros_namespace_conventions=true. Replay with
-# ROS topic names so the bridge and the upstream reliable IMU subscriber match.
+# standard ROS topic names for LimX and retain reliable IMU delivery for HKU.
 /front_lidar:
   history: keep_last
   depth: 5

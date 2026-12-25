@@ -47,7 +47,7 @@
 
 ## 复现
 
-按[上轮环境与场景准备](wrist_zero.md#复现)构建当前版本，安装独立仿真工作区并启动 SAM 3。评测工作区的夹爪停滞速度阈值为 0.12 rad/s，常规工作区保持 0.010 rad/s。加载评测工作区后，在仓库根目录执行以下命令。
+按[上轮环境与场景准备](wrist_zero.md#复现)构建当前版本，安装独立仿真工作区并启动 SAM 3。评测工作区的夹爪停滞速度阈值为 0.12 rad/s，当时常规工作区使用 0.010 rad/s。加载评测工作区后，在仓库根目录执行以下命令。
 
 ```bash
 out="results/visual_grasping/benchmarks/preset_motion_log_$(date +%Y%m%d_%H%M%S)"

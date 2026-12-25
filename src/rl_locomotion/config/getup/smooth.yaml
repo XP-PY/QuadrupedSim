@@ -1,0 +1,78 @@
+# D1 Max smooth getup. Keep the baseline physics and PPO settings for comparison.
+task: getup
+seed: 1
+env:
+  calibration: d1_max_actuators_contact_20261224.yaml
+  profile: full
+  motion: sport
+  wheel_mode: drive
+  frame_skip: 10
+  episode_steps: 300
+  leg_scale_rad: 0.5
+  wheel_scale_rad_s: 6.2
+  reset:
+    drop_probability: 0.6
+    drop_height_m: 0.65
+    root_velocity: 0.5
+    settle_s: 0.5
+    # Median of the mapped 219.5-221.1 s segment, FR/FL/BR/BL. Evaluation only.
+    lying_rad: [-0.5474, 1.1417, -2.7626, 0.5268, 1.1505, -2.7721,
+                -0.5031, -1.1718, 2.7897, 0.4909, -1.1760, 2.7908]
+  noise: {gyro: 0.2, gravity: 0.05, position: 0.03, velocity: 1.5}
+  reward_options:
+    leg_speed_threshold_rad_s: 2.0
+    rising_wheel_speed_threshold_rad_s: 2.0
+    # Normalize the two body speeds separately using the baseline stability tolerances.
+    stand_still_velocity: {linear_scale_m_s: 0.12, angular_scale_rad_s: 0.5}
+  rewards:
+    orientation: 1.0
+    height: 1.0
+    posture: 1.0
+    stand_still: 1.0
+    action_rate: -0.005
+    torques: -0.00001
+    joint_limits: -0.1
+    leg_acc: -0.00000025
+    leg_speed: -0.01
+    wheel_speed: -0.002
+  success:
+    min_height_m: 0.48
+    max_tilt_deg: 10.0
+    max_gyro_rad_s: 0.5
+    max_base_speed_m_s: 0.12
+    max_wheel_rad_s: 1.0
+    max_leg_rms_rad: 0.35
+    hold_s: 1.0
+training:
+  device: cuda
+  n_envs: 4096
+  total_timesteps: 294912000  # 4096 worlds x 24 steps x 3000 PPO updates.
+  checkpoint_rollouts: 50
+ppo:
+  num_steps_per_env: 24
+  obs_groups: {actor: [policy], critic: [policy, privileged]}
+  actor:
+    class_name: MLPModel
+    hidden_dims: [512, 256, 128]
+    activation: elu
+    obs_normalization: true
+    distribution_cfg: {class_name: GaussianDistribution, init_std: 1.0, std_type: scalar}
+  critic:
+    class_name: MLPModel
+    hidden_dims: [512, 256, 128]
+    activation: elu
+    obs_normalization: true
+  algorithm:
+    class_name: PPO
+    value_loss_coef: 1.0
+    use_clipped_value_loss: true
+    num_learning_epochs: 5
+    num_mini_batches: 4
+    learning_rate: 0.0003
+    schedule: fixed
+    desired_kl: 0.01
+    entropy_coef: 0.001
+    gamma: 0.99
+    lam: 0.95
+    clip_param: 0.2
+    max_grad_norm: 1.0

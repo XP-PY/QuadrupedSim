@@ -1,0 +1,4 @@
+# Simulation only. Fully open, empty CTAG2F120D with 418-01, no camera or 418-02.
+source: simulation
+mass_kg: 1.712
+center_mm: [0.0, 2.6, 115.9]

@@ -26,14 +26,21 @@ def comparison(rgb, depth, mask, truth, destination):
 
 
 @contextmanager
-def viewer(path):
+def viewer(path, *, motion_tests=False):
     """Keep one offscreen GL context per scene and release it even on rendering errors."""
-    model = mj.MjModel.from_xml_path(str(path))
+    tree = ET.parse(path)
+    if motion_tests:
+        from .motion import prepare_motion_scene
+
+        prepare_motion_scene(tree.getroot(), path.parent)
+        model = mj.MjModel.from_xml_string(ET.tostring(tree.getroot(), encoding="unicode"))
+    else:
+        model = mj.MjModel.from_xml_path(str(path))
     width, height = model.cam_resolution[model.cam("wrist_camera").id]
     model.vis.global_.offwidth = max(model.vis.global_.offwidth, width)
     model.vis.global_.offheight = max(model.vis.global_.offheight, height)
     with mj.Renderer(model, height=int(height), width=int(width)) as renderer:
-        yield Reviewer(model, renderer, ET.parse(path))
+        yield Reviewer(model, renderer, tree)
 
 
 class Reviewer:
@@ -48,6 +55,7 @@ class Reviewer:
         self.links = {j.get("joint1"): np.fromstring(j.get("polycoef"), sep=" ")
                       for j in tree.findall("equality/joint") if j.get("joint2") == "left_finger_joint"}
         self.key = model.key("observe").id
+        self.moving_base = tree.find(".//joint[@name='evaluation_y']") is not None
 
     def settle(self, poses):
         """Settle an independent fixture for 0.8 simulation seconds and check reset drift."""
@@ -114,8 +122,18 @@ class Reviewer:
             self.data.joint(str(key)).qpos[0] = q
         for key, coefficients in self.links.items():
             self.data.joint(key).qpos[0] = np.polynomial.polynomial.polyval(sample[-1], coefficients)
+        if self.moving_base:
+            base = state["world_from_base"]
+            if not len(base):
+                raise ValueError("Missing base samples for replay.")
+            pose = base[nearest_index(base[:, 0], t)]
+            if abs(pose[0] - t) > .05:
+                raise ValueError("No aligned base sample for replay.")
+            self.data.joint("evaluation_y").qpos[0] = pose[2]
+            self.data.joint("evaluation_yaw").qpos[0] = 2 * np.arctan2(pose[7], pose[4])
         for key in self.names:
-            trace = state[key]
+            # Do not apply the base transform twice or move objects relative to the table.
+            trace = state.get("world_" + key, state[key])
             pose = trace[nearest_index(trace[:, 0], t)]
             if abs(pose[0] - t) > 0.05:
                 raise ValueError("No aligned object sample for replay.")

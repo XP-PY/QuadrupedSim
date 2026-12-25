@@ -49,6 +49,8 @@ class Feedback:
             This status is diagnostic and cannot establish workspace safety.
         digital_inputs: V4 input bits with DI1 at bit zero.
         digital_outputs: V4 output bits with DO1 at bit zero.
+        payload: Reported mass in kg and flange-frame XYZ offsets in mm.
+        expected_payload: Selected mass and center, or None for bare-arm operation.
     """
 
     received_ns: int
@@ -70,6 +72,8 @@ class Feedback:
     safety_stops_released: bool = False
     digital_inputs: int = 0
     digital_outputs: int = 0
+    payload: tuple[float, ...] = ()
+    expected_payload: tuple[float, ...] | None = None
 
 
 def quaternion(angles):
@@ -125,14 +129,14 @@ def decode(packet, received_ns):
         rpy_deg = tuple(angles_deg)
         w, x, y, z = quaternion(rpy_deg)
         tcp = (*(v / 1000. for v in xyz), x, y, z, w)
-    unloaded = not any(record[key] for key in ("Load", "CenterX", "CenterY", "CenterZ"))
+    payload = tuple(float(record[key]) for key in ("Load", "CenterX", "CenterY", "CenterZ"))
     inactive = (record["EnableStatus"] in (0, 1) and record["ErrorStatus"] in (0, 1)
                 and not any(record[key] for key in ("RunQueuedCmd", "RunningStatus", "DragStatus", "JogStatusCR")))
     return Feedback(received_ns, stamp, int(record["RobotMode"]), tuple(map(math.radians, angles)),
                     tuple(map(math.radians, speeds)), user, tool, tcp,
                     bool(record["EnableStatus"] == 1), bool(record["ErrorStatus"]),
                     bool(record["CollisionState"]), bool(record["PauseCmdFlag"]),
-                    unloaded, rpy_deg, issue, inactive,
+                    not any(payload), rpy_deg, issue, inactive, payload=payload,
                     safety_stops_released=(int(record["SafetyState"]) & STOP_SIGNAL_MASK) == STOP_SIGNAL_MASK,
                     digital_inputs=int(record["DigitalInputs"]), digital_outputs=int(record["DigitalOutputs"]))
 

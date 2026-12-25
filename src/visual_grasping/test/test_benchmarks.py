@@ -75,11 +75,12 @@ def test_layout_identity():
         identifier("../other")
 
 
-def test_contact_options_invalidate_layout(monkeypatch):
-    """Require a rebuild when the benchmark friction settings change."""
+@pytest.mark.parametrize("field,old_value", [("impratio", "1"), ("timestep", "0.002")])
+def test_contact_options_invalidate_layout(monkeypatch, field, old_value):
+    """Require a rebuild when the friction settings or physics step change."""
     spec = load_protocol("gso_tabletop")
     signature = layout_fingerprint(spec, "group_1")
-    monkeypatch.setitem(BENCHMARK_CONTACT_OPTIONS, "impratio", "1")
+    monkeypatch.setitem(BENCHMARK_CONTACT_OPTIONS, field, old_value)
     assert layout_fingerprint(spec, "group_1") != signature
 
 

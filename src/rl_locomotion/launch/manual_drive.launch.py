@@ -19,8 +19,13 @@ def generate_launch_description() -> LaunchDescription:
                 default_value=str(python),
                 description="Python with the manual drive dependencies (default: project .venv).",
             ),
+            DeclareLaunchArgument(
+                "profile", default_value="original",
+                description="Whole-body profile accepted by manual_drive.py --profile.",
+            ),
             ExecuteProcess(
-                cmd=[LaunchConfiguration("python"), "-u", str(script)],
+                cmd=[LaunchConfiguration("python"), "-u", str(script),
+                     "--profile", LaunchConfiguration("profile")],
                 cwd=str(root),
                 name="d1_manual_drive",
                 output="screen",

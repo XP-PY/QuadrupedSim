@@ -165,6 +165,7 @@ def main():
                     reference = spec["arena"]["observe_rad"]
                 else:
                     center = np.r_[np.mean(spec["evaluation"]["random_bounds_m"], axis=0), 0.]
+                    center[0] += spec.get("base_setback_m", 0.0)
                     reference = tabletop["benchmark_observe_rad"]
                 poses = viewpoints(review.model, center, args.angles, reference)
                 settings["poses"][scene] = poses

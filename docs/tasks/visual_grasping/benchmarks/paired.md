@@ -8,10 +8,13 @@
 | --- | --- | --- | ---: | ---: |
 | [paired_v1](../../../../src/visual_grasping/config/benchmarks/suites/paired_v1.yaml) | 4 件 × 2 种摆放 | 20 件 × 1 种摆放 | 28 | 分阶段闭环 56 次 |
 | [preset_texture_v1](../../../../src/visual_grasping/config/benchmarks/suites/preset_texture_v1.yaml) | 沿用 `paired_v1` 的 8 次摆放任务 | 沿用 `paired_v1` 的 20 次摆放任务 | 28 | 仅预设分阶段闭环 28 次 |
-| [pick_place_open_v1](../../../../src/visual_grasping/config/benchmarks/suites/pick_place_open_v1.yaml) | 沿用上行的取料箱摆放 | 无 | 8 | 开环 16 次 |
+| [preset_control_v1](../../../../src/visual_grasping/config/benchmarks/suites/preset_control_v1.yaml) | 同一组 8 次摆放任务 | 同一组 20 次摆放任务 | 28 | 预设路线三种 MPC 共 84 次 |
+| [preset_motion_v1](../../../../src/visual_grasping/config/benchmarks/suites/preset_motion_v1.yaml) | 同一组 8 次摆放任务 | 同一组 20 次摆放任务 | 28 | 三种 MPC × [静止与底座扰动](#静止与底座扰动对照)共 168 次 |
+| [gso_control](../../../../src/visual_grasping/config/benchmarks/suites/gso_control.yaml) | 无 | 同一组 20 次摆放任务 | 20 | 预设路线三种 MPC 共 60 次 |
+| [pick_place_open_v1](../../../../src/visual_grasping/config/benchmarks/suites/pick_place_open_v1.yaml) | 沿用 `paired_v1` 的取料箱摆放 | 无 | 8 | 开环 16 次 |
 | [variation_v1](../../../../src/visual_grasping/config/benchmarks/suites/variation_v1.yaml) | 4 件 × 10 种摆放 | 20 件 × 10 种摆放 | 240 | 分阶段闭环 480 次 |
 
-`paired_v1` 适合定位问题。`variation_v1` 用另一组种子，给每个目标相同的测试次数。表中最后一列是完整运行的计划次数。单独测模块时，每个用例只采集一份观测供各模块使用。
+`paired_v1` 适合定位问题。`variation_v1` 用另一组种子，给每个目标相同的测试次数。表中最后一列是沿用各版 YAML 时的计划次数。[三种闭环策略对照](#三种闭环策略对照)每个目标用例在每条抓取路线上执行三次。单独测模块时，每个用例只采集一份观测供各模块使用。
 
 ## 1. 准备与核对清单
 
@@ -121,6 +124,95 @@ bash scripts/visual_grasping/run.sh --suite pick_place_open_v1 --videos
 
 完整运行全部通过时返回 0，有未通过、不可用或回放复核错误时返回 1，参数或启动异常返回 2。独立模块测试正常完成时返回 0，漏检和无可用候选会保留在报告中。若模型服务调用出错，须先检查错误记录。
 
+### 三种闭环策略对照
+
+先完成[带纹理 CAD 的准备](#带纹理-cad-的完整抓放)，按[控制器环境](../guides/mpc.md#环境与启动)准备 MPC 依赖和 cuRobo。以下示例固定 SAM 3、FoundationPose、纹理 CAD 和预设抓法。三种策略在 8 个 PickPlace 和 20 个 GSO 用例上分别从相同摆位启动，共 84 次抓放。只比较 GSO 时使用 `--suite gso_control`。两套固定摆放均不额外施加扰动。多物体底座晃动用[静止与底座扰动对照](#静止与底座扰动对照)，目标连续平移用[桌面回归](regression.md)。历史结果见[全开进近复测](../experiments/full_open_approach.md)和[按抓法调节开口的历史对照](../experiments/approach_strategies.md)。
+
+| 策略 | 观察位到预抓取位 | 预抓取位至抓取位 |
+| --- | --- | --- |
+| `ik_interp_mpc` | 末端逆解、插值修正关节路径、OSQP 跟踪 | 沿用 IK 插值修正和关节跟踪 |
+| `mpc` | 视觉 TCP 目标、关节运动与路径进度联合优化 | 沿用纯 MPC |
+| `curobo_mpc` | cuRobo 更新剩余路径，关节 MPC 跟随 | 切换到纯 MPC |
+
+```bash
+out="results/visual_grasping/benchmarks/preset_control_$(date +%Y%m%d_%H%M%S)"
+VISUAL_GRASPING_RENDERER=hardware bash scripts/visual_grasping/run.sh \
+  --suite preset_control_v1 --prompt-fallback wrist_v1 --videos --output "$out"
+```
+
+- 预查时将 `--videos` 换成 `--plan-only`，另选输出目录。先核对 `plan.csv` 的 `case_id`、场景和策略，再核对 `plan.json` 中的配置、提示词、模型摘要和实际控制器参数。
+- `--strategy` 覆盖套件的策略列表。例如用 `--suite paired_v1 --strategy ik_interp_mpc mpc curobo_mpc` 在两条路线上各跑三组，共 168 次，需先准备在线路线的依赖。重算报告时沿用原策略顺序、提示和目录，加 `--report-only`。
+- `strategy_pairs.csv` 按场景、抓取路线、底座条件和 `case_id` 将策略两两配对。每个用例有三对。查 `first_strategy` 和 `second_strategy` 确定顺序。`lifted` 和 `success` 分别统计抓起与严格抓放，取值为 `both`、`first_only`、`second_only`、`neither` 或缺少有效评分的 `unpaired`。单策略成功率从 `attempts.csv` 按用例计，避免重复计数。
+- 每次独立采图、配准和规划。用 `seconds_approach`、`tracking.mpc_steps` 和 `tracking.mpc_interruptions` 核对进近时间、指令和中断原因。cuRobo 的建模和预热时长单列在 `tracking.curobo.startup_s`。历史三策略实验请显式传入 `--strategy staged_closed_loop hybrid_servoing full_servoing`，见[当时的配置](../guides/interactive.md#路径引导与历史配置)。
+
+#### 仅记录 SAM 2.1 校验
+
+在 `--suite` 或 `--benchmark` 中用 `--preset-tracker foundationpose` 或 `--preset-tracker m3t` 切换预设路线的跟踪器。两者都使用 FoundationPose 首帧注册。追加 `--sam2-log-only` 后，SAM 2.1 仍计算掩码和 IoU，失配只记日志，不触发暂停或重注册。省略该选项时仍启用拦截和重注册。`--preset-tracker point2pose_model` 使用自己的有效性判断，不支持此选项。
+
+每个跟踪器用独立的输出目录。用 `--report-only` 重算时保留原有的跟踪器和校验参数。比较同一跟踪器的两种校验方式见 [SAM 2.1 校验对照](../experiments/sam2_log_only.md)，固定校验方式比较两种跟踪器见 [FoundationPose 与 M3T 静止对照](../experiments/tracker_static.md)。
+
+### 静止与底座扰动对照
+
+针对单个摆位诊断时，`--benchmark` 支持 `--progress-lag-rad` 调整 IK 插值 MPC 的进度滞后阈值。对 `--condition static --route preset --strategy ik_interp_mpc` 还可以追加 `--fixed-target`，用首帧注册位姿控制，继续记录跟踪器的实时输出。详见[四个失败摆位复测](../experiments/ik_targeted.md#复现)。
+
+完整对照使用 `--suite preset_motion_v1 --condition static --strategy ik_interp_mpc`。加上 `--fixed-target` 时，套件只能包含预设抓法、静止条件和 IK 插值 MPC。该参数独立于 `--sam2-log-only`，只用于固定底座、静止目标的仿真对照。重算固定首帧组报告时仍需传入 `--fixed-target`。见[完整静止组的两种目标更新方式](../experiments/ik_static_optimized.md#复现)。
+
+只验证 IK 插值修正 MPC 的静止表现时，按[静止实验](../experiments/ik_static.md#复现)显式选择一个策略和一个条件。未指定条件时，套件还会运行底座扰动。
+
+用 [preset_motion_v1](../../../../src/visual_grasping/config/benchmarks/suites/preset_motion_v1.yaml) 评估底座晃动时还能抓起哪些物体。沿用[三种 MPC 的环境与抓取路线](#三种闭环策略对照)，固定 Gemini 305、SAM 3、FoundationPose 和预设抓法。CAD 优先用纹理网格，面包缺少 UV 坐标，沿用 STL。每个控制器都测 8 个 PickPlace 和 20 个 GSO 用例。两组共享初始摆放、目标、提示和带底座关节的仿真模型，每次重新采图和规划。
+
+两组均使用 1 ms 步长，带底座关节的模型将求解容差收紧至 `1e-14`。两组都排除机械臂底座与固定安装面之间的接触，保留夹爪、物体和环境的碰撞，见[底座接触对照](../experiments/mpc_timeouts.md#底座接触对照)。升级时按[评测准备](README.md#1-准备仿真和物体)重建场景和 ROS 包，在新目录中运行。旧版 2 ms 结果单独保留，原因见[静止闭爪复测](../experiments/gripper_contact.md)。
+
+```bash
+suite=(bash scripts/visual_grasping/run.sh --suite preset_motion_v1 --prompt-fallback wrist_v1)
+"${suite[@]}" --plan-only
+VISUAL_GRASPING_RENDERER=hardware "${suite[@]}"
+```
+
+第一条运行命令只生成计划。正式执行自动创建新的结果目录，默认共 168 次抓放。可用 `--strategy mpc` 只测纯 MPC 的 56 次。按需在命令末尾追加 `--condition`，覆盖 YAML 中的 `motion_conditions`。同一次执行需包含静止组和至少一种扰动组，才能生成组间对照表。
+
+| 条件 | 世界 Y 方向 | 绕底座 Z 轴偏航 |
+| --- | ---: | ---: |
+| `static` | 静止 | 静止 |
+| `base_translation` | ±5 mm | 静止 |
+| `base_rotation` | 静止 | ±1° |
+| `base_combined` | ±5 mm | ±1° |
+
+默认选择 `static base_combined`。若要分辨平移和偏航的影响，运行以下四组共 336 次。
+
+```bash
+VISUAL_GRASPING_RENDERER=hardware bash scripts/visual_grasping/run.sh \
+  --suite preset_motion_v1 --prompt-fallback wrist_v1 \
+  --condition static base_translation base_rotation base_combined
+```
+
+**扰动如何施加**
+
+- 观察、识别和首帧配准时底座静止。实测任一臂关节离观察位超过 0.025 rad 后，预留 80 ms 仿真时间发送命令。底座带动机械臂、腕部相机和夹爪一起运动，桌面固定，物体由物理接触驱动。
+- `base_disturbance` 的幅值使用米和度，频率默认 0.25 Hz。两个方向共用 `sin³(2πft)`，每 4 秒一周期。扰动覆盖进近、下探和闭爪，闭爪动作返回后启动 1 秒平滑衰减，可能与提起初段重叠。提前失败则从任务结束时收尾。四物体[桌面回归](regression.md#扰动条件)仍只摇摆一个周期。
+- 这组输入模拟可复现的横移与偏航，未拟合机器狗实测晃动。评测插件记录底座实测轨迹，控制器只使用原有传感器和关节反馈。物理评分使用世界坐标，跟踪和闭爪误差使用随底座运动的坐标系。
+
+**先看抓起，再看严格抓放**
+
+1. 在 `index.html` 的 Base motion 表或 `report.json` 的 `motion_pairs` 中，按控制器查看静止和扰动的抓起率、严格抓放率。两组只统计同一控制器、路线和 `case_id` 下两边均可评分的用例。下降值 `drop_pp` 为静止率减去扰动率，单位为百分点。正值表示性能下降。
+2. 在 `motion_pairs.csv` 筛选 `lift_regression=True`，得到静止抓起、扰动未抓起的用例。`strict_regression` 单独记录严格抓放退步。核对 `motion_outcome` 和 `motion_triggered`。识别或初始规划失败可能发生在扰动触发前，仍计入端到端结果，不能归因于晃动。
+3. 查看 `motion_confirmed` 和 `motion_through_closure`。已下发但轨迹不符、采样中断或闭爪未被扰动覆盖的用例标为 `motion_unconfirmed`，计入不可用。未到闭爪的任务没有闭爪覆盖结论。详细波形、起止时间和误差在单次的 `evaluation.json` 和 `reference.npz` 中。
+4. 用 `tracking_mm`、`tracking_deg` 检查相对运动跟踪误差。用 `closure_tcp_mm`、`closure_tcp_deg` 比较闭爪时实测 TCP 与按物体真值变换后的最终选定抓法，角度按该抓法的完整旋转计算。时间对齐差超过 50 ms 时留空。再对照 `replans`、`reselection_count` 和 `seconds` 查看重规划、抓法重选尝试和耗时。每轮感知和规划都有随机性，单次退步需要复测。
+
+使用预设抓法比较不同控制器时，核对每条记录的 `preset_symmetry`。目前只有 `ik_interp_mpc` 默认启用[轴对称自动判断](../guides/mpc.md#轴对称物体的跟踪修正)。如需统一跟踪处理，将 `ik_interp_mpc.auto_axial_tracking` 设为 `false`，并保持各组显式对称配置一致。`tracking_deg` 根据控制器使用的相对运动计算。要查看原始跟踪方向，可对照 `task.tracking.samples` 中的 `raw_planning_from_object` 与首帧配准。物理抓放评分规则不变。
+
+#### 无 MPC 对照
+
+按[直接轨迹控制器说明](../guides/mpc.md#不使用-mpc-的对照)准备依赖后，在相同的 28 个用例上分别运行两种控制策略、两种底座条件，共 112 次。两条路线每次都重新拍摄、识别和配准。默认套件仍保留三种 MPC 策略。
+
+```bash
+VISUAL_GRASPING_RENDERER=hardware bash scripts/visual_grasping/run.sh \
+  --suite preset_motion_v1 --prompt-fallback wrist_v1 \
+  --strategy ik_interp curobo
+```
+
+查看 `attempts.csv` 的抓起、抓放和失败原因，按 `strategy_pairs.csv` 对比同一摆位的两条路线，按 `motion_pairs.csv` 比较同一策略有无扰动的变化。不可用项从对应配对中排除。[实测结果](../experiments/direct_motion.md)单独列出不可用项。
+
 ### 带纹理 CAD 的完整抓放
 
 先完成[纹理资源和抓法库准备](README.md#选择-foundationpose-配准模型)，重新构建 `visual_grasping` 并启动 SAM 3。此套件沿用 `paired_v1.json` 的摆放和种子，只运行预设路线。配置文件中的 `cad: texture` 对应单独运行评测时的 `--route preset --cad texture`。省略 `cad` 时沿用 STL。
@@ -135,7 +227,7 @@ bash scripts/visual_grasping/run.sh --suite preset_texture_v1 --videos
 
 ### 区分文字定位和掩码分割
 
-按上节准备网格、抓法库、ROS 包与 SAM 3 服务。在当前的两个 30° 场景下执行 28 次抓放。套件完成后，即使严格评分有失败，也可使用保留下来的首帧做离线对照。每次指定新的输出目录。
+按上节准备网格、抓法库、ROS 包与 SAM 3 服务。在 PickPlace 和 [GSO 桌面](../../../scenes/visual_grasping/nova5_tabletop.md#扫描物体评测)执行 28 次抓放。套件完成后，即使严格评分有失败，也可使用保留下来的首帧做离线对照。每次指定新的输出目录。
 
 ```bash
 base=results/visual_grasping/benchmarks
@@ -172,6 +264,8 @@ base=results/visual_grasping/benchmarks
 | `attempts.csv` | 每个计划任务一行，缺失结果也保留。`unavailable` 单列，不进入物理成功率分母 |
 | `planning.csv` | 有[分段规划记录](../guides/ros.md#查看规划失败)时生成。用 `job` 和 `case_id` 匹配抓取任务，用 `order` 查请求顺序。每行表示一次规划或开口检查失败，`success` 只表示该段是否通过，不能用行数统计抓取成功率 |
 | `pairs.csv` | 同一场景、策略和 `case_id` 下，记录两条路线均成功、仅一条成功、均失败或未配对 |
+| `motion_pairs.csv` | 同一批次有静止和扰动组时，按用例列出两边抓起、严格抓放、失败环节和闭爪误差 |
+| `strategy_pairs.csv` | 运行多种闭环策略时，按抓取路线和用例对照抓起、严格抓放和失败阶段 |
 | `evaluation.json`、`result.json`、`task.log` | 单次物理评分、任务阶段及控制器返回的详细原因 |
 | `selection.npz`、`selection.png`、`reference.npz` | 实际首帧、预测掩码及可视化、关节和物体位姿采样 |
 | `replay.mp4` | 用实测关节角与物体位姿重渲染的失败回放，左侧全景、右侧腕部画面。会跳过部分静止等待，最多 120 帧，不用于测量耗时 |
@@ -189,7 +283,7 @@ bash scripts/visual_grasping/run.sh --suite paired_v1 --report-only --videos --o
 
 [套件目录](../../../../src/visual_grasping/config/benchmarks/suites/)中的 YAML 选择路线、控制策略、相机、种子和次数。JSON 固定每个布局的 `[x_m, y_m, yaw_deg]`。初次抽样只按摆放边界和物体间距筛选，保留遮挡、识别失败和不可达用例。重复执行共用复位参数，模型推理与规划仍会波动。
 
-- 只改路线或策略时，新建 YAML 并复用原 JSON。例如开环对照复用了闭环的 PickPlace 子集。可用 `strategies: [open_loop, staged_closed_loop, visual_servoing]` 依次比较三种策略。
+- 只改路线或策略时，新建 YAML 并复用原 JSON。例如开环对照复用了闭环的 PickPlace 子集。可用 `strategies: [ik_interp_mpc, mpc, curobo_mpc]` 依次比较三种策略。
 - 改动目标提示、资产或摆放协议时，新建 YAML 并将 `fixtures` 改为新文件名。先运行 `bash scripts/visual_grasping/run.sh --suite my_suite --freeze` 生成一次，随后用 `--plan-only` 核对清单。将 `my_suite` 换成 YAML 文件名去掉扩展名。生成器拒绝覆盖已有 JSON。
 
 ## 6. FoundationPose 纹理对照

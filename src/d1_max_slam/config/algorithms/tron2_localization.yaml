@@ -1,0 +1,54 @@
+# LimX v1.1.0 FAST_LIO_LOCALIZATION2. Use the same IMU <- LiDAR transform
+# as mapping. Relative to this file, selected by /fast_lio_<sensor>.
+sensor_config: fast_lio.yaml
+lio:
+  feature_extract_enable: false
+  # Keep the stride coprime to 96 Airy channels to sample every ring.
+  point_filter_num: 5
+  max_iteration: 3
+  filter_size_corner: 0.5
+  filter_size_surf: 0.4
+  filter_size_map: 0.4
+  cube_side_length: 1000.0
+  runtime_pos_log_enable: false
+  common:
+    # The experiment supplies the sensor topics.
+    time_sync_en: false
+    time_offset_lidar_to_imu: 0.0
+  preprocess:
+    lidar_type: 5  # RoboSense XYZIRT with absolute timestamps in seconds.
+    scan_line: 96
+    scan_rate: 10
+    blind: 0.5
+    max_range: 100.0
+  mapping:
+    acc_cov: 0.1
+    gyr_cov: 0.1
+    b_acc_cov: 0.0001
+    b_gyr_cov: 0.0001
+    gravity_align_world: true
+    fov_degree: 360.0
+    det_range: 100.0
+  publish:
+    effect_map_en: false
+    map_en: false
+    scan_publish_en: true  # Required by the upstream ICP node.
+    dense_publish_en: false
+    scan_bodyframe_pub_en: false
+  pcd_save:
+    pcd_save_en: false
+
+# Upstream two-stage Open3D ICP. Voxel edges in meters, rates in Hz.
+icp:
+  map_voxel_size: 0.4
+  scan_voxel_size: 0.1
+  freq_localization: 0.5
+  freq_global_map: 0.25  # The upstream global map timer is disabled.
+  localization_threshold: 0.8  # Accept only fitness strictly above this value.
+  fov: 6.28319  # Radians.
+  fov_far: 300  # Meters, integer parameter.
+
+# Gate public map outputs if local odometry or accepted ICP updates stop.
+watchdog:
+  odom_timeout_s: 1.0
+  correction_timeout_s: 6.0

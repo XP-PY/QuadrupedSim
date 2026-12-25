@@ -1,5 +1,7 @@
 """Supervise Dobot SDK tool commands or optional MoveIt joint targets."""
 
+from dataclasses import replace
+import json
 import math
 from pathlib import Path
 import signal
@@ -24,12 +26,16 @@ from .dashboard import BACKEND_LABELS, PERIODS, Dashboard, Rejected
 from .feedback import quaternion, read_feedback
 from .feedback_node import FeedbackNode
 from .guard import (
-    ArmModel, FEEDBACK_TIMEOUT, Interlock, MAX_ANGULAR, MAX_HOLD, MAX_LINEAR, SERVO_TIMEOUT,
-    SERVO_INPUT_TIMEOUT, START_PERCENT, STILL_SPEED, MotionStop, StopCheck, TeachExit, check_step, target_positions,
+    ArmModel, FEEDBACK_TIMEOUT, Interlock, MAX_ANGULAR, MAX_LINEAR, SERVO_TIMEOUT,
+    SERVO_INPUT_TIMEOUT, START_PERCENT, STILL_SPEED, MotionStop, StopCheck, TeachExit, check_positions, joint_limit, target_positions,
 )
-from .mapping import B, ENABLE, EXIT, REQUEST, GamepadActions, Teleop, ZERO, valid_sample
+from .gripper import GripperSession
+from .linked_gripper import LinkedGripper
+from .recording import Recorder
+from .mapping import B, ENABLE, EXIT, LB, MENU, RB, REQUEST, VIEW, GamepadActions, Teleop, ZERO, valid_sample
 from .singularity import flange_condition
 from .speed import SpeedControl
+from .payload import bare_arm_conflict, load_payload, session_profile
 
 PREFIX = "/nova5_hardware"
 STATUS_TIMEOUT = 0.15
@@ -52,14 +58,24 @@ class Polled(CallbackGroup):
 class Hardware(FeedbackNode):
     """Use a dedicated feedback socket as the authoritative state for every command."""
 
+    recorder = None
+    gripper = None
+    payload = None
+
     def __init__(self, mode, scene, config, start_limit, backend="servop"):
         """Start disarmed, with no command socket and no initial joint target."""
         super().__init__()
         self.session_mode, self.backend = mode, backend
         self.live = mode == "live"
+        port = self.declare_parameter("gripper_port", "").value
+        profile = session_profile(self.declare_parameter("payload_file", "").value,
+                                  linked=bool(port), live=self.live)
+        self.payload = load_payload(profile, self.live)
+        if self.payload:
+            self.get_logger().info(f"Selected payload from {profile} (kg, mm): {self.payload}. Live: {self.live}")
         self.period = PERIODS[backend]
         self.cartesian = backend == "servop"
-        self.continuous_servop = self.declare_parameter("continuous_servop", False).value
+        self.continuous_servop = self.declare_parameter("continuous_servop", self.cartesian).value
         if self.continuous_servop and not self.cartesian:
             raise ValueError("Continuous ServoP requires the ServoP backend.")
         self.get_logger().info(f"Hardware mode: {mode}, command interface: {BACKEND_LABELS[backend]}.")
@@ -71,6 +87,17 @@ class Hardware(FeedbackNode):
             raise ValueError("Expected a positive, finite Servo start limit.")
         self.start_limit = start_limit
         settings = yaml.safe_load(Path(config).read_text(encoding="utf-8"))
+        if port:
+            direction = self.declare_parameter("gripper_open", "observe").value
+            speed = self.declare_parameter("gripper_speed", 10).value
+            if self.live and direction == "observe":
+                self.get_logger().warning("Gripper is read-only. LT/RT cannot move the gripper.")
+            self.gripper = LinkedGripper(GripperSession(
+                settings.copy(), port, direction if self.live else "observe", speed=speed))
+            self.gripper_status = self.create_publisher(String, PREFIX + "/gripper", 1)
+            self.grip_sample = None
+            if self.live and self.cartesian and direction in ("min", "max") and self.gripper.session.mode == "hold":
+                self.recorder = Recorder(self.model.limits, self.get_logger())
         settings.update(linear_speed_m_s=MAX_LINEAR, angular_speed_rad_s=MAX_ANGULAR,
                         linear_accel_m_s2=0.04, angular_accel_rad_s2=math.radians(12),
                         input_timeout_s=0.10)
@@ -102,12 +129,12 @@ class Hardware(FeedbackNode):
         self.next_stream = -math.inf
         self.next_graph_check = -math.inf
         self.arm_deadline = None
-        self.motion_start = self.last_target_frame = None
+        self.last_target_frame = None
         self.last_report = self.previous_time = -math.inf
         self.last_candidate_time = -math.inf
         self.label = ""
         self.previous = self.candidate = self.since = None
-        self.previous_pose = None
+        self.previous_pose = self.pending_point = None
         self.twist_topic = PREFIX + "/tool_twist" if self.cartesian else "/servo_node/delta_twist_cmds"
         self.twist = self.create_publisher(TwistStamped, self.twist_topic, 1)
         self.display = self.create_publisher(String, PREFIX + "/state", 1)
@@ -139,6 +166,8 @@ class Hardware(FeedbackNode):
                     if now - last >= FEEDBACK_TIMEOUT:
                         epoch += 1
                     last = now
+                    if self.payload:
+                        frame = replace(frame, expected_payload=self.payload)
                     self.sample = (epoch, now, frame)
             except (OSError, ValueError) as error:
                 self.sample = None
@@ -151,30 +180,71 @@ class Hardware(FeedbackNode):
         now = time.monotonic()
         age = message_age(msg)
         fresh = 0 <= age < self.pad.settings["input_timeout_s"]
-        if self.exit_actions.receive(msg.axes, msg.buttons, now-age, fresh) == EXIT:
+        buttons = msg.buttons
+        rec = self.recorder
+        teaching = self.teach_exit is not None
+        if rec and self.dashboard and self.dashboard.owned and not (teaching and self.teach_exit.interrupted):
+            valid = fresh and valid_sample(msg.axes, buttons)
+            if not (rec.play or rec.action == "play"):
+                if valid and now-age >= max(self.resume_after, self.stopped_at):
+                    rec.buttons(msg.axes, buttons, teaching or self._can_switch_frame(now), teaching=teaching)
+                    if (self.since is None and (buttons[MENU] or buttons[VIEW])
+                            and sum(buttons) == buttons[MENU] + buttons[VIEW] + buttons[RB]):
+                        buttons = list(buttons)
+                        buttons[MENU] = buttons[VIEW] = 0
+                elif not valid:
+                    rec.cancel()
+            if rec.play or rec.action == "play":
+                if (not valid or not buttons[RB]
+                        or max(map(abs, msg.axes[4:])) > self.pad.settings["deadzone"]):
+                    self._halt("replay cancelled")
+                    rec.cancel()
+                    self.pad.invalidate()
+                # Reserve the command stream for replay and preserve manual disable.
+                if valid:
+                    buttons = [value if i in (RB, B) else 0 for i, value in enumerate(buttons)]
+        if self.gripper:
+            previous = self.grip_sample
+            self.grip_sample = None
+            if (fresh and valid_sample(msg.axes, buttons)
+                    and not any(buttons[i] for i in range(len(buttons))
+                                if i not in (LB, RB, 11, 12, 13, 14))):
+                self.grip_sample = (now-age, bool(buttons[LB]), *map(abs, msg.axes[4:]))
+            if not self.grip_sample or (previous and self.grip_sample[0] <= previous[0]):
+                self.gripper.inhibit()
+                self.grip_sample = None
+            elif not buttons[LB] and (self.pad.enabled or (teaching and previous and previous[1])):
+                # Forward even a one-frame release before a new LB press can overwrite it.
+                if not teaching or (not self.teach_exit.interrupted and not self.failure):
+                    self.gripper.submit(*self.grip_sample)
+        if self.exit_actions.receive(msg.axes, buttons, now-age, fresh) == EXIT:
             self.stopping = True
             return
         available = fresh and now-age >= max(self.resume_after, self.stopped_at)
         if self.teach_exit is not None:
-            self.teach_exit.receive(msg.axes, msg.buttons, now-age, available)
+            if available and valid_sample(msg.axes, buttons):
+                self.last_input = now-age
+            self.teach_exit.receive(msg.axes, buttons, now-age, available)
             return
-        # During a centered stop, observe even a queued LB release. The pad
-        # still requires a neutral sample stamped after stop confirmation.
-        tracking_lb = self.pad.center_after is not None and fresh and now-age >= self.resume_after
-        self.pad.receive(msg.axes, msg.buttons, now-age, available or tracking_lb, adjustable=self.speed.idle,
+        # Track LB independently of stick position, including while Stop is pending.
+        self.pad.receive(msg.axes, buttons, now-age, fresh and now-age >= self.resume_after,
+                         adjustable=self.speed.idle,
                          switchable=available and self._can_switch_frame(now))
         if self.pad.received is not None:
             self.last_input = self.pad.received
         during_enable = self.arm_deadline is not None and self.enable_started <= now-age <= self.resume_after
-        if (self.dashboard and (fresh or during_enable) and valid_sample(msg.axes, msg.buttons)
-                and msg.buttons[B]):
+        if (self.dashboard and (fresh or during_enable) and valid_sample(msg.axes, buttons)
+                and buttons[B]):
             self.disable_requested = True
         if self.live:
-            allow_shortcut = not self.pad.paused or self.recovery is not None
-            self.actions.receive(msg.axes, msg.buttons, now-age, available and allow_shortcut)
+            self.actions.receive(msg.axes, buttons, now-age, available)
         # A standalone Menu hold only resets the simulator.
         self.pad.reset_requested = False
         self.pad.menu_since = None
+        if self.recorder and self.recorder.play:
+            if self.pad.received is None or not self.recorder.rb_held:
+                self._halt("replay released")
+            return
         if not self.pad.enabled or (not any(self.pad.direction) and not self._can_hold_pose()):
             self._halt()
 
@@ -192,7 +262,8 @@ class Hardware(FeedbackNode):
     def _can_hold_pose(self):
         """Keep only a previously accepted ServoP target within an uninterrupted LB hold."""
         return (self.continuous_servop and self.pad.enabled and self.since is not None
-                and self.previous_pose is not None and self.stop_check is None)
+                and (self.previous_pose is not None or self.pending_point is not None)
+                and self.stop_check is None)
 
     def _poll_servo(self):
         """Inspect the DDS write time because Humble Servo stamps immediate points zero."""
@@ -240,35 +311,65 @@ class Hardware(FeedbackNode):
         msg.twist.angular.x, msg.twist.angular.y, msg.twist.angular.z = values[3:]
         self.twist.publish(msg)
 
+    def _sync_gripper(self, label, now):
+        """Pass only fresh Xbox input accepted by the active owned arm session."""
+        sample = self.grip_sample
+        teaching = label == "TEACH GRIP" and self.teach_exit is not None
+        manual = self.teach_exit is None and label in ("READY", "ENABLED", "HOLD POSE", "SLOW")
+        if (not self.live or not self.dashboard or not self.dashboard.owned
+                or self.stopping or self.disable_requested or self.failure
+                or self.arm_deadline or self.stop_check or not (teaching or manual)
+                or not sample or not 0 <= now-sample[0] < self.pad.settings["input_timeout_s"]
+                or (manual and (self.pad.received != sample[0] or sample[1] != self.pad.enabled))
+                or (teaching and self.last_input != sample[0])):
+            self.gripper.inhibit()
+            return
+        self.gripper.submit(*sample)
+
     def _show(self, label):
         """Keep the hardware window informed even when output is inhibited."""
         now = time.monotonic()
+        if self.gripper:
+            if self.recorder and self.recorder.play:
+                self.gripper.submit(self.last_input, True, 0., 0., self.recorder.play.target)
+            else:
+                self._sync_gripper(label, now)
+        if self.recorder and self.recorder.data:
+            if label == "TEACH GRIP":
+                label = "TEACH RECORDING"
+            elif label in ("READY", "ENABLED", "HOLD POSE", "SLOW"):
+                label = "RECORDING"
         if self.label != label or now - self.last_report >= 0.10:
             if self.label != label:
                 self.get_logger().info(label)
             self.display.publish(String(data=label))
             self.speed.report(label)
+            if self.gripper:
+                self.gripper_status.publish(String(data=json.dumps(self.gripper.status())))
             self.label, self.last_report = label, now
 
     def _halt(self, reason="input released"):
-        """End a stream once, preserving continuous LB only on normal centering."""
+        """End a stream once and monitor the controller independently of LB."""
+        if self.recorder and self.recorder.play:
+            self.recorder.cancel()
+            self.gripper.inhibit()
+            self.pad.invalidate()
         if self.since is not None:
             self.since = self.candidate = self.previous = None
-            self.previous_pose = None
+            self.previous_pose = self.pending_point = None
             self.last_target_frame = None
             try:
                 self._send_twist()
             finally:
                 # Humble Servo can repeat its last joint target for a fresh zero
                 # twist. Let it expire and allow one calculation cycle to drain.
-                self.next_stream = time.monotonic() + self.period + (0. if self.cartesian else SERVO_INPUT_TIMEOUT)
+                self.next_stream = time.monotonic() + (0. if self.cartesian else self.period + SERVO_INPUT_TIMEOUT)
                 if self.pad.enabled and not any(self.pad.direction):
                     reason = "direction centered"
-                    self.pad.center_after = self.next_stream
                 if self.dashboard and self.dashboard.moving:
-                    if self.pad.center_after is not None:
-                        self.pad.center_after = math.inf
-                    self.stop_check = StopCheck(time.monotonic())
+                    self.stop_check = StopCheck(
+                        time.monotonic(), normal_release=self.cartesian and reason in (
+                            "input released", "direction centered") and self.pad.received is not None)
                     self.stop_flags = None
                     self.dashboard.stop()
                     self.get_logger().info(f"Stop sent ({reason}).")
@@ -288,20 +389,23 @@ class Hardware(FeedbackNode):
         if not self.stop_check.complete(now, received, frame, acknowledged):
             self._show("STOPPING")
             return
+        normal_release = self.stop_check.normal_release
         self.stop_check = None
         self.stopped_at = now
-        if (self.pad.center_after is not None and self.pad.received is not None
-                and now-self.pad.received < self.pad.settings["input_timeout_s"]):
-            self.pad.center_after = max(now, self.next_stream)
-        else:
+        if (not normal_release or self.pad.received is None
+                or now-self.pad.received >= self.pad.settings["input_timeout_s"]):
             self.pad.invalidate()
         self.pad.last_tick = None
         self.actions.reset()
-        self._show("CENTER STICKS" if self.pad.center_after is not None else "RELEASE LB")
+        self._show("STOPPING" if self.pad.enabled or self.pad.ready else "RELEASE LB")
         self.get_logger().info(f"Stop confirmed with idle feedback after {elapsed:.3f} s.")
 
     def _release(self):
         """Attempt to stop and disable only our session, reporting ambiguous outcomes."""
+        if self.recorder:
+            self.recorder.cancel()
+        if self.gripper:
+            self.gripper.inhibit()
         self._end_recovery()
         self.pad.invalidate()
         self.actions.reset()
@@ -401,7 +505,7 @@ class Hardware(FeedbackNode):
                 or not 0 <= now-sample[1] < FEEDBACK_TIMEOUT):
             raise Interlock("FEEDBACK GAP")
         latest = sample[2]
-        if self.recovery.button_estop and (latest.enabled or not latest.safety_stops_released):
+        if frame.error and (not latest.safety_stops_released or (latest.enabled and self.recovery.requires_disabled)):
             raise Interlock("CHECK SAFETY")
         if (not stationary(latest) or latest.mode != frame.mode or latest.error != frame.error
                 or latest.enabled != frame.enabled):
@@ -451,7 +555,7 @@ class Hardware(FeedbackNode):
             # Recheck all interlocks after the potentially blocking connection.
             self.dashboard = Dashboard(self.address)
             return True
-        if self.stopping or time.monotonic()-now > 0.010:
+        if self.stopping or time.monotonic()-self.pad.received > 0.10:
             raise Interlock("TIMING FAULT")
         action = self.actions.hold
         self.actions.reset()
@@ -462,7 +566,10 @@ class Hardware(FeedbackNode):
             self._show("TCP ACCEPTED")
         else:
             self.enable_started = time.monotonic()
-            self.dashboard.enable()
+            if self.payload:
+                self.dashboard.enable(self.payload)
+            else:
+                self.dashboard.enable()
             # Enable acknowledgements can take seconds. Require all new samples.
             self.resume_after = time.monotonic()
             self.resume_stamp = time.time_ns()
@@ -474,22 +581,23 @@ class Hardware(FeedbackNode):
         """Accept each candidate once, only inside a continuous deadman interval."""
         if self.since is None:
             if frame.mode not in (4, 5) or max(map(abs, frame.velocity)) > 0.01:
-                raise Interlock("NOT STATIONARY")
+                raise MotionStop("NOT STATIONARY")
             if self.live:
                 self.get_logger().info(
-                    f"Motion input started, speed={self.pad.speed_percent}%, RB precision={self.pad.precision}.")
+                    f"Motion input started, speed={self.pad.speed_percent}%.")
             self.since = time.time_ns()
-            self.motion_start = now
             self.previous_time = self.last_candidate_time = now
             self.next_twist = now
         if now-self.last_candidate_time > SERVO_TIMEOUT:
-            raise Interlock("SERVO TIMEOUT")
-        if now - self.motion_start >= MAX_HOLD:
-            self.pad.invalidate()
-            self._halt("continuous input limit")
-            self._show("RELEASE LB")
-            return
+            if self.cartesian and self.live and self.pending_point is not None:
+                raise MotionStop("SERVO TIMEOUT", detail="Waiting for ServoP acknowledgement.")
+            raise MotionStop("SERVO TIMEOUT")
         if self.cartesian:
+            if self.live and self.pending_point is not None:
+                if self.dashboard.poll_pose():
+                    self._accepted(*self.pending_point)
+                    self.pending_point = None
+                return
             self._tool_motion(now, frame, values)
             return
         if now >= self.next_twist:
@@ -524,32 +632,45 @@ class Hardware(FeedbackNode):
             frame, values, self.previous_pose, self.pad.speed_percent, self.pad.speed_scale,
             reference=self.pad.reference, hold=not any(values) and self._can_hold_pose())
         self.limited = any(abs(a-b) > 1e-10 for a, b in zip(values, bounded))
-        self.last_candidate_time = now
         self._dispatch(now, frame, predicted, pose, bounded)
 
     def _dispatch(self, now, frame, goal, pose=None, bounded=None):
         """Transmit once in live mode and report accepted targets or preview results."""
         dispatch = time.monotonic()
-        if self.stopping or self.failure or dispatch-now > 0.010:
+        if self.stopping or self.failure:
             raise Interlock("TIMING FAULT")
+        # A point computed for a previous servo period must not be sent late.
+        if not self.cartesian and dispatch-now >= self.period:
+            raise MotionStop("TIMING FAULT")
         if self.live:
             sample = self.sample
             if not sample or sample[0] != self.epoch or dispatch-sample[1] >= FEEDBACK_TIMEOUT:
                 raise Interlock("FEEDBACK GAP")
             latest = sample[2]
             if (not latest.enabled or latest.mode not in (5, 7) or latest.error or latest.collision
-                    or latest.paused or not latest.unloaded or latest.tcp is None):
+                    or latest.paused or bare_arm_conflict(latest) or latest.tcp is None):
                 raise Interlock("CHECK ROBOT")
             if latest is not frame:
-                check_step(latest.position, latest.position, self.model.limits)
+                check_positions(goal, self.model.limits, measured=latest.position)
             if self.disable_requested:
                 raise Interlock("DISABLE REQUEST")
             if not self.pad.enabled or dispatch-self.last_input >= self.pad.settings["input_timeout_s"]:
                 raise MotionStop("NO GAMEPAD")
+        if self.cartesian and dispatch-now >= self.period:
+            # Keep the last acknowledgement and watchdog timestamp unchanged.
+            self.last_target_frame = frame.device_ms
+            return
+        if self.live:
             if self.cartesian:
                 self.dashboard.move_pose(pose)
-            else:
-                self.dashboard.move(goal)
+                self.last_candidate_time = dispatch
+                self.pending_point = (now, frame, goal, pose, bounded)
+                return
+            self.dashboard.move(goal)
+        self._accepted(now, frame, goal, pose, bounded)
+
+    def _accepted(self, now, frame, goal, pose, bounded):
+        """Publish the accepted target and retain its observation for continuous control."""
         msg = JointState()
         if self.cartesian:
             # Match the exact observation used for this action, including in
@@ -573,12 +694,49 @@ class Hardware(FeedbackNode):
         # network delays must not bunch successive points at the controller.
         self.previous, self.previous_time = goal, time.monotonic() if self.cartesian else now
         self.last_target_frame = frame.device_ms
+        if self.cartesian:
+            self.last_candidate_time = self.previous_time
+
+    def _replay(self, now, frame):
+        """Drive one measured joint sequence on the already owned command channel."""
+        play = self.recorder.play
+        if not self.recorder.rb_held or self.pad.received is None or self.stopping or self.disable_requested:
+            raise MotionStop("REPLAY CANCELLED")
+        if self.since is None:
+            self.since = time.time_ns()
+        goal = play.step(now, self.gripper.status())
+        if play.done:
+            self.recorder.play = None
+            self.gripper.inhibit()
+            self.pad.invalidate()
+            self._halt("replay complete")
+            self._show("REPLAY COMPLETE")
+            return
+        if goal is not None:
+            check_positions(goal, self.model.limits)
+            self.model.pose(goal)
+            sample = self.sample
+            stamp = time.monotonic()
+            if not sample or sample[0] != self.epoch or stamp-sample[1] >= FEEDBACK_TIMEOUT:
+                raise Interlock("FEEDBACK GAP")
+            latest = sample[2]
+            self.model.measure(latest, compare_tcp=False)
+            if not latest.enabled or latest.mode not in (5, 7):
+                raise Interlock("CHECK ROBOT")
+            if self.stopping or stamp-self.last_input >= self.pad.settings["input_timeout_s"]:
+                raise MotionStop("NO GAMEPAD")
+            self.dashboard.move(goal)
+        self._show(play.phase)
 
     def _interrupt_teach(self):
         """Keep only manual disable authority on the original idle command socket."""
         if not self.teach_exit.interrupted:
             self.get_logger().warning("Feedback gap during backdrive. Only manual disable can be recovered.")
         self.failure = self.failure or "FEEDBACK GAP"
+        if self.recorder:
+            self.recorder.cancel()
+        if self.gripper:
+            self.gripper.inhibit()
         self.teach_exit.feedback_gap()
         self.pad.invalidate()
         self.actions.reset()
@@ -586,16 +744,11 @@ class Hardware(FeedbackNode):
         self.status_time = -math.inf
 
     def _teach(self, now, received, frame):
-        """Isolate backdrive from all commands except a fresh, stationary B press."""
-        if frame.mode == 4 and not frame.enabled:
-            self._release()
-            self._show("RELEASE LB")
-            return
-        if frame.mode not in (5, 6) or frame.error or frame.collision:
-            raise Interlock("CHECK ROBOT")
+        """Keep arm commands isolated while sampling backdrive and controlling the linked tool."""
         if not self.dashboard.idle_channel():
             raise Interlock("COMMAND LOST")
-        if self.teach_exit.pressed is not None:
+        healthy = self.cartesian and not self.teach_exit.interrupted and not self.failure
+        if healthy or self.teach_exit.pressed is not None:
             self._check_sources(now)
             # Button processing and graph inspection can span another frame.
             # Never carry the request across a gap or back into manual mode.
@@ -606,7 +759,38 @@ class Hardware(FeedbackNode):
                 self._show("NO FEEDBACK")
                 return
             _, received, frame = sample
+        if frame.mode == 4 and not frame.enabled:
+            self._release()
+            self._show("RELEASE LB")
+            return
+        if frame.mode not in (5, 6) or frame.error or frame.collision:
+            raise Interlock("CHECK ROBOT")
         state = self.teach_exit.update(frame, received, now)
+        if healthy and self.recorder:
+            if (not frame.enabled or frame.paused or state == "DISABLE REQUEST"
+                    or now-self.last_input >= self.pad.settings["input_timeout_s"]):
+                self.recorder.cancel()
+            else:
+                self.recorder.update(now, frame, self.gripper.status(), joint_limit(self.pad.speed_percent),
+                                     state == "BACKDRIVE")
+                if state == "BACKDRIVE":
+                    state = "TEACH GRIP"
+        if healthy and state == "B TO DISABLE":
+            # TeachExit accepts a release only after the stationary interval.
+            if (self.teach_exit.released and self.last_input == self.teach_exit.last_input
+                    and 0 <= now-self.last_input < self.pad.settings["input_timeout_s"]):
+                self.model.measure(frame, compare_tcp=False)
+                self.teach_exit = None
+                self.previous = self.previous_pose = self.pending_point = self.last_target_frame = None
+                self.pad.invalidate()
+                self.pad.last_tick = None
+                self.pad.ready = True
+                self.pad.received = self.last_input
+                self.resume_after = now
+                self.actions.reset()
+                state = "READY"
+            else:
+                state = "WAIT STILL"
         if state == "DISABLE REQUEST":
             self.model.measure(frame, stopping=True, percent=self.pad.speed_percent, compare_tcp=not self.cartesian)
             if self.stopping or time.monotonic()-received >= FEEDBACK_TIMEOUT:
@@ -623,9 +807,15 @@ class Hardware(FeedbackNode):
         try:
             self._control_tick()
         except MotionStop as stop:
+            if self.recorder:
+                if self.recorder.play:
+                    self.gripper.inhibit()
+                self.recorder.cancel()
             self.pad.invalidate()
             self.actions.reset()
             reason = str(stop)
+            if stop.detail:
+                self.get_logger().warning(f"Motion stopped: {reason} {stop.detail}")
             self.stop_hint = "" if reason == "NO GAMEPAD" else reason
             self._halt(reason)
             self._show(reason)
@@ -644,13 +834,19 @@ class Hardware(FeedbackNode):
         if (self.teach_exit is None and frame.mode == 6 and self.dashboard and self.dashboard.owned
                 and self.since is None and not self.dashboard.moving and self.stop_check is None
                 and self.arm_deadline is None):
-            # Keep only the existing session's ability to disable. Never resume
-            # teleoperation merely because the physical teach button was released.
+            # Carry measured recording through the mode change, never a playback request.
+            if self.recorder:
+                if self.recorder.play or self.recorder.action == "play":
+                    self.recorder.cancel()
+                self.recorder.rb_held = False
+            if self.gripper:
+                self.gripper.inhibit()
+                self.grip_sample = None
             self.teach_exit = TeachExit(self.pad.settings["deadzone"])
             self.disable_requested = False
             self.pad.invalidate()
             self.actions.reset()
-            self.get_logger().info("Backdrive detected. Teleoperation inhibited.")
+            self.get_logger().info("Backdrive detected. Arm commands inhibited.")
         if self.disable_requested:
             self.disable_requested = False
             self._release()
@@ -727,6 +923,10 @@ class Hardware(FeedbackNode):
             self._check_sources(now)
             if not frame.enabled or (frame.mode not in (5, 7) and not (stopping and frame.mode == 10)):
                 raise Interlock("MODE CHANGED")
+            if self.recorder and not self.recorder.play and not (
+                    self.stop_check and self.recorder.action == "play"):
+                self.recorder.update(now, frame, self.gripper.status(),
+                                     joint_limit(self.pad.speed_percent), self._can_switch_frame(now))
             if self.stop_check is not None:
                 self._check_stop(received, frame)
                 return
@@ -736,14 +936,12 @@ class Hardware(FeedbackNode):
         # input. Reconnecting never resumes a held command.
         if owned and now-self.last_input >= self.pad.settings["input_timeout_s"]:
             raise MotionStop("NO GAMEPAD")
-        if owned and self.last_input < self.stopped_at and self.pad.center_after is None:
-            self._show("RELEASE LB")
+        if now < self.next_stream or (owned and self.last_input < self.stopped_at):
+            self._show("STOPPING")
             return
-        if not self.cartesian and self.status == 5:
-            raise MotionStop("JOINT LIMIT")
-        inhibit = "RELEASE LB" if now < self.next_stream and self.pad.center_after is None else ""
+        inhibit = ""
         if (not self.cartesian and self.since is None and (owned or not self.live)
-                and not self.pad.paused and frame.mode in (4, 5)
+                and frame.mode in (4, 5)
                 and max(map(abs, frame.velocity)) <= 0.01
                 and flange_condition(self.model.model, self.model.data) >= self.start_limit):
             inhibit = "ADJUST POSE"
@@ -761,8 +959,13 @@ class Hardware(FeedbackNode):
                 state = "RELEASE LB"
             self._show(state)
             return
+        if self.recorder and self.recorder.play:
+            self._replay(now, frame)
+            return
         holding = not any(values) and self._can_hold_pose()
         if any(values) or holding:
+            if not self.cartesian and self.status == 5:
+                raise MotionStop("JOINT LIMIT")
             self._motion(now, frame, values)
             if self.since is None:
                 return
@@ -771,7 +974,7 @@ class Hardware(FeedbackNode):
             # new candidates. Only the transition out of motion needs a zero.
             self._halt()
         if not self.live:
-            state = {"ENABLED": "CHECKING", "PRECISION": "CHECKING FINE"}.get(state, state)
+            state = {"ENABLED": "CHECKING"}.get(state, state)
             if self.previous is not None:
                 state = "TARGET CHECKED"
         if holding:
@@ -783,6 +986,8 @@ class Hardware(FeedbackNode):
     def run(self):
         """End a faulted session and require fresh manual input after verified disable."""
         Thread(target=self._reader, daemon=True).start()
+        if self.gripper:
+            self.gripper.start()
         try:
             deadline = time.monotonic()
             while rclpy.ok() and not self.stopping:
@@ -806,7 +1011,11 @@ class Hardware(FeedbackNode):
                     self._release()
                     self._show(self.failure)
         finally:
-            self._release()
+            try:
+                self._release()
+            finally:
+                if self.gripper:
+                    self.gripper.close()
 
 
 def main():

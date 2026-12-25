@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Compare the configured grasp routes on static targets and one 20 mm Y step."""
+"""Compare grasp controllers on static, smoothly moving and base-disturbed trials."""
 
 import argparse
+from copy import copy
 from contextlib import contextmanager
 import csv
 from datetime import datetime
@@ -18,15 +19,17 @@ from controller_manager_msgs.srv import ListControllers
 
 from evaluate import Evaluation, read_cases
 from visual_grasping.configuration import (
-    CAMERA_MODELS, STRATEGIES, load_interactive, resolve_camera_model, session_settings,
+    CAMERA_MODELS, MPC_STRATEGIES, SERVO_STRATEGIES, STRATEGIES, canonical_strategy,
+    load_interactive, resolve_camera_model, session_settings,
 )
+from visual_grasping.evaluation.motion import BASE_PROFILES, CONDITIONS, write_report
 from visual_grasping.interactive.inference import pending_service
 from visual_grasping.planning_execution.ros_calls import service
 from visual_grasping.tool_geometry import library_directory, tool_dimensions
 
 
 @contextmanager
-def simulation(node, config, route, scene, settings, directory):
+def simulation(node, config, route, scene, settings, directory, *, motion_tests=False):
     """Wait for both motion controllers before yielding a resettable private simulation."""
     # Allow DDS discovery before checking for conflicting controllers.
     time.sleep(1.0)
@@ -35,6 +38,7 @@ def simulation(node, config, route, scene, settings, directory):
     command = [
         "ros2", "launch", "visual_grasping", "interactive.launch.py",
         f"config:={config}", "evaluation:=true",
+        f"motion_tests:={str(motion_tests).lower()}",
         f"strategy:={settings['control_strategy']}",
         f"camera_model:={settings.get('camera_model', 'auto')}",
     ]
@@ -82,7 +86,7 @@ def simulation(node, config, route, scene, settings, directory):
                     process.wait(timeout=10)
 
 
-def trials(settings, names):
+def trials(settings, names, conditions):
     """Match interactive prompts to evaluation layouts without passing truth to the task."""
     cases = read_cases(settings["cases"], names, ET.parse(settings["scene"]).getroot())
     for target in settings["targets"]:
@@ -90,7 +94,8 @@ def trials(settings, names):
         matches = [c for c in cases if c["query"] == query and c["expected"] == target["name"]]
         if len(matches) != 1:
             raise ValueError(f"Expected one evaluation case for {target['name']} and {query}.")
-        for condition, shift in (("static", None), ("shift_y20", [0.0, 0.020])):
+        for condition in conditions:
+            shift = [0., .020] if condition == "shift_y20" else None
             yield target, matches[0], condition, shift
 
 
@@ -103,10 +108,14 @@ def summarize(route, scene, name, condition, result):
     correction = None
     if "approach_error_m" in task and "seed_tcp" in tracking:
         correction = (candidate["planned_tcp"][1][3] - tracking["seed_tcp"][1][3]) * 1000
-    confirmed = (result.get("shift") or {}).get("confirmed_at_s") is not None
+    confirmed = result.get("motion_confirmed")
     outcome = "success" if result["success"] else task.get("stage", "process")
     if task.get("success") and not result["success"]:
-        outcome = "shift_unconfirmed" if condition != "static" and not confirmed else "physics"
+        outcome = "physics"
+    if confirmed is False and (result.get("instrumented") or result.get("shift")
+                               or result.get("base_motion") or task.get("success")):
+        outcome = "motion_unconfirmed"
+    unavailable = outcome in ("motion_unconfirmed", "process", "initialization", "setup")
     error = task.get("error", "")
     return {
         "route": route, "scene": scene, "target": name, "condition": condition,
@@ -114,9 +123,14 @@ def summarize(route, scene, name, condition, result):
         "refinement_attempts": task.get("refinement", {}).get("attempts", 0),
         "adjustment": candidate.get("adjustment"), "watchdog_holds": tracking.get("watchdog_holds"),
         "servo_commands": tracking.get("servo_commands"), "handoff_mm": tracking.get("handoff_mm"),
+        "mpc_commands": len(tracking["mpc_steps"]) if "mpc_steps" in tracking else None,
+        "direct_actions": len(tracking["direct_paths"]) if "direct_paths" in tracking else None,
+        "servo_endpoint_mm": tracking.get("servo_endpoint_mm"),
         "generator": task.get("generator"), "tracker": task.get("target_tracker"),
+        "lifted": result["lifted"], "placed": result["placed"],
         "success": result["success"], "outcome": outcome, "motion_completed": task.get("success", False),
-        "shift_confirmed": confirmed if condition != "static" else None,
+        "shift_confirmed": confirmed if condition == "shift_y20" else None,
+        "motion_confirmed": confirmed, "status": "unavailable" if unavailable else "scored",
         "candidates": task.get("candidates"), "selected": candidate.get("index"),
         "frames": len(samples), "stale": sum(s["stale"] for s in samples),
         "lost": sum(s["state"] == "lost" for s in samples),
@@ -136,9 +150,13 @@ def compare(args, route, scene):
     settings = load_interactive(args.config, route=route, scene=scene, strategy=args.strategy)
     settings["camera_model"] = resolve_camera_model(
         ET.parse(settings["scene"]).getroot(), args.camera_model or settings.get("camera_model", "auto"))
+    if args.target:
+        settings["targets"] = [t for t in settings["targets"] if t["name"] == args.target]
+        if not settings["targets"]:
+            raise ValueError(f"Unknown target {args.target} for scene {scene}.")
     pipeline = settings["pipeline"]
-    if args.shift_on_servo and settings["control_strategy"] != "visual_servoing":
-        raise ValueError("--shift-on-servo requires visual_servoing.")
+    if args.shift_on_servo and settings["control_strategy"] not in SERVO_STRATEGIES:
+        raise ValueError("--shift-on-servo requires a Servo strategy.")
     if pipeline["target_selector"] != "sam3":
         raise ValueError("Paired trials require SAM 3 prompts.")
     if pipeline["grasp_generator"] == "preset":
@@ -148,12 +166,12 @@ def compare(args, route, scene):
             library = libraries / f"{target['mesh']}.yaml"
             if not library.is_file():
                 raise FileNotFoundError(f"Save a reviewed library first: {library}")
-    group = args.output / route / scene
-    print(f"Starting {route} / {scene}", flush=True)
+    group = args.group / route / scene
+    print(f"Starting {args.strategy} / {route} / {scene}", flush=True)
     node = rclpy.create_node("visual_grasp_comparison")
     try:
-        with simulation(node, args.config, route, scene, settings, group) as evaluation:
-            for target, case, condition, shift in trials(settings, set(evaluation.start_z)):
+        with simulation(node, args.config, route, scene, settings, group, motion_tests=True) as evaluation:
+            for target, case, condition, shift in trials(settings, set(evaluation.start_z), args.condition):
                 name = target["name"]
                 directory = group / name / condition
                 evaluation.prepare(case["poses"])
@@ -162,6 +180,7 @@ def compare(args, route, scene):
                     tracker=pipeline["target_tracker"], mesh=target.get("mesh"), shift=shift,
                     library=None, config=settings["pipeline_config"], strategy=settings["control_strategy"],
                     shift_on_servo=args.shift_on_servo,
+                    base_motion=condition if condition in BASE_PROFILES else None,
                 )
                 report = {**case, "camera_model": settings["camera_model"], "requested_shift_xy_m": shift, **result}
                 (directory / "evaluation.json").write_text(
@@ -169,6 +188,7 @@ def compare(args, route, scene):
                 )
                 row = summarize(route, scene, name, condition, result)
                 row["camera_model"] = settings["camera_model"]
+                row["strategy"] = args.strategy
                 print(f"{name} / {condition}: {row['outcome']} | lift {row['lift_mm']} mm | "
                       f"placement {row['placement_mm']} mm", flush=True)
                 yield row
@@ -181,17 +201,23 @@ def run_matrix(args, routes, scenes):
     scores = []
     with (args.output / "summary.csv").open("w", encoding="utf-8", newline="") as output:
         writer = None
-        for route in routes:
-            for scene in scenes:
-                for row in compare(args, route, scene):
-                    if writer is None:
-                        writer = csv.DictWriter(output, fieldnames=list(row))
-                        writer.writeheader()
-                    writer.writerow(row)
-                    output.flush()
-                    scores.append(row["success"])
-    print(f"Physical successes: {sum(scores)}/{len(scores)}")
-    return 0 if scores and all(scores) else 1
+        for strategy in args.strategy:
+            trial = copy(args)
+            trial.strategy = strategy
+            trial.group = args.output / strategy if len(args.strategy) > 1 else args.output
+            for route in routes:
+                for scene in scenes:
+                    for row in compare(trial, route, scene):
+                        if writer is None:
+                            writer = csv.DictWriter(output, fieldnames=list(row))
+                            writer.writeheader()
+                        writer.writerow(row)
+                        output.flush()
+                        scores.append(row)
+    for strategy, result in write_report(args.output).items():
+        print(f"{strategy}: lifted {result['lifted']}/{result['scored']}, "
+              f"placed {result['success']}/{result['scored']}, unavailable {result['unavailable']}")
+    return 0 if scores and all(row["success"] for row in scores) else 1
 
 
 def main():
@@ -199,14 +225,30 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("src/visual_grasping/config/interactive.yaml"))
     parser.add_argument("--shift-on-servo", action="store_true",
-                        help="Apply the 20 mm step during the Servo segment of moving trials.")
-    parser.add_argument("--strategy", choices=STRATEGIES, help="Override the approach controller.")
+                        help="Start continuous translation during the Servo segment.")
+    parser.add_argument("--strategy", type=canonical_strategy, choices=STRATEGIES, nargs="+", default=MPC_STRATEGIES,
+                        help="Run these controllers in order. Defaults to the three MPC strategies.")
+    parser.add_argument("--target", help="Restrict a named scene to one target.")
+    parser.add_argument("--condition", choices=CONDITIONS, nargs="+",
+                        help="Run a subset of the five motion conditions.")
     parser.add_argument("--camera-model", choices=CAMERA_MODELS, help="Override the wrist camera model.")
-    parser.add_argument("--route", help="Run only this route from the session YAML.")
+    parser.add_argument("--route", default="preset", help="Perception route (default: preset).")
     parser.add_argument("--scene", help="Run only this scene from the session YAML.")
     parser.add_argument("--output", type=Path, default=Path("results/visual_grasping") /
                         datetime.now().strftime("routes_%Y%m%d_%H%M%S"))
     args = parser.parse_args()
+    if args.target and not args.scene:
+        parser.error("--target requires --scene.")
+    if args.shift_on_servo:
+        if any(item not in SERVO_STRATEGIES for item in args.strategy):
+            parser.error("--shift-on-servo requires a Servo strategy.")
+        args.condition = args.condition or ("static", "shift_y20")
+        if any(item in BASE_PROFILES for item in args.condition):
+            parser.error("--shift-on-servo is only available for target translation.")
+    args.condition = args.condition or CONDITIONS
+    for items in (args.strategy, args.condition):
+        if len(set(items)) != len(items):
+            parser.error("Select each strategy and condition only once.")
     settings = session_settings(args.config)
     for key in ("route", "scene"):
         choices = settings.get(key + "s", {})

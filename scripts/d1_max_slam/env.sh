@@ -35,12 +35,30 @@ load_d1_max_slam_environment() {
     elif [[ $distro == jazzy && -f $cache/kiss_icp_v1.3.0/install/setup.bash ]]; then
         source "$cache/kiss_icp_v1.3.0/install/setup.bash" || return 1
     fi
-    if [[ -f $D1_SLAM_WS/fast_lio/install/local_setup.bash ]]; then
+    # Both implementations export "fast_lio". Only source the selected overlay.
+    export D1_FAST_LIO_VARIANT="${D1_FAST_LIO_VARIANT:-tron2}"
+    case "$D1_FAST_LIO_VARIANT" in
+        tron2) export D1_FAST_LIO_WS="$D1_SLAM_WS/fast_lio_tron2" ;;
+        hku) export D1_FAST_LIO_WS="$D1_SLAM_WS/fast_lio" ;;
+        *) echo "Choose D1_FAST_LIO_VARIANT=tron2 or hku." >&2; return 1 ;;
+    esac
+    if [[ $D1_FAST_LIO_VARIANT == hku && -f $D1_FAST_LIO_WS/install/local_setup.bash ]]; then
         export LD_LIBRARY_PATH="$D1_SLAM_WS/fast_lio/sdk-install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-        source "$D1_SLAM_WS/fast_lio/install/local_setup.bash" || return 1
     fi
-    if [[ -f $D1_SLAM_WS/install/setup.bash ]]; then
-        source "$D1_SLAM_WS/install/setup.bash" || return 1
+    if [[ -f $D1_FAST_LIO_WS/install/local_setup.bash ]]; then
+        source "$D1_FAST_LIO_WS/install/local_setup.bash" || return 1
+    fi
+    # Both SCAN variants ship identical message definitions. Only source one
+    # Python overlay and select the native binary separately for each route.
+    if [[ -f $D1_SLAM_WS/scan_planner/install/local_setup.bash ]]; then
+        source "$D1_SLAM_WS/scan_planner/install/local_setup.bash" || return 1
+    elif [[ -f $D1_SLAM_WS/scan_planner_tron2/install/local_setup.bash ]]; then
+        source "$D1_SLAM_WS/scan_planner_tron2/install/local_setup.bash" || return 1
+    fi
+    # setup.bash can reintroduce the other fast_lio from the build-time chain.
+    # The required underlays have already been sourced above.
+    if [[ -f $D1_SLAM_WS/install/local_setup.bash ]]; then
+        source "$D1_SLAM_WS/install/local_setup.bash" || return 1
     elif [[ $distro == jazzy && -f $cache/ros2_jazzy/install/setup.bash ]]; then
         source "$cache/ros2_jazzy/install/setup.bash" || return 1
     fi

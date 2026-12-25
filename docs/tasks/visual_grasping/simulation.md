@@ -34,10 +34,10 @@ python scripts/nova5_tabletop/build_scene.py --target multi_object
 
 ```bash
 sudo apt install ros-humble-gripper-controllers ros-humble-mujoco-ros2-control-plugins \
-  ros-humble-moveit-servo \
+  ros-humble-moveit-servo ros-humble-moveit-core ros-humble-urdf pybind11-dev python3-dev \
   ros-humble-message-filters ros-humble-tf2-ros ros-humble-rviz2 \
-  python3-scipy python3-zmq python3-msgpack python3-xlib python3-pil fonts-dejavu-core \
-  mesa-utils xvfb xauth
+  python3-jinja2 python3-setuptools python3-scipy python3-opencv python3-zmq python3-msgpack python3-xlib python3-pil fonts-dejavu-core \
+  ros-humble-urdfdom-py python3-lxml mesa-utils xvfb xauth
 source /opt/ros/humble/setup.bash
 export SHARED_ROOT="${SHARED_ROOT:-$(dirname "$PWD")}"
 ROS_BUILD_DIR="$SHARED_ROOT/.cache/quadrupedsim/ros2_humble"
@@ -45,6 +45,13 @@ ROS_PYTHON_DEPS="$SHARED_ROOT/.cache/quadrupedsim/ros2_python"
 uv pip install --python /usr/bin/python3 --target "$ROS_PYTHON_DEPS" --no-deps \
   'msgpack-numpy==0.4.8' 'trimesh==4.12.2' 'python-fcl==0.7.0.8'
 export PYTHONPATH="$ROS_PYTHON_DEPS${PYTHONPATH:+:$PYTHONPATH}"
+
+# Dependencies for the three MPC strategies. Keep the existing ROS NumPy and SciPy versions.
+uv pip install --python /usr/bin/python3 --target "$ROS_PYTHON_DEPS" --no-deps \
+  'casadi==3.7.2' 'csnlp==1.6.8' 'adam-robotics==0.5.0' 'liecasadi==0.0.7' \
+  'array-api-compat==1.16.0' 'prettytable==3.18.0' 'wcwidth==0.9.6' \
+  'joblib==1.5.2' 'typing-extensions==4.16.0' 'osqp==1.0.4'
+python3 -c 'import casadi, csnlp, adam.casadi, osqp; assert casadi.has_conic("daqp")'
 colcon --log-base "$ROS_BUILD_DIR/log" build \
   --base-paths src --build-base "$ROS_BUILD_DIR/build" \
   --install-base "$ROS_BUILD_DIR/install" \
@@ -53,17 +60,21 @@ source "$ROS_BUILD_DIR/install/setup.bash"
 export ROS_DOMAIN_ID=101 ROS_LOCALHOST_ONLY=1
 ```
 
-`ros-humble-moveit-servo` 用于近距离视觉伺服。`trimesh` 与 `python-fcl` 用于预设抓法局部搜索和 CAD 接触检查。`mesa-utils` 提供 `glxinfo`，供[批量评测选择显示环境](benchmarks/paired.md#批量渲染)使用。无可用硬件显示时可通过 `xvfb` 与 `xauth` 启动虚拟显示。可在已加载工作区的系统 Python 中运行 `python3 -m pytest -q src/visual_grasping/test` 检查控制策略和几何运算，测试需要 `python3-pytest`。
+构建时使用 `pybind11-dev`、Python 开发头文件和 MoveIt Core 编译 `_visual_grasping_path`。这个模块向 Python 提供轨迹正运动学、距离、雅可比矩阵和腕部可见性计算。同次构建还会编译[扰动评测插件](../../../src/visual_grasping/src/evaluation_motion.cpp)，仿真验证使用 `mujoco_ros2_control_plugins` 0.1.4 与 `mujoco_vendor` 0.1.2。构建时依赖提供 `pre_step`、`update_write` 和 `on_reset` 接口的 `mujoco_ros2_control_plugins` 和匹配的 `mujoco_vendor`。修改 C++ 后需要重新构建并加载工作区。
+
+[三种 MPC](guides/mpc.md) 共用 CasADi 和 ADAM。`ik_interp_mpc` 需要 OSQP，启用[目标预测](guides/mpc.md#闭爪与目标预测)时还使用系统的 OpenCV。`mpc` 和 `curobo_mpc` 需要 csnlp 和 DAQP。后者还需单独安装 [cuRobo 环境](guides/mpc.md#环境与启动)。保持 ROS 版本的 URDF 解析器。CasADi 的 Python 发行包已经包含 DAQP 插件，运行时 ADAM 使用相同的 URDF，发出进近指令前先与 MoveIt 核对 TCP 位姿。
+
+`ros-humble-moveit-servo` 用于[混合伺服和全程伺服](guides/interactive.md#选择控制策略)。`trimesh` 与 `python-fcl` 用于预设抓法局部搜索和 CAD 接触检查。`mesa-utils` 提供 `glxinfo`，供[批量评测选择显示环境](benchmarks/paired.md#批量渲染)使用。无可用硬件显示时可通过 `xvfb` 与 `xauth` 启动虚拟显示。可在已加载工作区的系统 Python 中运行 `python3 -m pytest -q src/visual_grasping/test` 检查控制策略和几何运算，测试需要 `python3-pytest`。
 
 ## 准备推理进程
 
-手动抓取默认使用 `target_tracker: none`，只在开始时采集图像。交互默认使用 Point2Pose，需按[跟踪环境安装步骤](#场景与跟踪环境)准备对应的模型和运行环境。跟踪器随单次抓取启动，预览和只规划模式通常不加载跟踪器。`preset` 需要先用 FoundationPose 注册模型，再将物体系抓法变换到规划坐标系。
+手动抓取默认使用 `target_tracker: none`，只在开始时采集图像。交互默认使用 Point2Pose，需按[跟踪环境安装步骤](#场景与跟踪环境)准备对应的模型和运行环境。跟踪器随单次抓取启动，预览和只规划模式通常不加载跟踪器。`preset` 需要先注册 CAD 模型，再将物体系抓法变换到规划坐标系。
 
 交互模式会自动启动所需服务或复用已有服务。直接使用 `pick_place` 或 `evaluate.py` 时，按[手动启动说明](guides/ros.md#启动推理服务)在独立终端中执行相应的 `serve_*.sh`。
 
 | `grasp_generator` | 输入 | 依赖 |
 | --- | --- | --- |
-| `preset` | 已选抓法 YAML 和物体位姿 | [从 CAD 批量生成](guides/cad_presets.md)或用 [Grasp Editor](../grasp_editor/README.md) 手动建库，在线使用 FoundationPose |
+| `preset` | 已选抓法 YAML 和物体位姿 | [从 CAD 批量生成](guides/cad_presets.md)或用 [Grasp Editor](../grasp_editor/README.md) 手动建库，默认使用 FoundationPose |
 | `graspgenx`（默认） | 目标点云和夹爪扫掠体 | GraspGen-X 推理服务 |
 | `anygrasp` | 相机坐标系下的场景点云和逐点目标掩码 | [已授权的 AnyGrasp 检测服务](guides/anygrasp.md) |
 
@@ -105,7 +116,7 @@ export CUDA_HOME=/usr/local/cuda-12.1
 bash scripts/visual_grasping/setup_tracking.sh point2pose
 ```
 
-**预设路线**使用 FoundationPose 和位姿库。需要自己筛选抓法时，按[环境准备](../grasp_editor/setup.md)安装 Grasp Editor，编辑器依赖 Node.js 和 npm。
+**预设路线**默认使用 FoundationPose 和位姿库。需要自己筛选抓法时，按[环境准备](../grasp_editor/setup.md)安装 Grasp Editor，编辑器依赖 Node.js 和 npm。
 
 ```bash
 bash scripts/visual_grasping/setup_tracking.sh foundationpose
@@ -113,6 +124,25 @@ bash scripts/grasp_editor/setup.sh
 ```
 
 两条路线都需要时，可用 `bash scripts/visual_grasping/setup_tracking.sh all` 一次安装两个跟踪器。`stock` 场景直接使用 `multi_object.xml`。
+
+#### 可选的 CAD 跟踪器
+
+预设路线可在 [interactive.yaml](../../../src/visual_grasping/config/interactive.yaml) 的 `routes.preset.target_tracker` 选择下表中的后端。三者共用 [wrist_tracking.yaml](../../../src/visual_grasping/config/wrist_tracking.yaml) 的 `foundationpose.meshes`，以米为单位，保留抓法库的 CAD 原点。切换后按[构建说明](#构建-ros-包)更新安装副本。仅做对照时可用[评测参数](experiments/cad_trackers.md#复现)临时切换。
+
+| 后端 | 首帧 | 后续 |
+| --- | --- | --- |
+| `foundationpose` | FoundationPose | FoundationPose 跟踪和掩码校验 |
+| `m3t` | FoundationPose | M3T 区域与深度跟踪，沿用默认掩码校验和重注册 |
+| `point2pose_model` | Point2Pose 的 CAD 特征地图配准 | 逐帧与固定地图匹配，失跟时暂停输出 |
+
+使用 M3T 前先安装上面的 FoundationPose 环境，再构建 RGB-D 绑定。首次为每个物体生成区域和深度模型时需要可用的 OpenGL 显示环境。缓存位于跟踪运行目录的 `m3t-models/` 下。
+
+```bash
+sudo apt install libopencv-dev libglfw3-dev libglew-dev libgl1-mesa-dev
+bash scripts/visual_grasping/setup_m3t.sh
+```
+
+`point2pose_model` 使用上面的 Point2Pose 环境。已有旧环境时重新运行 `setup_tracking.sh point2pose` 补装 nvdiffrast。原有的 `point2pose` 路线继续使用无模型跟踪与在线抓法生成。
 
 ## 生成 YCB 场景
 

@@ -7,11 +7,13 @@ import time
 from typing import Callable
 
 import numpy as np
+from moveit_msgs.msg import RobotState
 import rclpy
 from rclpy.time import Time
 from scipy.spatial.transform import Rotation
 import yaml
 
+from visual_grasping.configuration import CAD_TRACKERS, approach_reaches_grasp
 from visual_grasping.interfaces import GraspCandidate
 from visual_grasping.perception.rgbd import Camera, transform_matrix
 from visual_grasping.perception.target_tracking.runtime import TrackerProcess
@@ -102,13 +104,14 @@ class Feedback:
         self.limits = limits
         self.log = log
         log["seed_stamp_ns"] = self.stamp
+        log["fixed_target"] = limits.get("fixed_target", False)
         log["initial_status"] = asdict(tracker.last_status)
 
     def sample(self, phase):
-        """Apply a fresh estimate and log the TCP correction relative to the seed.
+        """Log fresh tracking relative to registration and return the control target.
 
-        A large finite correction is diagnostic only. The active controller
-        checks the corrected goal against its current trajectory and tolerances.
+        The static ablation uses the original geometry with the current exposure
+        timestamp. Tracking diagnostics and freshness checks still use every frame.
         """
         clock = self.camera.node.get_clock()
         # Reserve the previous inference time for the next update. A fixed queue
@@ -149,8 +152,9 @@ class Feedback:
         if estimate is None or record["stale"]:
             raise PauseApproach(f"Unusable tracking frame ({record['state']}, {age:.3f} s).")
         if self.symmetry:
-            # Resolve the same ambiguity as at registration before moving the TCP.
+            # Preserve the original measurement independently of the commanded pose.
             raw = estimate.planning_from_reference
+            record["raw_planning_from_object"] = raw.tolist()
             estimate = equivalent_pose(estimate, self.symmetry, self.seed)
             record["equivalent_rotation_deg"] = pose_error(raw, estimate.planning_from_reference)[1]
         delta = estimate.motion_from(self.seed)
@@ -163,6 +167,8 @@ class Feedback:
             translation_m=distance, rotation_deg=angle, center_m=corrected.center_m.tolist(),
             over_limit=distance > self.limits["max_translation_m"] or angle > self.limits["max_rotation_deg"],
         )
+        if self.log["fixed_target"]:
+            return self.pick.moved(np.eye(4), self.stamp)
         return corrected
 
     def stationary(self, phase):
@@ -188,22 +194,23 @@ class Feedback:
 
 @dataclass
 class Approach:
-    """Common inputs to one approach, ending immediately before finger closure.
+    """Common inputs to an approach with optional closure under MPC.
 
     Attributes:
         planner: MoveIt interface for the current planning frame.
         executor: Controller action clients.
         camera: Wrist RGB-D stream and transform buffer.
         pick: Locked pick geometry at the initial observation.
-        initial_plan: Validated travel, insertion and carry poses for open-loop use.
+        initial_plan: Selected travel, insertion and optional carry plan for this grasp.
         config: Resolved control and perception parameters.
         tool: Metric dimensions of the simulated gripper.
-        opening: Selected initial jaw gap in meters.
         background: Non-target points in the planning frame, shaped (N, 3).
         report: Mutable diagnostics for this attempt.
         stage: Callback to record a state transition.
-        finish: Plan insertion and transfer from a fresh measured state.
+        finish: Check the remaining path. Omit insertion if already at the grasp.
         reselect: Optional live CAD fallback called after the controller has stopped.
+        close_gripper: Close and record the result when tracking continues into contact.
+        preflight_start: Arm state used to plan the selected travel path, if available.
     """
 
     planner: MoveItPlanner
@@ -213,12 +220,13 @@ class Approach:
     initial_plan: tuple
     config: dict
     tool: dict
-    opening: float
     background: np.ndarray
     report: dict
     stage: Callable
     finish: Callable
     reselect: Callable | None = None
+    close_gripper: Callable | None = None
+    preflight_start: RobotState | None = None
 
     def measured_tcp(self):
         """Return the most recent measured TCP transform in the planning frame."""
@@ -229,14 +237,13 @@ class Approach:
         """Reject a corrected pick that would hit the table or observed background."""
         pose = current.candidate.pose
         support = self.config["support_z_m"]
-        height = lowest_finger_z(pose, self.opening, self.tool) - support
+        height = lowest_finger_z(pose, self.tool["max_gap_m"], self.tool) - support
         if (height < 0.002 or
-                not foreground_clear(self.background, pose, current.pregrasp,
-                                     self.tool, support, self.opening)):
+                not foreground_clear(self.background, pose, current.pregrasp, self.tool, support)):
             raise ClearanceError(current, height)
 
     def complete(self, feedback, current):
-        """Revalidate the remaining path and execute it, or return None on target drift."""
+        """Verify the tracked target and run only the insertion still required before closing."""
         self.check_clearance(current)
         target = current.world_object(self.planner.frame)
         self.planner.apply(objects=[target])
@@ -245,11 +252,19 @@ class Approach:
         if not feedback.aligned(current.candidate.pose, final.candidate.pose):
             return None
         self.check_clearance(final)
+        if approach_reaches_grasp(self.config):
+            if descend is not None:
+                raise RuntimeError("The approach controller already completed insertion.")
+            if not feedback.aligned(self.measured_tcp(), final.candidate.pose):
+                return None
+        elif descend is None:
+            raise RuntimeError("Missing planned insertion trajectory.")
         feedback.log["verified_stamp_ns"] = final.candidate.stamp_ns
         feedback.log["planned_stamp_ns"] = current.candidate.stamp_ns
         feedback.tracker.finish()
-        self.stage("descent")
-        self.executor.move(descend)
+        if descend is not None:
+            self.stage("descent")
+            self.executor.move(descend)
         return current, carry
 
 
@@ -271,10 +286,10 @@ def tracking(ctx, observation, target, scene, mesh, registration):
     except (TypeError, KeyError, yaml.YAMLError) as error:
         raise ValueError(f"Invalid tracking configuration: {error}") from error
     backend = config["target_tracker"]
-    if backend == "foundationpose" and mesh not in settings[backend]["meshes"]:
-        raise ValueError("FoundationPose requires a known mesh key for this target.")
+    if backend in CAD_TRACKERS and mesh not in settings["foundationpose"]["meshes"]:
+        raise ValueError("CAD tracking requires a known mesh key for this target.")
     log = ctx.report["tracking"] = dict(
-        backend=backend, mesh=mesh if backend == "foundationpose" else None,
+        backend=backend, mesh=mesh if backend in CAD_TRACKERS else None,
         replans=0, pauses=0, samples=[], seed_tcp=pick.candidate.pose.tolist(),
     )
     planner.finger_contact(False)
@@ -282,7 +297,7 @@ def tracking(ctx, observation, target, scene, mesh, registration):
     stream = nullcontext(registration[0]) if registration else TrackerProcess(settings, mesh, scene, backend)
     with stream as tracker, ThreadPoolExecutor(max_workers=1) as pool:
         seed = registration[1] if registration else tracker.initialize(observation, target)
-        symmetry = config["preset"].get("symmetry", {}).get(mesh) if registration else None
+        symmetry = config.get("preset_symmetry") if registration else None
         feedback = Feedback(tracker, ctx.camera, seed, pick, limits, log, pool, symmetry)
         planner.state()
         ctx.stage("approach")

@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>D1 Max · 电机独立测试</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="panel.css">
+<script type="importmap" nonce="d1imports">{"imports":{"three":"/three.module.min.js"}}</script>
+<script type="module" src="panel.js"></script>
+</head>
+<body>
+<header>
+  <div class="brand"><svg width="34" height="34" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="9" fill="#2063eb"/><path fill="white" d="M18 7 26 11.5 18 16 10 11.5ZM9 14 17 18.5V27L9 22.5ZM27 14 19 18.5V27L27 22.5Z"/></svg>
+  <h1>D1 Max <span>/</span> 电机独立测试</h1></div>
+  <div class="tabs"><button id="live" disabled>实机镜像</button><button id="sim">单轴仿真</button><button id="preview" hidden>策略预览</button></div>
+  <div class="row"><span id="connection" class="dot">正在加载</span>
+    <button id="stop" class="stop" disabled><span class="square"></span><span id="stopText">急停未接入</span></button>
+  </div>
+</header>
+<main>
+  <div class="strip">
+    <div><small>当前控制</small><strong id="mode">等待数据</strong></div>
+    <div><small>控制者</small><b id="owner">—</b></div>
+    <div><small id="motionTitle">动作 / 模式</small><b id="motion">—</b></div>
+    <div><small id="sdkTitle">底层 SDK</small><b id="sdk">—</b></div>
+    <div><small id="estopTitle">硬急停 / 软急停</small><b id="estop">—</b></div>
+    <button id="switch" class="outline" disabled>申请底层控制</button>
+    <button id="loopback" class="outline" hidden disabled>连接 UDP 回环台架</button>
+    <div id="sdkActions" class="row" hidden>
+      <button id="enableSdk" class="outline" disabled>使能 SDK</button>
+      <button id="disableSdk" class="outline" disabled>关闭 SDK</button>
+    </div>
+  </div>
+  <div id="notice" role="alert" hidden></div>
+  <div id="requestStatus" role="status" hidden></div>
+  <div id="sdkStatus" role="status" hidden></div>
+  <section id="loopbackStats" hidden>
+    <div class="head"><h2>本机 UDP 回环 <span>MuJoCo · 不连接实机</span></h2>
+      <b id="loopbackPhase" class="dot ok" role="status"></b>
+    </div>
+    <div class="udpStats">
+      <div><small>硬件名称</small><b id="loopbackName"></b></div>
+      <div><small>收到指令 · 657 B / 帧</small><b id="loopbackCmd"></b></div>
+      <div><small>收到状态 · 801 B / 帧</small><b id="loopbackRx"></b></div>
+      <div><small>目标峰值 · 绝对值</small><b id="loopbackTarget"></b></div>
+      <div><small>反馈峰值 · 绝对角速度</small><b id="loopbackSpeed"></b></div>
+    </div>
+    <p id="loopbackResult" class="hint"></p>
+  </section>
+  <p id="stopResult" class="bad" role="alert"></p>
+  <section id="udpBox" hidden>
+    <div class="head">
+      <div class="row"><h2>底层 UDP 会话</h2><b id="udpPhase" class="dot" role="status">未连接</b></div>
+      <div class="row">
+        <small id="udpMotion"></small>
+        <small id="udpBlock" class="bad" role="status"></small>
+        <button class="outline" id="udpStart" aria-describedby="udpBlock" disabled>开始握手</button>
+        <button id="udpEnd" disabled>主动断开</button>
+      </div>
+    </div>
+    <div class="udpStats">
+      <div><small>目标 · ZSM-1</small><b id="udpPeer"></b></div>
+      <div><small>应答 / 握手往返</small><b id="udpAck">—</b></div>
+      <div><small>发送心跳 / 距上次</small><b id="udpBeat">—</b></div>
+      <div><small>有效状态 / 距接收</small><b id="udpCount">—</b></div>
+      <div><small>ROS 控制者核对</small><b id="udpOwner">—</b></div>
+    </div>
+    <p id="udpNote" class="caution"></p>
+    <div id="policyTrial" hidden>
+      <div class="head">
+        <div class="row">
+          <h2>整机策略试验</h2>
+          <select id="trialMode" aria-label="试验档位">
+            <option value="probe">低幅短测</option>
+            <option value="custom">自定义策略测试</option>
+            <option value="getup">完整起身</option>
+          </select>
+          <b id="trialScale"></b>
+        </div>
+        <button id="trialHold" class="primary" disabled>按住执行</button>
+      </div>
+      <div id="trialCustom" hidden>
+        <div class="row">
+          <label>策略输出比例 (%) <input id="trialPercent" type="number" min="0" step="any" required></label>
+          <label>执行时间 (s) <input id="trialSeconds" type="number" min="0" step="any" required></label>
+          <label>腿部最大累计偏移 (rad) <input id="trialSpan" type="number" min="0" step="any" required></label>
+        </div>
+        <p class="hint">累计偏移以按住时的各腿关节角为基准。比例影响每帧腿部增量、轮速和前馈，Kp、Kd 保持不变。时长按 50 Hz 向下取整，最少 1 帧。</p>
+        <p id="trialError" class="bad" role="alert"></p>
+      </div>
+      <p id="trialStatus" role="status"></p>
+      <p class="hint" id="trialLast"></p>
+    </div>
+    <details id="udpCompare">
+      <summary>16 轴反馈对比 · UDP 与 ROS 原始值</summary>
+      <p class="hint" id="udpSample"></p>
+      <div class="udpScroll"><table>
+        <thead><tr><th>硬件名称</th><th>位置 · rad</th><th>速度 · rad/s</th>
+          <th>力矩 · N·m</th><th>UDP 使能</th></tr></thead>
+        <tbody id="udpRows"></tbody>
+      </table></div>
+    </details>
+    <div id="captureBox">
+      <div class="head">
+        <div class="row"><h2>电机数据采集</h2><b class="dot" id="capturePhase" role="status">未采集</b></div>
+        <input id="captureNote" maxlength="240" placeholder="实验备注 · 支撑方式、负载、工况等（可选）" aria-label="实验备注">
+        <div class="row">
+          <button id="captureStart" class="outline" disabled>开始采集</button>
+          <button id="captureStop" disabled>停止采集</button>
+        </div>
+      </div>
+      <p class="hint" id="captureStats"></p>
+      <p class="bad" id="captureError" role="alert"></p>
+      <details id="captureHistory">
+        <summary>实验记录 · 指令与反馈曲线</summary>
+        <div class="row">
+          <select id="captureTrials" aria-label="选择采集文件"></select>
+          <select id="captureJogs" aria-label="选择点动" hidden></select>
+          <button id="captureRefresh" class="link">刷新记录</button>
+        </div>
+        <p id="captureSummary"></p>
+        <p id="captureDetail"></p>
+        <div id="capturePlot" hidden>
+          <div class="row"><b id="captureUnits"></b><span>下发目标</span><span>UDP 实测</span>
+            <small>横轴为相对点动开始的秒数 · 目标线不含零增益帧</small></div>
+          <canvas id="captureChart" aria-label="点动指令与反馈对照曲线"></canvas>
+        </div>
+        <p class="hint">面板所在电脑 · results/rl_locomotion/udp_capture/ · 每次采集一个 SQLite 文件</p>
+      </details>
+    </div>
+  </section>
+  <section id="policyCapture" hidden>
+    <div class="head">
+      <div class="row"><h2>策略数据采集</h2><b class="dot" id="recordPhase" role="status">未采集</b></div>
+      <input id="recordNote" maxlength="240" placeholder="实验备注（可选）" aria-label="策略实验备注">
+      <div class="row">
+        <button id="recordStart" class="outline" disabled>开始采集</button>
+        <button id="recordStop" disabled>停止采集</button>
+      </div>
+    </div>
+    <p class="hint" id="recordStats"></p>
+    <p class="bad" id="recordError" role="alert"></p>
+    <details id="recordHistory">
+      <summary>历史记录 · 策略目标与实测曲线</summary>
+      <div class="row">
+        <select id="recordTrials" aria-label="策略采集文件"></select>
+        <select id="recordAxis" aria-label="回看电机"></select>
+        <button id="recordRefresh" class="link">刷新记录</button>
+      </div>
+      <p id="recordSummary"></p>
+      <div id="recordPlot" hidden>
+        <div class="row"><b id="recordUnit"></b><span>策略目标</span><span>实测</span><span id="recordSent" hidden>本机已发</span>
+          <small>横轴为采集开始后的秒数 · 均按模型坐标显示</small></div>
+        <canvas id="recordChart" aria-label="历史策略目标与实测对照曲线"></canvas>
+      </div>
+      <p class="hint">面板所在电脑 · results/rl_locomotion/policy_capture/ · 每次采集一个 SQLite 文件</p>
+    </details>
+  </section>
+  <div class="layout">
+    <section class="list">
+      <div class="head"><h2>关节反馈</h2><div class="tabs mini"><button id="rad" class="on">rad</button><button id="deg">°</button></div></div>
+      <div id="joints"></div>
+    </section>
+    <div class="center">
+      <section class="display">
+        <div class="head"><h2>MuJoCo <span id="viewName">/ 本体姿态</span></h2>
+          <select id="mapping" aria-label="角度显示方式" hidden><option value="raw">实测原角度</option><option value="mapped">候选零偏与方向</option></select>
+          <label id="overlayControl" hidden><input type="checkbox" id="overlay" checked>叠加目标姿态</label>
+        </div>
+        <div id="viewport">
+          <div class="tools"><button id="home" title="重置视角">复位视角</button><button id="side">侧视</button><button id="top">俯视</button></div>
+          <div id="placeholder">加载机器人网格…</div>
+          <div id="axisLabel"></div>
+          <div class="legend">拖动旋转 · 滚轮缩放 · 点击部件选轴</div>
+        </div>
+        <div class="foot" id="viewNote"></div>
+      </section>
+      <section class="trace">
+        <div class="head"><h2 id="traceTitle">角度变化</h2><div class="tabs mini"><button id="q" class="on">角度</button><button id="v">速度</button><button id="trend-effort">力矩</button></div>
+          <div id="policyLegend" hidden><span>实测</span><span>策略目标</span></div>
+        </div>
+        <canvas id="chart"></canvas>
+        <div class="metrics">
+          <div><small>角度 · rad</small><b id="angle">—</b></div><div><small>速度 · rad/s</small><b id="speed">—</b></div>
+          <div><small>力矩 · N·m</small><b id="torque">—</b></div>
+        </div>
+      </section>
+    </div>
+    <section id="policy" hidden>
+      <div class="head">
+        <h2>P1 起身 <span id="checkpoint"></span></h2>
+        <span class="tag">只读 · 不下发</span>
+      </div>
+      <div class="policyStats">
+        <b class="dot" id="predictionState" role="status">等待反馈</b>
+        <span>推理 <b id="policyTime">—</b></span>
+        <span>IMU 时差 <b id="policySkew">—</b></span>
+      </div>
+      <div class="policyScroll">
+        <table aria-label="16 轴策略目标与训练增益">
+          <thead><tr><th>电机</th><th>实测</th><th>动作</th><th>目标</th><th>目标 − 实测</th><th>Kp</th><th>Kd</th></tr></thead>
+          <tbody id="policyRows"></tbody>
+        </table>
+      </div>
+      <p class="hint" id="policyUnits"></p>
+      <p class="hint" id="policyInfo"></p>
+    </section>
+    <section class="command">
+      <div class="head"><h2 id="axisTitle">单轴控制</h2><span id="tag" class="tag">等待数据</span></div>
+      <h3 id="jointTitle">—</h3><code id="name"></code>
+      <div class="readout" id="detail"></div>
+      <div id="wheelCheck" hidden>
+        <button id="sampleWheel" class="outline" disabled>检查轮毂反馈 · 5 秒</button>
+        <p class="hint" id="wheelResult" role="status"></p>
+      </div>
+      <div id="jogBox">
+        <div class="head"><b id="jogTitle">单轴点动</b><small id="jogField"></small></div>
+        <div id="jogCalibration" hidden>
+          <label>Sim2Motor 标定档位<select id="jogProfile"></select></label>
+          <div id="jogGains" class="readout"></div>
+          <small>只选增益，不切换姿态。q₀ 为点动起点。</small>
+        </div>
+        <div class="jogInput">
+          <label><span id="jogUnit">峰值</span><input id="jogAmount" type="number" min="0" step="any" required></label>
+          <label>时长 · s<input id="jogDuration" type="number" step="any" value="0.3" required></label>
+        </div>
+        <p id="jogPreview" class="hint" hidden></p>
+        <p id="jogDirect" class="bad" hidden>点击方向按钮直接驱动实机。其余 15 轴零增益，不能承重。</p>
+        <div class="jogBtns">
+          <button id="jogMinus" class="outline" disabled>− 负向</button>
+          <button id="jogPlus" class="outline" disabled>＋ 正向</button>
+          <button id="jogStop" disabled>停止点动</button>
+        </div>
+        <p class="hint" id="jogHint"></p>
+        <p id="jogStatus" role="status" hidden></p>
+        <p id="jogSent" hidden></p>
+        <details id="jointGraph" hidden>
+          <summary>关节指令与心跳接口</summary>
+          <div id="discovery"></div>
+        </details>
+      </div>
+      <div id="comparison" hidden>
+        <b>角度对照</b>
+        <div class="readout" id="delta"></div>
+        <b>底层输出</b>
+        <div class="readout" id="readiness"></div>
+        <button class="outline" id="testAxis">在仿真中测试此轴</button>
+      </div>
+      <form id="params">
+        <div class="head"><b>控制参数</b><button type="button" id="fill" class="link">恢复默认</button></div>
+        <div id="fields"></div>
+        <button class="primary" id="send" disabled>发送至仿真</button>
+      </form>
+      <button id="reset" class="outline" hidden>重置仿真台</button>
+      <p id="hint" class="hint"></p>
+    </section>
+  </div>
+  <section class="log"><div class="head"><h2>操作记录</h2><button id="clear" class="link">清空</button></div>
+    <div id="events" role="log"></div>
+  </section>
+  <footer><span id="safety">网页不能替代机身急停。关闭页面不会停止实机。</span><span id="age"></span></footer>
+</main>
+<dialog id="udpDialog" aria-labelledby="udpHeading">
+  <div class="head"><h2 id="udpHeading">确认底层 UDP 握手</h2><button class="link" id="udpCancel">取消</button></div>
+  <p class="bad">握手可能从遥控器接管整机。即使不发送电机指令，机身也可能失去支撑。网页不能保持姿态或保证制动。</p>
+  <b id="udpTarget"></b>
+  <p>应答成功后自动维持心跳。请用“主动断开”结束并检查遥控响应。页面失联时将尝试断开，不能保证原厂控制恢复。</p>
+  <p id="udpPrecautions">确认目标正确，整机与未测关节已独立支撑，测试轴已卸载，运动范围内无人，现场急停和恢复方式已验证。</p>
+  <p id="udpDirect" class="bad" hidden>本次会话已开放实机点动。握手后点击方向按钮立即发送，无二次确认。</p>
+  <p id="udpChanged" class="bad" hidden>状态已变化，请取消后重新核对。</p>
+  <button class="primary" id="udpConfirm" disabled>确认接管并发送握手</button>
+</dialog>
+<dialog id="jogDialog" aria-labelledby="jogHeading">
+  <div class="head"><h2 id="jogHeading">确认单轴点动</h2><button class="link" id="closeJog">取消</button></div>
+  <p class="caution">此指令可触发实机运动。正负方向使用原始硬件坐标，候选映射只影响显示。</p>
+  <div id="jogDetails" class="readout"></div>
+  <p class="hint" id="jogWarning">仅修改所选轴的一个目标值，其他字段随参考流转发。停止点动无法替代机身急停。</p>
+  <label id="jogConfirmRow"><input id="confirmJog" type="checkbox">
+    <span id="jogConfirmText">已核实接收端、独立超时保护和控制心跳，整机可靠支撑且运动范围内无人。</span></label>
+  <button class="primary" id="sendJog" disabled>确认向 ROS 2 发送一次点动</button>
+</dialog>
+<dialog id="check">
+  <div class="head"><h2>申请实机底层控制权</h2><button class="link" id="close">关闭</button></div>
+  <p class="caution">高优先级申请可能抢占遥控器的整机控制权。单轴点动无法接替原厂运控保持姿态。</p>
+  <div id="checks"></div>
+  <p class="hint">申请会持续到手动撤销或服务端结束。关闭网页不会撤销。请在退出面板进程前手动撤销并核对控制者，断开 SSH 后新会话无法撤销旧目标。申请不会改变 SDK 开关。</p>
+  <p id="blockReason" role="status"></p>
+  <label id="confirmRow" hidden><input id="confirmControl" type="checkbox">
+    我已确认整机可靠支撑、危险区无人，已验证现场急停与恢复方式，并了解需要手动撤销。</label>
+  <button class="primary" id="applyControl" disabled>确认发送高优先级申请</button>
+  <button class="link" id="goSim">进入单轴仿真</button>
+</dialog>
+<dialog id="sdkDialog" aria-labelledby="sdkDialogTitle">
+  <div class="head"><h2 id="sdkDialogTitle">设置底层 SDK</h2><button class="link" id="closeSdk">取消</button></div>
+  <p class="caution">此操作直接修改实机设置，固件可能保存该值。撤销控制权、关闭网页或退出面板都不会自动还原。</p>
+  <div class="readout" id="sdkDetails"></div>
+  <p class="hint">只发送一次 set_enable。不会申请或撤销控制权，也不会发送关节指令。请核对服务应答和 is_enabled 回读。</p>
+  <p id="sdkBlock" class="bad" role="status" hidden>状态已变化，请关闭后重新确认。</p>
+  <label id="sdkConfirmRow"><input id="confirmSdk" type="checkbox">
+    我已确认现场条件和恢复方式，了解此设置需手动更改。</label>
+  <button class="primary" id="sendSdk" disabled>确认设置</button>
+</dialog>
+</body>
+</html>
